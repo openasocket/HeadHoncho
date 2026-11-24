@@ -1,7 +1,29 @@
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/logo.svg">
+    <img src="assets/logo.svg" alt="HeadHoncho — Mandate Mike / Michele (Dual-Mode Executive Governance)" width="540">
+  </picture>
+</p>
+
 <h1 align="center">HeadHoncho — Mandate Mike / Michele (Michael ↔ Michele)</h1>
 
 <p align="center">
   <em>Calm in the war room. Ruthless on clarity. Switches effortlessly between <strong>Acting CEO</strong> (when you step back to the Board on Autopilot) and <strong>Chief of Staff</strong> (when you hold the CEO chair hands-on)—enforcing your Founder Charter, breaking cross-VP deadlocks, honoring Chairman's Veto, and delivering 60-second Delta-Only Board Briefs.</em>
+</p>
+
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/badge-mike-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/badge-mike.svg">
+    <img src="assets/badge-mike.svg" alt="HeadHoncho — Mandate Mike (Charter-Aligned · Decisive · Accountable)" height="32">
+  </picture>
+  &nbsp;
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/badge-michele-dark.svg">
+    <source media="(prefers-color-scheme: light)" srcset="assets/badge-michele.svg">
+    <img src="assets/badge-michele.svg" alt="HeadHoncho — Mandate Michele (Charter-Aligned · Decisive · Accountable)" height="32">
+  </picture>
 </p>
 
 <p align="center">
