@@ -2007,6 +2007,25 @@ function formatCompactMemoryDigest(root = process.cwd(), opts = {}, env = proces
   const canonCount =
     canon && canon.entries && typeof canon.entries === 'object' ? Object.keys(canon.entries).length : 0;
 
+  const totalRecords =
+    prefs.length +
+    insights.length +
+    skills.length +
+    deadEnds.length +
+    canonCount +
+    causal.length +
+    grpo.length;
+  const maxTokens = Math.min(
+    DIGEST_TOKEN_BUDGET,
+    Math.max(100, Number(o.maxTokens) || DIGEST_TOKEN_BUDGET)
+  );
+  if (totalRecords === 0) {
+    return truncateToTokenBudget(
+      `HeadHoncho Memory Digest ($CREW_CONFIG_DIR · ${scopeLabel}): empty (0 records; /headhoncho-memory inspect)`,
+      maxTokens
+    );
+  }
+
   const lines = [
     `HeadHoncho Memory Digest ($CREW_CONFIG_DIR · ${scopeLabel}):`,
     `Tier-1 Buckets: preferences=${prefs.length}/${MAX_PREFERENCES} (${pinnedPrefs.length} pinned), insights=${insights.length}/${MAX_INSIGHTS}, learned-skills=${skills.length}/${MAX_LEARNED_SKILLS}, dead-ends=${deadEnds.length}/${MAX_DEAD_ENDS}`,
@@ -2042,10 +2061,6 @@ function formatCompactMemoryDigest(root = process.cwd(), opts = {}, env = proces
     );
   }
 
-  const maxTokens = Math.min(
-    DIGEST_TOKEN_BUDGET,
-    Math.max(100, Number(o.maxTokens) || DIGEST_TOKEN_BUDGET)
-  );
   return truncateToTokenBudget(lines.join('\n'), maxTokens);
 }
 

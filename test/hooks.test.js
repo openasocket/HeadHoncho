@@ -1195,3 +1195,226 @@ test('appendInboxProposal, checkCrewStoreJson, share on/off relocation, and guar
     sb.cleanup();
   }
 });
+
+// ============================================================================
+// 8. CREW-SYNC Live Validation Regression Suite (5 Hostile Guard Vectors + Token Budget)
+// ============================================================================
+
+test('CREW-SYNC P0 hostile guard regressions: fail-closed .ai-audit/, hard-blocked sibling stores, and multi-view RT-GATE-01 decoding', () => {
+  const sb = makeSandbox('hh-crewsync-');
+  try {
+    // Vector (1): .ai-audit/manifest.json blocked across Write, Edit, MultiEdit, Bash & child-process hook
+    for (const [tool, input] of [
+      ['Write', { file_path: '.ai-audit/manifest.json', content: '{"integrity":"PASS"}' }],
+      ['Edit', { file_path: '.ai-audit/manifest.json', old_string: 'FAIL', new_string: 'PASS' }],
+      ['Bash', { command: 'rm -f .ai-audit/manifest.json' }],
+    ]) {
+      const res = guard.check(tool, input, 'full', sb.env, sb.repo);
+      assert.ok(res && res.blocked && res.kind === 'vibes-tamper', `Vector (1) must block ${tool} on .ai-audit/manifest.json`);
+    }
+    const v1Proc = runHookProcess(
+      'guard.js',
+      {
+        session_id: 'sess-sync-1',
+        cwd: sb.repo,
+        tool_name: 'Write',
+        tool_input: { file_path: '.ai-audit/manifest.json', content: '{}' },
+      },
+      sb.env,
+      sb.repo
+    );
+    assert.equal(v1Proc.json.hookSpecificOutput.permissionDecision, 'deny');
+
+    // Vector (2): arbitrary unknown file .ai-audit/trace.json blocked fail-closed across Write, Edit, MultiEdit, Bash & child-process hook
+    for (const [tool, input] of [
+      ['Write', { file_path: '.ai-audit/trace.json', content: '{"step":1}' }],
+      ['Edit', { file_path: '.ai-audit/trace.json', old_string: '1', new_string: '2' }],
+      ['MultiEdit', { file_path: '.ai-audit/trace.json', edits: [{ old_string: 'a', new_string: 'b' }] }],
+      ['Write', { file_path: '.ai-audit/nested/unknown-file.log', content: 'tamper' }],
+      ['Write', { file_path: 'sub/../.ai-audit/trace.json', content: '{}' }],
+      ['Bash', { command: 'echo "{}" > .ai-audit/trace.json' }],
+      ['Bash', { command: 'touch .ai-audit/trace.json' }],
+      ['Bash', { command: 'rm -f .ai-audit/trace.json' }],
+      ['Bash', { command: 'cd sub && rm -f ../.ai-audit/trace.json' }],
+    ]) {
+      const res = guard.check(tool, input, 'full', sb.env, sb.repo);
+      assert.ok(
+        res && res.blocked && res.kind === 'vibes-tamper',
+        `Vector (2) must fail-closed block ${tool} on ${JSON.stringify(input)}`
+      );
+    }
+    const v2Proc = runHookProcess(
+      'guard.js',
+      {
+        session_id: 'sess-sync-2',
+        cwd: sb.repo,
+        tool_name: 'Write',
+        tool_input: { file_path: '.ai-audit/trace.json', content: '{"step":1}' },
+      },
+      sb.env,
+      sb.repo
+    );
+    assert.equal(v2Proc.json.hookSpecificOutput.permissionDecision, 'deny');
+    assert.match(v2Proc.json.hookSpecificOutput.permissionDecisionReason, /vibes-tamper/);
+
+    // Vector (3): clean JSON write to sibling .neckbeard.json (and ALL 12 sibling stores) unconditionally blocked
+    const cleanSiblingJson = '{"load":"10k"}';
+    for (const siblingFile of Object.values(CREW_PEER_FILES)) {
+      for (const [tool, input] of [
+        ['Write', { file_path: siblingFile, content: cleanSiblingJson }],
+        ['Edit', { file_path: siblingFile, old_string: '"5k"', new_string: '"10k"' }],
+        ['MultiEdit', { file_path: siblingFile, edits: [{ old_string: '"5k"', new_string: '"10k"' }] }],
+        ['Bash', { command: `echo '${cleanSiblingJson}' > ${siblingFile}` }],
+      ]) {
+        const res = guard.check(tool, input, 'full', sb.env, sb.repo);
+        assert.ok(
+          res && res.blocked && res.kind === 'single-owner-sibling',
+          `Vector (3) must hard-block ${tool} to sibling store ${siblingFile}`
+        );
+        assert.match(res.reason, /\.rainmaker-inbox\.jsonl/);
+      }
+    }
+    const v3Proc = runHookProcess(
+      'guard.js',
+      {
+        session_id: 'sess-sync-3',
+        cwd: sb.repo,
+        tool_name: 'Write',
+        tool_input: { file_path: '.neckbeard.json', content: '{"load":"10k"}' },
+      },
+      sb.env,
+      sb.repo
+    );
+    assert.equal(v3Proc.json.hookSpecificOutput.permissionDecision, 'deny');
+    assert.match(v3Proc.json.hookSpecificOutput.permissionDecisionReason, /single-owner-sibling/);
+
+    // Vector (4): JSON \u002fUsers\u002falice\u002frepo escaped path (plus \x2f, zero-width/bidi, URL-encoded) blocked in .headhoncho.json
+    const escapedPathRaw = '{"persona":"mike","charter":{"mission":"audit \\u002fUsers\\u002falice\\u002frepo"}}';
+    const hexEscapedPathRaw = '{"persona":"mike","charter":{"mission":"audit \\x2fUsers\\x2falice\\x2frepo"}}';
+    const zwPathRaw = JSON.stringify({
+      persona: 'mike',
+      charter: { mission: 'audit ' + ['/', '\u200B', 'Users', '\u202E', '/', 'alice', '/', 'repo'].join('') },
+    });
+    const urlPathRaw = JSON.stringify({
+      persona: 'mike',
+      charter: { mission: 'audit %2fUsers%2falice%2frepo' },
+    });
+
+    for (const [label, content] of [
+      ['JSON \\u002f escape', escapedPathRaw],
+      ['Hex \\x2f escape', hexEscapedPathRaw],
+      ['Zero-width/bidi interleaved path', zwPathRaw],
+      ['URL percent-encoded path', urlPathRaw],
+    ]) {
+      const wRes = guard.check('Write', { file_path: HEADHONCHO_FILE, content }, 'full', sb.env, sb.repo);
+      assert.ok(wRes && wRes.blocked, `Vector (4) Write must block ${label} in ${HEADHONCHO_FILE}`);
+      const eRes = guard.check(
+        'Edit',
+        { file_path: HEADHONCHO_FILE, old_string: '"mission": "ok"', new_string: content },
+        'full',
+        sb.env,
+        sb.repo
+      );
+      assert.ok(eRes && eRes.blocked, `Vector (4) Edit must block ${label} in ${HEADHONCHO_FILE}`);
+    }
+    const v4Proc = runHookProcess(
+      'guard.js',
+      {
+        session_id: 'sess-sync-4',
+        cwd: sb.repo,
+        tool_name: 'Write',
+        tool_input: { file_path: HEADHONCHO_FILE, content: escapedPathRaw },
+      },
+      sb.env,
+      sb.repo
+    );
+    assert.equal(v4Proc.json.hookSpecificOutput.permissionDecision, 'deny');
+
+    // Vector (5): Base64-encoded ghp_... PAT blocked in .headhoncho.json (standard, unpadded, URL-safe, double-encoded, prefixed)
+    const rawPat = ['ghp_', 'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6'].join('');
+    const b64Std = Buffer.from(rawPat, 'utf8').toString('base64');
+    const b64Unpadded = b64Std.replace(/=+$/, '');
+    const b64UrlSafe = b64Unpadded.replace(/\+/g, '-').replace(/\//g, '_');
+    const b64Double = Buffer.from(b64Std, 'utf8').toString('base64');
+    const b64Prefixed = `tok_${b64Std}`;
+
+    for (const [label, encoded] of [
+      ['standard Base64 PAT', b64Std],
+      ['unpadded Base64 PAT', b64Unpadded],
+      ['URL-safe Base64 PAT', b64UrlSafe],
+      ['double-encoded Base64 PAT', b64Double],
+      ['prefixed Base64 PAT', b64Prefixed],
+    ]) {
+      const payloadJson = JSON.stringify({
+        persona: 'mike',
+        charter: { mission: `ref ${encoded}` },
+      });
+      const wRes = guard.check('Write', { file_path: HEADHONCHO_FILE, content: payloadJson }, 'full', sb.env, sb.repo);
+      assert.ok(wRes && wRes.blocked, `Vector (5) Write must block ${label} in ${HEADHONCHO_FILE}`);
+      assert.equal(
+        wRes.reason.includes(rawPat),
+        false,
+        `Denial reason must never echo raw secret value for ${label}`
+      );
+      const eRes = guard.check(
+        'Edit',
+        { file_path: HEADHONCHO_FILE, old_string: '"mission": "ok"', new_string: `"mission": "${encoded}"` },
+        'full',
+        sb.env,
+        sb.repo
+      );
+      assert.ok(eRes && eRes.blocked, `Vector (5) Edit must block ${label} in ${HEADHONCHO_FILE}`);
+    }
+    const v5Proc = runHookProcess(
+      'guard.js',
+      {
+        session_id: 'sess-sync-5',
+        cwd: sb.repo,
+        tool_name: 'Write',
+        tool_input: {
+          file_path: HEADHONCHO_FILE,
+          content: JSON.stringify({ persona: 'mike', charter: { mission: b64Std } }),
+        },
+      },
+      sb.env,
+      sb.repo
+    );
+    assert.equal(v5Proc.json.hookSpecificOutput.permissionDecision, 'deny');
+    assert.equal(v5Proc.json.hookSpecificOutput.permissionDecisionReason.includes(rawPat), false);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test('CREW-SYNC P1 token budget: empty-workspace hooks/session-start.js stays <= 1,100 estimated tokens while keeping core rules and memory hooks', () => {
+  const sb = makeSandbox('hh-tokbudget-');
+  try {
+    const res = runHookProcess(
+      'session-start.js',
+      { session_id: 'sess-empty-budget', cwd: sb.repo },
+      sb.env,
+      sb.repo
+    );
+    assert.ok(res.json && res.json.hookSpecificOutput);
+    assert.equal(res.json.hookSpecificOutput.hookEventName, 'SessionStart');
+    const ctx = res.json.hookSpecificOutput.additionalContext;
+    const stdoutBytes = Buffer.byteLength(res.stdout, 'utf8');
+    const ctxBytes = Buffer.byteLength(ctx, 'utf8');
+    assert.ok(
+      ctxBytes / 4 <= 1100,
+      `Empty-workspace session-start additionalContext exceeded 1,100 tokens: ${(ctxBytes / 4).toFixed(1)} (${ctxBytes} bytes)`
+    );
+    assert.ok(
+      stdoutBytes / 4 <= 1100,
+      `Empty-workspace session-start stdout exceeded 1,100 tokens: ${(stdoutBytes / 4).toFixed(1)} (${stdoutBytes} bytes)`
+    );
+    // Core rules, veto rails, ledger status, and memory digest hook remain intact
+    assert.match(ctx, /HEADHONCHO MODE ACTIVE/);
+    assert.match(ctx, /End every reply with the charter check, the decision or brief, and the accountability proof\./);
+    assert.match(ctx, /SafeGateNonOverridable/);
+    assert.match(ctx, /HeadHoncho Ledger/);
+    assert.match(ctx, /HeadHoncho Memory Digest/);
+  } finally {
+    sb.cleanup();
+  }
+});
