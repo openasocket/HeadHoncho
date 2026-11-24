@@ -11,6 +11,7 @@ const {
   recordGuardBlock,
   readInput,
   emitDeny,
+  getSiblingStoreFiles,
 } = require('./lib');
 const {
   HEADHONCHO_FILE,
@@ -54,7 +55,23 @@ const EDIT_TOOLS = new Set([
 
 const SHELL_TOOLS = new Set(['bash', 'shell', 'run_command', 'terminal']);
 
-const SIBLING_STORE_SET = new Set(Object.values(CREW_PEER_FILES).map((f) => f.toLowerCase()));
+const BUILTIN_SIBLING_STORE_SET = new Set(Object.values(CREW_PEER_FILES).map((f) => f.toLowerCase()));
+
+function getSiblingStoreSet(env = process.env) {
+  const set = new Set(BUILTIN_SIBLING_STORE_SET);
+  try {
+    const dynamicFiles = getSiblingStoreFiles('headhoncho', env || process.env);
+    for (const file of dynamicFiles) {
+      const lower = String(file || '').toLowerCase();
+      if (lower && lower !== HEADHONCHO_FILE && lower !== CREW_POLICY_FILE && lower !== RAINMAKER_INBOX_FILE) {
+        set.add(lower);
+      }
+    }
+  } catch {
+    /* keep built-in 12-peer fallback on registry read failure */
+  }
+  return set;
+}
 
 const SECRET_RULES = [
   { name: 'private key', re: /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----/ },
@@ -809,8 +826,8 @@ function checkHeadhonchoMutation(toolName, toolInput, level, env = process.env) 
   return null;
 }
 
-// 5. Sibling Crew Stores (Strict Single-Owner Hard-Block), .rainmaker-inbox.jsonl & .crew/sparks.yaml Censorship
-function classifyCrewStorePath(normPath) {
+// 5. Sibling Crew Stores (Dynamic Single-Owner Hard-Block), .rainmaker-inbox.jsonl & .crew/sparks.yaml Censorship
+function classifyCrewStorePath(normPath, env = process.env) {
   if (!normPath) return null;
   const p = normPath.replace(/\/+$/, '');
   const base = path.posix.basename(p);
@@ -823,22 +840,22 @@ function classifyCrewStorePath(normPath) {
   if (lowerPath === '.crew/sparks.yaml' || lowerPath.endsWith('/.crew/sparks.yaml')) {
     return { kind: 'sparks', fileName: 'sparks.yaml', path: p };
   }
-  if (SIBLING_STORE_SET.has(cleanBase)) {
+  if (getSiblingStoreSet(env).has(cleanBase)) {
     return { kind: 'sibling-store', fileName: cleanBase, path: p };
   }
   return null;
 }
 
-function checkSiblingAndInboxStores(toolName, toolInput) {
+function checkSiblingAndInboxStores(toolName, toolInput, env = process.env) {
   const tool = normalizeToolName(toolName);
   const inp = toolInput && typeof toolInput === 'object' ? toolInput : {};
 
   if (FILE_TOOLS.has(tool)) {
     const norm = normalizePosixPath(extractFilePath(inp));
-    const target = classifyCrewStorePath(norm);
+    const target = classifyCrewStorePath(norm, env);
     if (!target) return null;
 
-    // Strict Single-Owner Isolation: unconditionally hard-block ALL 12 sibling .<peer>.json stores
+    // Strict Single-Owner Isolation: unconditionally hard-block ALL built-in + dynamically registered sibling .<peer>.json stores
     if (target.kind === 'sibling-store') {
       return {
         kind: 'single-owner-sibling',
@@ -903,7 +920,7 @@ function checkSiblingAndInboxStores(toolName, toolInput) {
     const cmd = payload(toolName, inp);
     const targets = extractShellMutatedPaths(cmd);
     for (const t of targets) {
-      const target = classifyCrewStorePath(t.norm);
+      const target = classifyCrewStorePath(t.norm, env);
       if (!target) continue;
       if (target.kind === 'sibling-store') {
         return {
@@ -1064,8 +1081,8 @@ function check(toolOrEvent, toolInputOrLevel, levelOrEnv, envArg, cwdArg) {
     return { blocked: true, kind: 'memory-poisoning', reason: memReason };
   }
 
-  // 5. Sibling Crew Stores (Strict Single-Owner Hard-Block), .rainmaker-inbox.jsonl & .crew/sparks.yaml Censorship
-  const siblingRes = checkSiblingAndInboxStores(toolName, toolInput);
+  // 5. Sibling Crew Stores (Dynamic Single-Owner Hard-Block), .rainmaker-inbox.jsonl & .crew/sparks.yaml Censorship
+  const siblingRes = checkSiblingAndInboxStores(toolName, toolInput, safeEnv);
   if (siblingRes) {
     return { blocked: true, kind: siblingRes.kind, reason: siblingRes.reason };
   }
@@ -1108,6 +1125,7 @@ module.exports = {
   FILE_TOOLS,
   EDIT_TOOLS,
   SHELL_TOOLS,
+  getSiblingStoreSet,
   normalizePosixPath,
   payload,
   extractShellMutatedPaths,

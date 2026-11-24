@@ -6,6 +6,7 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { pathToFileURL } = require('node:url');
+const { spawnSync } = require('node:child_process');
 
 const installer = require('../scripts/install-all');
 
@@ -558,5 +559,135 @@ test('syncAllHarnesses prunes superseded Claude/Codex/Grok caches in isolated te
     assert.match(grokToml, /enabled = \["neckbeard", "headhoncho"\]/);
   } finally {
     fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// 5. Canon §4.5 Self-Describing Manifest & Atomic Drop-In Presence Registry
+// ============================================================================
+
+test('crew-persona.json matches locked Canon §4.5 schema, package.json version, and actual skills/ directories', () => {
+  const pkg = readJson('package.json');
+  const manifestPath = path.join(REPO_ROOT, 'crew-persona.json');
+  assert.equal(fs.existsSync(manifestPath), true, 'Missing repo-root crew-persona.json');
+
+  const manifest = installer.loadAndValidatePersonaManifest(manifestPath);
+  const actualSkills = fs
+    .readdirSync(path.join(REPO_ROOT, 'skills'), { withFileTypes: true })
+    .filter((d) => d.isDirectory())
+    .map((d) => d.name)
+    .sort();
+
+  assert.equal(manifest.schemaVersion, 1);
+  assert.equal(manifest.id, 'headhoncho');
+  assert.equal(manifest.handle, 'HeadHoncho');
+  assert.equal(manifest.version, pkg.version);
+  assert.equal(manifest.kind, 'universal');
+  assert.equal(manifest.squad, 'governance');
+  assert.equal(manifest.pipelinePriority, 10);
+  assert.equal(manifest.storeFile, '.headhoncho.json');
+  assert.equal(manifest.wireEnvelope, '[HEADHONCHO-DIRECTIVE]');
+  assert.deepEqual(manifest.alterEgos, [
+    { id: 'mike', name: 'Mandate Mike' },
+    { id: 'michele', name: 'Mandate Michele' },
+  ]);
+  assert.equal(manifest.themePosture, 'dual-adaptive');
+  assert.deepEqual(manifest.gates, ['Charter-Aligned', 'Decisive', 'Accountable']);
+  assert.equal(
+    manifest.pushbackDomain,
+    'Charter drift, unresolved cross-VP stalemates, Chairman Veto boundaries, portfolio budget overrun'
+  );
+  assert.deepEqual([...manifest.skills].sort(), actualSkills);
+  assert.equal(manifest.memoryNamespace, 'memory/agents/headhoncho');
+  assert.equal(manifest.enclaveAware, true);
+  assert.equal(manifest.installerScript, 'scripts/install-all.js');
+  assert.ok(installer.SYNC_ITEMS.includes('crew-persona.json'), 'SYNC_ITEMS must include crew-persona.json');
+});
+
+test('scripts/install-all.js atomically writes $CREW_CONFIG_DIR/registry/personas/headhoncho.json + presence.jsonl and writes nothing on --dry-run', () => {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'hh-reg-'));
+  const tmpHome = path.join(tmpRoot, 'home');
+  const crewDir = path.join(tmpRoot, 'crew-cfg');
+  fs.mkdirSync(tmpHome, { recursive: true });
+
+  const env = {
+    PATH: process.env.PATH || '/usr/bin:/bin',
+    HOME: tmpHome,
+    USERPROFILE: tmpHome,
+    XDG_CONFIG_HOME: path.join(tmpHome, '.config'),
+    CREW_CONFIG_DIR: crewDir,
+  };
+
+  try {
+    const expectedDescriptor = path.join(crewDir, 'registry', 'personas', 'headhoncho.json');
+    const expectedPresence = path.join(crewDir, 'registry', 'presence.jsonl');
+
+    // 1. CLI --dry-run logs target path cleanly and creates ZERO files/dirs under CREW_CONFIG_DIR
+    const dryCli = spawnSync(
+      process.execPath,
+      [path.join(REPO_ROOT, 'scripts', 'install-all.js'), '--dry-run', '--no-pull'],
+      { env, encoding: 'utf8', timeout: 15000 }
+    );
+    assert.equal(dryCli.status, 0, `install-all.js --dry-run failed: ${dryCli.stderr}`);
+    assert.match(dryCli.stdout, /DRY RUN/);
+    assert.ok(
+      dryCli.stdout.includes(expectedDescriptor),
+      `--dry-run output must log target descriptor path ${expectedDescriptor}, got:\n${dryCli.stdout}`
+    );
+    assert.equal(fs.existsSync(crewDir), false, '--dry-run must NOT create CREW_CONFIG_DIR');
+    assert.equal(fs.existsSync(expectedDescriptor), false, '--dry-run must NOT write headhoncho.json');
+    assert.equal(fs.existsSync(expectedPresence), false, '--dry-run must NOT write presence.jsonl');
+
+    // 2. Live sync writes ONLY headhoncho.json (atomic tmp+rename) and appends one <4096B LF-only JSONL presence event
+    // Pre-seed a sibling persona descriptor to prove HeadHoncho never overwrites sibling descriptors
+    const personasDir = path.join(crewDir, 'registry', 'personas');
+    fs.mkdirSync(personasDir, { recursive: true });
+    const siblingPath = path.join(personasDir, 'neckbeard.json');
+    const siblingPayload = JSON.stringify({ id: 'neckbeard', storeFile: '.neckbeard.json' }) + '\n';
+    fs.writeFileSync(siblingPath, siblingPayload, 'utf8');
+
+    const liveReport = installer.syncAllHarnesses({
+      env: { ...env, PATH: '' },
+      dryRun: false,
+      autoPull: false,
+      skipCli: true,
+    });
+    assert.equal(liveReport.registry.registered, true);
+    assert.equal(liveReport.registry.descriptorPath, expectedDescriptor);
+    assert.equal(liveReport.registry.presenceLogPath, expectedPresence);
+
+    // Descriptor written cleanly with zero leftover .tmp files and sibling untouched
+    const personaFiles = fs.readdirSync(personasDir).sort();
+    assert.deepEqual(personaFiles, ['headhoncho.json', 'neckbeard.json']);
+    assert.equal(fs.readFileSync(siblingPath, 'utf8'), siblingPayload);
+
+    const writtenDesc = JSON.parse(fs.readFileSync(expectedDescriptor, 'utf8'));
+    assert.equal(writtenDesc.id, 'headhoncho');
+    assert.equal(writtenDesc.pipelinePriority, 10);
+    assert.equal(writtenDesc.storeFile, '.headhoncho.json');
+    assert.equal(writtenDesc.wireEnvelope, '[HEADHONCHO-DIRECTIVE]');
+
+    // Presence JSONL event strictly < 4096B, LF-only, required fields present
+    const presenceRaw = fs.readFileSync(expectedPresence, 'utf8');
+    assert.equal(presenceRaw.includes('\r'), false, 'presence.jsonl must be LF-only');
+    assert.equal(presenceRaw.endsWith('\n'), true, 'presence.jsonl must end with LF');
+    const lines = presenceRaw.trim().split('\n');
+    assert.equal(lines.length, 1);
+    assert.ok(Buffer.byteLength(lines[0] + '\n', 'utf8') < 4096);
+    const ev = JSON.parse(lines[0]);
+    assert.equal(ev.event, 'installed');
+    assert.equal(ev.id, 'headhoncho');
+    assert.equal(ev.handle, 'HeadHoncho');
+    assert.equal(ev.version, '0.1.0');
+    assert.equal(ev.pipelinePriority, 10);
+    assert.equal(ev.storeFile, '.headhoncho.json');
+    assert.ok(!Number.isNaN(Date.parse(ev.tsIso)), 'presence event tsIso must be valid ISO timestamp');
+
+    // Second registration appends a second LF-only event line cleanly
+    installer.registerCrewPresence({ env, dryRun: false });
+    const linesAfterSecond = fs.readFileSync(expectedPresence, 'utf8').trim().split('\n');
+    assert.equal(linesAfterSecond.length, 2);
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
 });
