@@ -1,8 +1,8 @@
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.svg">
-    <source media="(prefers-color-scheme: light)" srcset="assets/logo.svg">
-    <img src="assets/logo.svg" alt="HeadHoncho — Mandate Mike / Michele (Dual-Mode Executive Governance)" width="540">
+    <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dual-dark.png">
+    <source media="(prefers-color-scheme: light)" srcset="assets/hero-dual.png">
+    <img src="assets/hero-dual.png" alt="HeadHoncho — Mandate Mike &amp; Mandate Michele (Dual-Mode Executive Governance)" width="880">
   </picture>
 </p>
 
@@ -39,6 +39,10 @@
   <strong>Dual-mode executive governance for the Crew Universe: Acting CEO on Autopilot or Chief of Staff hands-on, enforcing Founder Charter rails, Chairman's Veto, and 60-second Delta-Only Board Briefs.</strong><br>
   <sub>Visual Posture: Dual Adaptive (<strong>Boardroom Ivory</strong> light default / <strong>Walnut &amp; Brass</strong> dark) · Brand Display Harmony: Didot <code>C✦</code> / <code>Crew✦</code></sub>
 </p>
+
+| Default Persona: **Mandate Mike** (`/headhoncho mike`) | Companion Persona: **Mandate Michele** (`/headhoncho michele`) |
+| :---: | :---: |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="assets/mike-dark.png"><source media="(prefers-color-scheme: light)" srcset="assets/mike.png"><img src="assets/mike.png" width="200" alt="Mandate Mike (Michael)"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/michele-dark.png"><source media="(prefers-color-scheme: light)" srcset="assets/michele.png"><img src="assets/michele.png" width="200" alt="Mandate Michele"></picture> |
 
 ---
 
