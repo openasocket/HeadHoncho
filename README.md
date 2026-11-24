@@ -106,9 +106,9 @@ Also natively parses and emits `[CREW-PUSHBACK id=<id> from=<persona> severity=<
 
 ---
 
-## Planned Skills, Subagents & Architecture
+## Skills, Subagents & Architecture
 
-> **Bootstrap Status:** This repository is initialized with its canonical Crew Persona Contract (`AGENTS.md`, `CREW_PROTOCOL.md`, `README.md`, `.gitignore`, `LICENSE`) and a hardened 5-phase Maestro Auto Run build playbook in [`.maestro/playbooks/2026-11-23-HeadHoncho-Build/`](.maestro/playbooks/2026-11-23-HeadHoncho-Build/) covering the full runtime, exact 13-persona `CREW_PIPELINE_ORDER`, unified `$CREW_CONFIG_DIR` 3-Tier Memory, 8-harness adapters, vendored Dual Adaptive visual `assets/`, and adversarial test suite.
+> **Build Status:** Complete (`v0.1.0`) — full zero-dependency governance runtime (`hooks/`), exact 13-persona `CREW_PIPELINE_ORDER`, unified `$CREW_CONFIG_DIR` 3-Tier Memory & Hard Compliance Compartment Wall, 8-harness manifests & native OpenCode/Pi adapters, hermetic `scripts/install-all.js`, vendored Dual Adaptive visual `assets/`, and 20-suite `node:test` verification (`test/*.test.js`).
 
 ### Skills
 | Skill | Role |
@@ -131,7 +131,7 @@ Standing Board Briefs and governance triggers integrate cleanly with **Crew Spar
 
 ## Multi-Harness Installation (Exact 8 Harnesses)
 
-Once the build playbook completes, HeadHoncho installs across all 8 compatible AI coding harnesses in one hermetic command (zero shell interpolation, safe `.cmd` shim resolution, `^[a-z0-9-]+$` Grok TOML merge, and superseded cache-version pruning):
+HeadHoncho installs across all 8 compatible AI coding harnesses in one hermetic command (zero shell interpolation, safe `.cmd` shim resolution, `^[a-z0-9-]+$` Grok TOML merge, and superseded cache-version pruning):
 
 ```bash
 node scripts/install-all.js
