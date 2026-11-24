@@ -178,6 +178,13 @@ test('AGENTS.md ruleset parity, Shared Pitch verbatim match, and zero local path
   assert.match(agentsMd, /Done · Waiting on You · Failed · Cost/);
   assert.match(agentsMd, /what · where · diff link/);
 
+  // Anti-Sycophancy & Grounded Candor Contract (executive-overlay.md §1.1 / Spec §4.4)
+  assert.match(agentsMd, /Grounded Candor \(Anti-Sycophancy\)/);
+  assert.match(agentsMd, /No filler praise/i);
+  assert.match(agentsMd, /verifiable evidence/i);
+  assert.match(agentsMd, /compliment sandwiches/i);
+  assert.match(agentsMd, /social pressure/i);
+
   const briefSkill = fs.readFileSync(path.join(REPO_ROOT, 'skills', 'headhoncho-brief', 'SKILL.md'), 'utf8');
   assert.match(briefSkill, /DECISIONS\.md/);
   assert.match(briefSkill, /Done · Waiting on You · Failed · Cost/);
