@@ -4,7 +4,7 @@
 
 Context: Implement HeadHoncho's unified `$CREW_CONFIG_DIR` 3-Tier Memory & Self-Improvement engine (`hooks/memory.js`) and `PreToolUse` security/governance guard (`hooks/guard.js`) per `CREW_PROTOCOL.md` §2 & §6 and `SPEC.md`. Zero external dependencies, fail-closed security semantics, Node >= 18. NEVER create divergent per-persona config roots or repo-root skill-dump folders—ALL memory files live strictly under `$CREW_CONFIG_DIR` (defaults to `~/.config/crew`).
 
-- [ ] Implement `hooks/memory.js` delivering the exact Unified `$CREW_CONFIG_DIR` 3-Tier Memory & Self-Improvement Contract (`Crew/docs/11` §4.3):
+- [x] Implement `hooks/memory.js` delivering the exact Unified `$CREW_CONFIG_DIR` 3-Tier Memory & Self-Improvement Contract (`Crew/docs/11` §4.3):
   - Constants & Path Resolution:
     - `PERSONA_ID = 'headhoncho'`, `COMPARTMENTS = ['commercial', 'cmmc', 'finsec', 'hipaa']`, `REGULATED_COMPARTMENTS = new Set(['cmmc', 'finsec', 'hipaa'])`, `BUCKETS = ['preferences', 'insights', 'learned-skills', 'dead-ends']` (accepting `'learnedSkills'` → `'learned-skills'` and `'deadEnds'` → `'dead-ends'` aliases).
     - `SAFE_SLUG_RE = /^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$/` (rejecting path traversal, slashes, dots, spaces, and control characters on `enclaveId`, `teamSlug`, and learned-skill `<slug>`).
@@ -44,6 +44,7 @@ Context: Implement HeadHoncho's unified `$CREW_CONFIG_DIR` 3-Tier Memory & Self-
   - **Transparent Human Control (Memory Inspector):**
     - `inspectMemory(root, { compartment, enclaveId, bucket }, env)`, `pinMemory(root, bucket, id, pinned, env)`, `editMemory(root, bucket, id, patch, meta, env)` (re-runs `assertMemoryWriteAuthority` & censorship!), `forgetMemory(root, bucket, id, env)`, and `resetMemory(root, { bucket, keepPinned, compartment, enclaveId }, env)`.
   - Verify module loads cleanly via `node -e "const m=require('./hooks/memory'); for (const fn of ['resolveMemoryPaths','assertMemoryWriteAuthority','assertCompartmentIsolation','upsertPreference','recordInsight','saveLearnedSkill','recordDeadEnd','readTeamCanonTruth','appendTeamCausalGraph','scoreMemoryGrpo','selectDeviationMemories','formatCompactMemoryDigest','inspectMemory','pinMemory','editMemory','forgetMemory','resetMemory']) if(typeof m[fn]!=='function') throw new Error('MISSING_'+fn); console.log('MEMORY_MODULE_OK');"`.
+  - Completion note: Implemented `hooks/memory.js` with exact commercial and regulated (`enclaves/<enclave-id>/`) `$CREW_CONFIG_DIR` 3-Tier path resolution with strict `SAFE_SLUG_RE` + `path.resolve` containment, `<4096B` LF-only Unified Record Envelope (`0o700`/`0o600`), Anti-Memory-Poisoning Gate (`assertMemoryWriteAuthority`), Hard Compliance Compartment Wall (`assertCompartmentIsolation`), all 4 bounded Tier-1 buckets with 30-day staleness decay and deterministic SHA-256 `failureHash`, Tier-2 team canon-truth/causal-graph, Tier-3 GRPO passive scoring & deviation-driven top-K selection (`<= 2500` tok) + compact digest (`<= 800` tok), and all 5 Memory Inspector operations; verified `MEMORY_MODULE_OK` and `MEMORY_DEEP_ASSERTIONS_OK`.
 
 - [ ] Implement `hooks/guard.js` as HeadHoncho's `PreToolUse` Security, Chairman's Veto, `.ai-audit/` VIBES, `.crew.json` & Anti-Memory-Poisoning Guard:
   - Enforce across `full` and `paranoid` levels (`lite`/`off` pass through; `HEADHONCHO_GUARD=0` disables):
