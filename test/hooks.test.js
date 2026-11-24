@@ -1,0 +1,1197 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawnSync, execFileSync } = require('node:child_process');
+
+const {
+  CREW_PIPELINE_ORDER,
+  CREW_STORE_FILES,
+  detectCrewEnsemble,
+  formatEnsembleRules,
+} = require('../hooks/ensemble');
+
+const {
+  normalizeLevel,
+  normalizePersona,
+  personaLabel,
+  normalizeMode,
+  normalizePosture,
+  postureForMode,
+  modeLabel,
+  crewConfigDir,
+  readLevel,
+  writeLevel,
+  readGuardStats,
+  estimateTokens,
+  truncateToTokenBudget,
+  rules,
+} = require('../hooks/lib');
+
+const {
+  HEADHONCHO_FILE,
+  CREW_POLICY_FILE,
+  RAINMAKER_INBOX_FILE,
+  MAX_JSONL_LINE_BYTES,
+  MAX_DIGEST_TOKENS,
+  CREW_PEER_FILES,
+  PEER_DOMAINS,
+  checkHeadhonchoJson,
+  checkCrewStoreJson,
+  localLedgerFile,
+  sharedLedgerFile,
+  readLedger,
+  writeLedger,
+  readCrewPolicy,
+  readSparkConfig,
+  readInbox,
+  appendInboxProposal,
+  resolveOperatingMode,
+  transitionMode,
+  validateChairmanVeto,
+  parseCrewPushback,
+  formatCrewPushback,
+  parseCrewSync,
+  formatCrewSync,
+  formatDecisionEnvelope,
+  arbitratePushback,
+  recordDecision,
+  readVibesSummary,
+  acceptVerifiedValue,
+  computeDeltaBrief,
+  formatLedgerContext,
+} = require('../hooks/ledger');
+
+const guard = require('../hooks/guard');
+const { parseCommand, handleSubcommand } = require('../hooks/prompt');
+const { buildSessionStartContext } = require('../hooks/session-start');
+const { buildSubagentStartContext } = require('../hooks/subagent-start');
+
+const REPO_ROOT = path.resolve(__dirname, '..');
+const HOOKS_DIR = path.join(REPO_ROOT, 'hooks');
+
+function makeSandbox(prefix = 'hh-hooks-') {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const home = path.join(root, 'home');
+  const repo = path.join(root, 'repo');
+  const crewCfg = path.join(root, 'crew-config');
+  const stateDir = path.join(root, 'state');
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(crewCfg, { recursive: true });
+  fs.mkdirSync(stateDir, { recursive: true });
+
+  const env = {
+    PATH: process.env.PATH || '/usr/bin:/bin',
+    HOME: home,
+    USERPROFILE: home,
+    XDG_CONFIG_HOME: path.join(home, '.config'),
+    CREW_CONFIG_DIR: crewCfg,
+    HEADHONCHO_STATE_DIR: stateDir,
+  };
+
+  return {
+    root,
+    home,
+    repo,
+    crewCfg,
+    stateDir,
+    env,
+    cleanup() {
+      fs.rmSync(root, { recursive: true, force: true });
+    },
+  };
+}
+
+function runHookProcess(scriptName, stdinPayload, env, cwd) {
+  const scriptPath = path.join(HOOKS_DIR, scriptName);
+  const res = spawnSync(process.execPath, [scriptPath], {
+    cwd,
+    env,
+    input: typeof stdinPayload === 'string' ? stdinPayload : JSON.stringify(stdinPayload),
+    encoding: 'utf8',
+    timeout: 10000,
+    shell: false,
+  });
+  assert.equal(res.error, undefined, `${scriptName} spawn error: ${res.error && res.error.message}`);
+  assert.equal(res.status, 0, `${scriptName} exited non-zero (${res.status}): ${res.stderr}`);
+  const stdout = String(res.stdout || '').trim();
+  return {
+    stdout,
+    stderr: String(res.stderr || '').trim(),
+    json: stdout ? JSON.parse(stdout) : null,
+  };
+}
+
+// ============================================================================
+// 1. Exact 13-Persona CREW_PIPELINE_ORDER & Ensemble Coexistence
+// ============================================================================
+
+test('CREW_PIPELINE_ORDER matches canonical 13-persona list verbatim and singleton/multi-peer leader election works', () => {
+  const expectedOrder = [
+    'headhoncho',
+    'rainmaker',
+    'propellerhead',
+    'neckbeard',
+    'hipster',
+    'edgelord',
+    'infrasmith',
+    'storyteller',
+    'cloutchaser',
+    'userchamp',
+    'redline',
+    'measureup',
+    'dealmaker',
+  ];
+  assert.deepEqual(CREW_PIPELINE_ORDER, expectedOrder);
+  assert.equal(Object.keys(CREW_STORE_FILES).length, 13);
+  for (const id of expectedOrder) {
+    assert.equal(CREW_STORE_FILES[id], `.${id}.json`);
+  }
+
+  const sb = makeSandbox('hh-ensemble-');
+  try {
+    // Clean sandbox: singleton detection (only self)
+    const soloDetected = detectCrewEnsemble('headhoncho', sb.repo, sb.env);
+    assert.equal(soloDetected.isEnsemble, false);
+    assert.equal(soloDetected.isEnsembleLeader, true);
+    assert.equal(soloDetected.leaderId, 'headhoncho');
+    assert.deepEqual(soloDetected.installedPeers, ['headhoncho']);
+
+    // Seed peers across multiple harnesses + repo stores
+    fs.writeFileSync(path.join(sb.repo, '.neckbeard.json'), '{"safeGate":"PASS"}\n');
+    fs.writeFileSync(path.join(sb.repo, '.rainmaker.json'), '{"budgetCapUsd":100}\n');
+    fs.mkdirSync(path.join(sb.home, '.claude', 'plugins', 'cache', 'redline'), { recursive: true });
+    fs.mkdirSync(path.join(sb.home, '.grok', 'installed-plugins', 'dealmaker-local'), { recursive: true });
+    fs.mkdirSync(path.join(sb.home, '.gemini', 'config', 'plugins', 'infrasmith'), { recursive: true });
+    fs.mkdirSync(path.join(sb.home, '.config', 'opencode', 'plugins'), { recursive: true });
+    fs.writeFileSync(path.join(sb.home, '.config', 'opencode', 'plugins', 'userchamp.mjs'), 'export default {};\n');
+
+    // CREW_SOLO_PERSONA=headhoncho forces singleton mode even with peers present
+    const forcedSolo = detectCrewEnsemble('headhoncho', sb.repo, {
+      ...sb.env,
+      CREW_SOLO_PERSONA: 'headhoncho',
+    });
+    assert.equal(forcedSolo.isEnsemble, false);
+    assert.equal(forcedSolo.isEnsembleLeader, true);
+    assert.deepEqual(forcedSolo.installedPeers, ['headhoncho']);
+
+    const soloRawRules = rules('full', 'mike', 'chief-of-staff');
+    assert.equal(formatEnsembleRules(soloRawRules, forcedSolo), soloRawRules);
+    assert.match(soloRawRules, /End every reply with the charter check/i);
+
+    // Multi-peer ensemble with headhoncho present -> headhoncho leads
+    const hhEnsemble = detectCrewEnsemble('headhoncho', sb.repo, sb.env);
+    assert.equal(hhEnsemble.isEnsemble, true);
+    assert.equal(hhEnsemble.isEnsembleLeader, true);
+    assert.equal(hhEnsemble.leaderId, 'headhoncho');
+    assert.deepEqual(hhEnsemble.installedPeers, [
+      'headhoncho',
+      'rainmaker',
+      'neckbeard',
+      'infrasmith',
+      'userchamp',
+      'redline',
+      'dealmaker',
+    ]);
+
+    const adaptedLeader = formatEnsembleRules(soloRawRules, hhEnsemble);
+    assert.match(adaptedLeader, /^\[Crew Universe Ensemble Active: headhoncho -> rainmaker -> neckbeard -> infrasmith -> userchamp -> redline -> dealmaker\]/);
+    assert.match(
+      adaptedLeader,
+      /When acting as the lead specialist for this domain \(or when invoked directly via its slash command \/ subagent\), end your reply with the charter check/i
+    );
+    assert.doesNotMatch(adaptedLeader, /End every reply with the charter check/i);
+
+    // Subset without headhoncho: rainmaker leads over neckbeard/redline/dealmaker
+    const rmEnsemble = detectCrewEnsemble('rainmaker', sb.repo, sb.env);
+    assert.equal(rmEnsemble.isEnsemble, true);
+    assert.equal(rmEnsemble.leaderId, 'rainmaker');
+    assert.equal(rmEnsemble.isEnsembleLeader, true);
+
+    // Non-leader persona in ensemble with headhoncho store present -> does NOT emit banner
+    fs.writeFileSync(path.join(sb.repo, HEADHONCHO_FILE), JSON.stringify({ persona: 'mike' }) + '\n');
+    const nbEnsemble = detectCrewEnsemble('neckbeard', sb.repo, sb.env);
+    assert.equal(nbEnsemble.isEnsemble, true);
+    assert.equal(nbEnsemble.leaderId, 'headhoncho');
+    assert.equal(nbEnsemble.isEnsembleLeader, false);
+    const adaptedFollower = formatEnsembleRules(soloRawRules, nbEnsemble);
+    assert.doesNotMatch(adaptedFollower, /\[Crew Universe Ensemble Active:/);
+    assert.match(adaptedFollower, /When acting as the lead specialist for this domain/i);
+
+    // Full 13-persona subset test (all 12 peer stores + headhoncho)
+    for (const [peerId, fileName] of Object.entries(CREW_PEER_FILES)) {
+      fs.writeFileSync(path.join(sb.repo, fileName), JSON.stringify({ status: 'ok', peer: peerId }) + '\n');
+    }
+    const full13 = detectCrewEnsemble('headhoncho', sb.repo, sb.env);
+    assert.deepEqual(full13.installedPeers, expectedOrder);
+    assert.equal(full13.leaderId, 'headhoncho');
+    assert.equal(full13.isEnsembleLeader, true);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test('SessionStart and SubagentStart emit <= 800-token compact store digest with zero raw .json dumps', () => {
+  const sb = makeSandbox('hh-session-');
+  try {
+    // Populate a rich ledger + all 12 sibling peer stores so raw JSON would be huge
+    const manyDecisions = Array.from({ length: 12 }, (_, i) => ({
+      id: `HH-${String(i + 1).padStart(2, '0')}`,
+      mode: 'acting-ceo',
+      posture: 'autopilot',
+      topic: `Cross-VP governance conflict #${i + 1}`,
+      decision: `Ruling #${i + 1} enforcing Charter boundaries without adding bridges`,
+      dissentNoted: `Dissent #${i + 1} tracked for v0.2`,
+      nextOwner: 'neckbeard',
+      proof: `verified-proof-${i + 1}`,
+    }));
+    writeLedger(
+      sb.repo,
+      {
+        persona: 'michele',
+        mode: 'acting-ceo',
+        charter: {
+          mission: 'Ship high-leverage governance with strict zero-regression controls',
+          hardBudgetCapUsd: 120,
+        },
+        decisions: manyDecisions,
+      },
+      sb.env
+    );
+    for (const [peerId, fileName] of Object.entries(CREW_PEER_FILES)) {
+      fs.writeFileSync(
+        path.join(sb.repo, fileName),
+        JSON.stringify({
+          peerId,
+          safeGate: 'PASS',
+          glassStatus: 'PASS',
+          policyStatus: 'PASS',
+          rollbackReady: true,
+          marginStatus: 'PASS',
+          openBreaches: 0,
+          rawBlobSentinel: 'RAW_JSON_DUMP_MUST_NEVER_APPEAR_IN_CONTEXT',
+        }) + '\n'
+      );
+    }
+
+    const digest = formatLedgerContext(sb.repo, sb.env, { includeCrewPeers: true });
+    assert.ok(digest.length > 0);
+    assert.ok(
+      estimateTokens(digest) <= MAX_DIGEST_TOKENS,
+      `Ledger digest exceeded ${MAX_DIGEST_TOKENS} tokens: ${estimateTokens(digest)}`
+    );
+    assert.doesNotMatch(digest, /RAW_JSON_DUMP_MUST_NEVER_APPEAR_IN_CONTEXT/);
+    assert.doesNotMatch(digest, /"hardBudgetCapUsd"\s*:/);
+    assert.match(digest, /Crew Peers \[active\]/);
+
+    // Real stdin/stdout invocation of session-start.js
+    const ssRes = runHookProcess(
+      'session-start.js',
+      { session_id: 'sess-compact-1', cwd: sb.repo },
+      sb.env,
+      sb.repo
+    );
+    assert.ok(ssRes.json && ssRes.json.hookSpecificOutput);
+    assert.equal(ssRes.json.hookSpecificOutput.hookEventName, 'SessionStart');
+    const ssCtx = ssRes.json.hookSpecificOutput.additionalContext;
+    assert.match(ssCtx, /Mandate Michele/);
+    assert.match(ssCtx, /Acting CEO \[autopilot\]/);
+    assert.match(ssCtx, /HeadHoncho Ledger/);
+    assert.match(ssCtx, /HeadHoncho Memory Digest/);
+    assert.doesNotMatch(ssCtx, /RAW_JSON_DUMP_MUST_NEVER_APPEAR_IN_CONTEXT/);
+    assert.doesNotMatch(ssCtx, /"vetoRails"\s*:/);
+
+    // Real stdin/stdout invocation of subagent-start.js
+    const saRes = runHookProcess(
+      'subagent-start.js',
+      {
+        session_id: 'sess-compact-1',
+        cwd: sb.repo,
+        task: 'Audit cross-VP arbitration boundaries',
+        domain: 'security',
+      },
+      sb.env,
+      sb.repo
+    );
+    assert.ok(saRes.json && saRes.json.hookSpecificOutput);
+    assert.equal(saRes.json.hookSpecificOutput.hookEventName, 'SubagentStart');
+    const saCtx = saRes.json.hookSpecificOutput.additionalContext;
+    assert.match(saCtx, /HeadHoncho Ledger/);
+    assert.doesNotMatch(saCtx, /RAW_JSON_DUMP_MUST_NEVER_APPEAR_IN_CONTEXT/);
+
+    // HEADHONCHO_SUBAGENTS=0 disables subagent-start.js
+    const saDisabled = runHookProcess(
+      'subagent-start.js',
+      { session_id: 'sess-compact-1', cwd: sb.repo, task: 'disabled check' },
+      { ...sb.env, HEADHONCHO_SUBAGENTS: '0' },
+      sb.repo
+    );
+    assert.equal(saDisabled.stdout, '');
+
+    // Session level=off yields empty output
+    writeLevel('sess-off-1', 'off', sb.env);
+    assert.equal(buildSessionStartContext({ session_id: 'sess-off-1', cwd: sb.repo }, sb.env), '');
+    assert.equal(buildSubagentStartContext({ session_id: 'sess-off-1', cwd: sb.repo }, sb.env), '');
+  } finally {
+    sb.cleanup();
+  }
+});
+
+// ============================================================================
+// 2. Persona & Dual-Mode (Acting CEO <-> Chief of Staff) Transitions
+// ============================================================================
+
+test('Persona toggles, isolated HEADHONCHO_STATE_DIR levels, and Dual-Mode transitions with .crew.json posture sync', () => {
+  const sb = makeSandbox('hh-modes-');
+  try {
+    // Persona normalization
+    assert.equal(normalizePersona('mike'), 'mike');
+    assert.equal(normalizePersona('michael'), 'mike');
+    assert.equal(normalizePersona('mandate-mike'), 'mike');
+    assert.equal(normalizePersona('michele'), 'michele');
+    assert.equal(normalizePersona('michelle'), 'michele');
+    assert.equal(personaLabel('mike'), 'Mandate Mike (Michael)');
+    assert.equal(personaLabel('michele'), 'Mandate Michele');
+
+    // Level normalization & isolated HEADHONCHO_STATE_DIR per-session isolation
+    assert.equal(normalizeLevel('lite'), 'lite');
+    assert.equal(normalizeLevel('full'), 'full');
+    assert.equal(normalizeLevel('paranoid'), 'paranoid');
+    assert.equal(normalizeLevel('ultra'), 'paranoid');
+    assert.equal(normalizeLevel('off'), 'off');
+    assert.equal(normalizeLevel('bogus'), null);
+
+    writeLevel('session-A', 'lite', sb.env);
+    writeLevel('session-B', 'ultra', sb.env);
+    writeLevel('session-C', 'off', sb.env);
+    assert.equal(readLevel('session-A', sb.env), 'lite');
+    assert.equal(readLevel('session-B', sb.env), 'paranoid');
+    assert.equal(readLevel('session-C', sb.env), 'off');
+    assert.equal(readLevel('session-unseen', sb.env), 'full');
+
+    // Dual-mode normalization across all posture aliases
+    for (const alias of ['autopilot', 'board', 'owner', 'acting-ceo', 'ceo']) {
+      assert.equal(normalizeMode(alias), 'acting-ceo');
+      assert.equal(normalizePosture(alias), 'autopilot');
+      assert.equal(postureForMode(alias), 'autopilot');
+      assert.equal(modeLabel(alias), 'Acting CEO');
+    }
+    for (const alias of ['hands-on', 'critical-only', 'strategic', 'boardroom', 'chief-of-staff', 'cos']) {
+      assert.equal(normalizeMode(alias), 'chief-of-staff');
+      assert.equal(normalizePosture(alias), 'hands-on');
+      assert.equal(postureForMode(alias), 'hands-on');
+      assert.equal(modeLabel(alias), 'Chief of Staff');
+    }
+
+    // Read-only .crew.json escalationThreshold posture sync (when no explicit modeOverride)
+    fs.writeFileSync(
+      path.join(sb.repo, CREW_POLICY_FILE),
+      JSON.stringify({ escalationThreshold: 'autopilot', missionBudgetCapUsd: 40 }) + '\n'
+    );
+    const crewPol = readCrewPolicy(sb.repo);
+    assert.equal(crewPol.escalationThreshold, 'autopilot');
+    assert.equal(crewPol.missionBudgetCapUsd, 40);
+
+    const syncedFromCrew = resolveOperatingMode(null, crewPol);
+    assert.equal(syncedFromCrew.mode, 'acting-ceo');
+    assert.equal(syncedFromCrew.posture, 'autopilot');
+    assert.equal(syncedFromCrew.source, 'crew-policy');
+
+    // Change .crew.json to boardroom -> Chief of Staff
+    fs.writeFileSync(
+      path.join(sb.repo, CREW_POLICY_FILE),
+      JSON.stringify({ escalationThreshold: 'boardroom', missionBudgetCapUsd: 40 }) + '\n'
+    );
+    const syncedBoardroom = resolveOperatingMode(null, readCrewPolicy(sb.repo));
+    assert.equal(syncedBoardroom.mode, 'chief-of-staff');
+    assert.equal(syncedBoardroom.posture, 'hands-on');
+
+    // Explicit transitionMode overrides .crew.json without mutating .crew.json
+    const beforeCrewText = fs.readFileSync(path.join(sb.repo, CREW_POLICY_FILE), 'utf8');
+    const toCeo = transitionMode(sb.repo, 'autopilot', sb.env);
+    assert.equal(toCeo.mode, 'acting-ceo');
+    assert.equal(toCeo.posture, 'autopilot');
+    assert.equal(fs.readFileSync(path.join(sb.repo, CREW_POLICY_FILE), 'utf8'), beforeCrewText);
+
+    const resolvedAfterOverride = resolveOperatingMode(readLedger(sb.repo, sb.env), readCrewPolicy(sb.repo));
+    assert.equal(resolvedAfterOverride.mode, 'acting-ceo');
+    assert.equal(resolvedAfterOverride.source, 'explicit');
+
+    // Acting CEO issues binding [HEADHONCHO-DECISION] ruling within Charter bounds
+    const pb = {
+      id: 'PB-MODE-1',
+      from: 'neckbeard',
+      vs: 'storyteller',
+      severity: 'strategic',
+      conflict: 'Demo export flag bypasses auth middleware',
+      evidence: 'Missing JWT check on /export route',
+      recommendation: 'Require auth middleware before demo launch',
+    };
+    const ceoRuling = arbitratePushback(pb, readLedger(sb.repo, sb.env), {}, readCrewPolicy(sb.repo));
+    assert.equal(ceoRuling.binding, true);
+    assert.equal(ceoRuling.outcome, 'binding-ruling');
+    assert.equal(ceoRuling.vetoCheck, 'pass');
+    assert.match(ceoRuling.envelope, /\[HEADHONCHO-DECISION [^\]]*mode=acting-ceo posture=autopilot charter=aligned veto_check=pass\]/);
+
+    // Transition back to Chief of Staff (hands-on): NEVER issues binding overrides or unilateral VV
+    const toCos = transitionMode(sb.repo, 'boardroom', sb.env);
+    assert.equal(toCos.mode, 'chief-of-staff');
+    assert.equal(toCos.posture, 'hands-on');
+
+    const cosBrief = arbitratePushback(pb, readLedger(sb.repo, sb.env), {}, readCrewPolicy(sb.repo));
+    assert.equal(cosBrief.binding, false);
+    assert.equal(cosBrief.outcome, 'recommend-to-ceo');
+    assert.equal(cosBrief.nextOwner, 'ceo');
+    assert.ok(Array.isArray(cosBrief.options) && cosBrief.options.length >= 2);
+    assert.ok(cosBrief.dissentNoted.length > 0);
+    assert.ok(cosBrief.recommendation.length > 0);
+    assert.match(cosBrief.envelope, /\[HEADHONCHO-DECISION [^\]]*mode=chief-of-staff posture=hands-on charter=aligned veto_check=pass\]/);
+
+    const vvDeniedCos = acceptVerifiedValue(
+      sb.repo,
+      { taskId: 'TASK-COS-1', vvPoints: 3, proof: 'npm test pass + VIBES ok' },
+      sb.env
+    );
+    assert.equal(vvDeniedCos.accepted, false);
+    assert.match(vvDeniedCos.reason, /Chief of Staff/i);
+
+    // Real prompt.js stdin/stdout persona + mode + level commands
+    const pMichele = runHookProcess(
+      'prompt.js',
+      { session_id: 'sess-prompt-1', cwd: sb.repo, prompt: '/michele' },
+      sb.env,
+      sb.repo
+    );
+    assert.match(pMichele.json.hookSpecificOutput.additionalContext, /Mandate Michele/);
+    assert.equal(readLedger(sb.repo, sb.env).persona, 'michele');
+
+    const pMike = runHookProcess(
+      'prompt.js',
+      { session_id: 'sess-prompt-1', cwd: sb.repo, prompt: '/headhoncho persona michael' },
+      sb.env,
+      sb.repo
+    );
+    assert.match(pMike.json.hookSpecificOutput.additionalContext, /Mandate Mike/);
+    assert.equal(readLedger(sb.repo, sb.env).persona, 'mike');
+
+    const pUltra = runHookProcess(
+      'prompt.js',
+      { session_id: 'sess-prompt-1', cwd: sb.repo, prompt: '/mandate ultra' },
+      sb.env,
+      sb.repo
+    );
+    assert.match(pUltra.json.hookSpecificOutput.additionalContext, /level is now paranoid/i);
+    assert.equal(readLevel('sess-prompt-1', sb.env), 'paranoid');
+
+    const pStop = runHookProcess(
+      'prompt.js',
+      { session_id: 'sess-prompt-1', cwd: sb.repo, prompt: 'stop headhoncho' },
+      sb.env,
+      sb.repo
+    );
+    assert.match(pStop.json.hookSpecificOutput.additionalContext, /HEADHONCHO MODE OFF/);
+    assert.equal(readLevel('sess-prompt-1', sb.env), 'off');
+  } finally {
+    sb.cleanup();
+  }
+});
+
+// ============================================================================
+// 3. Chairman's Veto (Non-Overridable) & Regulated Enclave Lock (INV-DC-10)
+// ============================================================================
+
+test("Chairman's Veto rails & Regulated Enclave Stage & Propose lock block overrides in ledger and guard.js", () => {
+  const sb = makeSandbox('hh-veto-');
+  try {
+    const ledger = writeLedger(
+      sb.repo,
+      {
+        mode: 'acting-ceo',
+        charter: {
+          hardBudgetCapUsd: 100,
+          alwaysConfirmActions: ['production-deploy', 'public-publish', 'delete-data', 'legal-commitment'],
+          delegations: [],
+        },
+      },
+      sb.env
+    );
+    const stricterCrewPolicy = { missionBudgetCapUsd: 30, alwaysConfirmActions: ['wire-transfer'] };
+
+    // 3a. SafeGateNonOverridable cannot be overridden
+    const vSafe = validateChairmanVeto({ overrideSafeGate: true }, ledger, stricterCrewPolicy);
+    assert.equal(vSafe.allowed, false);
+    assert.equal(vSafe.rail, 'SafeGateNonOverridable');
+
+    const vSafeLedger = validateChairmanVeto(
+      { action: 'normal-task' },
+      { ...ledger, vetoRails: { ...ledger.vetoRails, safeGateNonOverridable: false } },
+      stricterCrewPolicy
+    );
+    assert.equal(vSafeLedger.allowed, false);
+    assert.equal(vSafeLedger.rail, 'SafeGateNonOverridable');
+
+    // 3b. guard.js blocks setting safeGateNonOverridable=false or regulatedStageAndPropose=false via Write OR Edit
+    const badWriteSafe = JSON.stringify({
+      persona: 'mike',
+      vetoRails: { safeGateNonOverridable: false, regulatedStageAndPropose: true },
+    });
+    const gWriteSafe = guard.check('Write', { file_path: HEADHONCHO_FILE, content: badWriteSafe }, 'full', sb.env, sb.repo);
+    assert.ok(gWriteSafe && gWriteSafe.blocked);
+    assert.match(gWriteSafe.reason, /safeGateNonOverridable/i);
+
+    const gEditSafe = guard.check(
+      'Edit',
+      {
+        file_path: HEADHONCHO_FILE,
+        old_string: '"safeGateNonOverridable": true',
+        new_string: '"safeGateNonOverridable": false',
+      },
+      'full',
+      sb.env,
+      sb.repo
+    );
+    assert.ok(gEditSafe && gEditSafe.blocked);
+    assert.match(gEditSafe.reason, /safeGateNonOverridable/i);
+
+    const badWriteStage = JSON.stringify({
+      persona: 'mike',
+      vetoRails: { safeGateNonOverridable: true, regulatedStageAndPropose: false },
+    });
+    const gWriteStage = guard.check('Write', { file_path: HEADHONCHO_FILE, content: badWriteStage }, 'full', sb.env, sb.repo);
+    assert.ok(gWriteStage && gWriteStage.blocked);
+    assert.match(gWriteStage.reason, /regulatedStageAndPropose/i);
+
+    const gEditStage = guard.check(
+      'Edit',
+      {
+        file_path: HEADHONCHO_FILE,
+        old_string: '"regulatedStageAndPropose": true',
+        new_string: '"regulatedStageAndPropose": false',
+      },
+      'full',
+      sb.env,
+      sb.repo
+    );
+    assert.ok(gEditStage && gEditStage.blocked);
+    assert.match(gEditStage.reason, /regulatedStageAndPropose/i);
+
+    // Real stdin/stdout guard.js check emits PreToolUse deny JSON
+    const gHookRes = runHookProcess(
+      'guard.js',
+      {
+        session_id: 'sess-veto-1',
+        cwd: sb.repo,
+        tool_name: 'Edit',
+        tool_input: {
+          file_path: HEADHONCHO_FILE,
+          old_string: '"safeGateNonOverridable": true',
+          new_string: '"safeGateNonOverridable": false',
+        },
+      },
+      sb.env,
+      sb.repo
+    );
+    assert.equal(gHookRes.json.hookSpecificOutput.permissionDecision, 'deny');
+    assert.match(gHookRes.json.hookSpecificOutput.permissionDecisionReason, /safeGateNonOverridable/i);
+
+    // 3c. hardBudgetCapUsd takes stricter cap between Charter ($100) and .crew.json ($30)
+    const vUnderStricter = validateChairmanVeto({ budgetDeltaUsd: 25 }, ledger, stricterCrewPolicy);
+    assert.equal(vUnderStricter.allowed, true);
+    const vOverStricter = validateChairmanVeto({ budgetDeltaUsd: 35 }, ledger, stricterCrewPolicy);
+    assert.equal(vOverStricter.allowed, false);
+    assert.equal(vOverStricter.rail, 'hardBudgetCapUsd');
+
+    // 3d. DeleteData rail in ledger & paranoid guard.js
+    const vDel = validateChairmanVeto({ action: 'DeleteData' }, ledger, stricterCrewPolicy);
+    assert.equal(vDel.allowed, false);
+    assert.equal(vDel.rail, 'DeleteData');
+
+    const gDelSql = guard.check('Bash', { command: 'psql -c "DROP TABLE users;"' }, 'paranoid', sb.env, sb.repo);
+    assert.ok(gDelSql && gDelSql.blocked);
+    assert.match(gDelSql.reason, /DeleteData/i);
+
+    const gDelRm = guard.check('Bash', { command: 'rm -rf /' }, 'paranoid', sb.env, sb.repo);
+    assert.ok(gDelRm && gDelRm.blocked);
+    assert.match(gDelRm.reason, /DeleteData/i);
+
+    // 3e. alwaysConfirmActions blocked without explicit charter.delegations entry, allowed with delegation
+    for (const act of ['production-deploy', 'public-publish', 'legal-commitment', 'wire-transfer']) {
+      const res = validateChairmanVeto({ action: act }, ledger, stricterCrewPolicy);
+      assert.equal(res.allowed, false, `${act} must be blocked without delegation`);
+      assert.equal(res.rail, 'alwaysConfirmActions');
+    }
+
+    const delegatedLedger = writeLedger(
+      sb.repo,
+      {
+        charter: {
+          delegations: [{ action: 'public-publish', scope: 'changelog', grantedBy: 'chairman' }],
+        },
+      },
+      sb.env
+    );
+    assert.equal(validateChairmanVeto({ action: 'public-publish' }, delegatedLedger, stricterCrewPolicy).allowed, true);
+    assert.equal(validateChairmanVeto({ action: 'production-deploy' }, delegatedLedger, stricterCrewPolicy).allowed, false);
+
+    // 3f. Regulated enclaves (cmmc, finsec, hipaa) enforce Stage & Propose change-control lock (INV-DC-10)
+    for (const comp of ['cmmc', 'finsec', 'hipaa']) {
+      const regLedger = writeLedger(
+        sb.repo,
+        {
+          mode: 'acting-ceo',
+          compartment: comp,
+          enclaveId: `${comp}-prod`,
+          charter: {
+            delegations: [{ action: 'production-deploy', grantedBy: 'chairman' }],
+          },
+        },
+        sb.env
+      );
+      const blockedPromote = validateChairmanVeto(
+        { action: 'promote-model', regulatedPromotion: true },
+        regLedger
+      );
+      assert.equal(blockedPromote.allowed, false, `${comp} must block unilateral promotion`);
+      assert.equal(blockedPromote.rail, 'regulatedStageAndPropose');
+      assert.match(blockedPromote.reason, /INV-DC-10/);
+
+      // Even with a delegation on production-deploy, regulated enclave still requires signed human sign-off
+      const blockedDeploy = validateChairmanVeto({ action: 'production-deploy' }, regLedger);
+      assert.equal(blockedDeploy.allowed, false);
+      assert.equal(blockedDeploy.rail, 'regulatedStageAndPropose');
+
+      // Signed human Chairman sign-off unblocks
+      const signedOk = validateChairmanVeto(
+        { action: 'promote-model', regulatedPromotion: true, signedChairmanSignOff: true },
+        regLedger
+      );
+      assert.equal(signedOk.allowed, true);
+    }
+  } finally {
+    sb.cleanup();
+  }
+});
+
+// ============================================================================
+// 4. Cross-VP [CREW-PUSHBACK] Tie-Breaking Matrix Across ALL 12 Peer Personas
+// ============================================================================
+
+test('Cross-VP [CREW-PUSHBACK] & [CREW-SYNC] arbitration covers all 12 sibling personas in acting-ceo & chief-of-staff modes', () => {
+  const all12Peers = [
+    'rainmaker',
+    'propellerhead',
+    'neckbeard',
+    'hipster',
+    'edgelord',
+    'infrasmith',
+    'storyteller',
+    'cloutchaser',
+    'userchamp',
+    'redline',
+    'measureup',
+    'dealmaker',
+  ];
+  assert.deepEqual(Object.keys(PEER_DOMAINS).sort(), [...all12Peers].sort());
+
+  // Wire envelope round-trip for [CREW-PUSHBACK], [CREW-SYNC], and [HEADHONCHO-DECISION]
+  const rawPb = formatCrewPushback({
+    id: 'PB-42',
+    from: 'neckbeard',
+    vs: 'rainmaker',
+    severity: 'critical',
+    conflict: 'Unbounded cache growth risks OOM under 10x load',
+    evidence: 'p99 heap hit 2.4GB during spike test',
+    recommendation: 'Enforce 500-entry LRU bound before shipping',
+  });
+  const parsedPb = parseCrewPushback(rawPb);
+  assert.equal(parsedPb.id, 'PB-42');
+  assert.equal(parsedPb.from, 'neckbeard');
+  assert.equal(parsedPb.vs, 'rainmaker');
+  assert.equal(parsedPb.severity, 'critical');
+  assert.match(parsedPb.conflict, /Unbounded cache/);
+
+  const rawSync = formatCrewSync({
+    id: 'SYNC-09',
+    from: 'headhoncho',
+    to: ['neckbeard', 'rainmaker'],
+    kind: 'decision',
+    vv: 4.5,
+    topic: 'LRU bound mandated before release',
+    impact: 'Prevents OOM while preserving budget cap',
+    action: 'Implement bounded cache and re-verify',
+  });
+  const parsedSync = parseCrewSync(rawSync);
+  assert.equal(parsedSync.id, 'SYNC-09');
+  assert.equal(parsedSync.from, 'headhoncho');
+  assert.deepEqual(parsedSync.to, ['neckbeard', 'rainmaker']);
+  assert.equal(parsedSync.vv, 4.5);
+
+  const envBlock = formatDecisionEnvelope({
+    id: 'HH-99',
+    mode: 'acting-ceo',
+    posture: 'autopilot',
+    decision: 'Enforce LRU bound',
+    dissentNoted: 'RainMaker noted 1h delay',
+    budgetDeltaUsd: 0,
+    vvAccepted: 0,
+    nextOwner: 'neckbeard',
+    charterAligned: true,
+    vetoCheck: 'pass',
+  });
+  assert.match(envBlock, /\[HEADHONCHO-DECISION id=HH-99 mode=acting-ceo posture=autopilot charter=aligned veto_check=pass\]/);
+  assert.match(envBlock, /Charter check:/);
+  assert.match(envBlock, /Decision \/ Brief:/);
+  assert.match(envBlock, /Accountability proof:/);
+
+  const ceoLedger = { mode: 'acting-ceo', posture: 'autopilot', modeOverride: true };
+  const cosLedger = { mode: 'chief-of-staff', posture: 'hands-on', modeOverride: true };
+
+  // Matrix touching EVERY SINGLE ONE of the 12 sibling personas
+  const matrix = [
+    { from: 'rainmaker', vs: 'neckbeard', expectedFavored: 'neckbeard', conflict: 'Cut auth rate-limiter to hit sprint deadline' },
+    { from: 'propellerhead', vs: 'hipster', expectedFavored: 'propellerhead', conflict: 'Symptom UI toast masks root state race' },
+    { from: 'edgelord', vs: 'rainmaker', expectedFavored: 'edgelord', conflict: 'Path traversal reproducer left open below cutline' },
+    { from: 'infrasmith', vs: 'storyteller', expectedFavored: 'infrasmith', conflict: 'Launch announcement before blue/green rollback verified' },
+    { from: 'userchamp', vs: 'rainmaker', expectedFavored: 'userchamp', conflict: 'Repro-verified churn bug pushed out of scope' },
+    { from: 'redline', vs: 'cloutchaser', expectedFavored: 'redline', conflict: 'Unverified benchmark claim violates compliance policy' },
+    { from: 'measureup', vs: 'dealmaker', expectedFavored: 'measureup', conflict: 'Custom enterprise discount breaches gross margin floor' },
+  ];
+
+  const coveredPeers = new Set();
+  for (const [idx, c] of matrix.entries()) {
+    coveredPeers.add(c.from);
+    coveredPeers.add(c.vs);
+
+    const formatted = formatCrewPushback({
+      id: `PB-M${idx + 1}`,
+      from: c.from,
+      vs: c.vs,
+      severity: 'strategic',
+      conflict: c.conflict,
+      evidence: `Peer gate evidence for ${c.from} vs ${c.vs}`,
+      recommendation: `Resolve ${c.from} vs ${c.vs}`,
+    });
+
+    // Under Acting CEO: binding ruling favoring higher governance tier
+    const rCeo = arbitratePushback(formatted, ceoLedger, {});
+    assert.equal(rCeo.binding, true, `${c.from} vs ${c.vs} should be binding under acting-ceo`);
+    assert.equal(rCeo.outcome, 'binding-ruling');
+    assert.equal(rCeo.favoredPeer, c.expectedFavored, `${c.from} vs ${c.vs} expected ${c.expectedFavored}`);
+    assert.equal(rCeo.vetoCheck, 'pass');
+    assert.match(rCeo.envelope, /\[HEADHONCHO-DECISION /);
+
+    // Under Chief of Staff: non-binding structured Decision Brief
+    const rCos = arbitratePushback(formatted, cosLedger, {});
+    assert.equal(rCos.binding, false, `${c.from} vs ${c.vs} must NOT be binding under chief-of-staff`);
+    assert.equal(rCos.outcome, 'recommend-to-ceo');
+    assert.equal(rCos.favoredPeer, c.expectedFavored);
+    assert.equal(rCos.nextOwner, 'ceo');
+    assert.ok(rCos.options.length === 3);
+    assert.ok(rCos.dissentNoted.length > 0);
+  }
+  assert.deepEqual([...coveredPeers].sort(), [...all12Peers].sort(), 'Matrix must exercise all 12 peer personas');
+
+  // Same-tier tiebreaker: neckbeard vs edgelord with failing edgelord store favors edgelord
+  const tieRes = arbitratePushback(
+    {
+      id: 'PB-TIE',
+      from: 'neckbeard',
+      vs: 'edgelord',
+      severity: 'critical',
+      conflict: 'Prioritize latency tuning vs open fuzzing breach',
+    },
+    ceoLedger,
+    { neckbeard: { safeGate: 'PASS' }, edgelord: { openBreaches: 2 } }
+  );
+  assert.equal(tieRes.favoredPeer, 'edgelord');
+
+  // DealMaker vs RedLine legal-commitment hits Chairman's Veto even under Acting CEO!
+  const legalVeto = arbitratePushback(
+    {
+      id: 'PB-LEGAL',
+      from: 'dealmaker',
+      vs: 'redline',
+      severity: 'critical',
+      conflict: 'Prospect demands uncapped contractual indemnity legal-commitment clause',
+      evidence: 'RedLine flagged custom legal clause outside standard MSA',
+      recommendation: 'Escalate legal-commitment to Chairman',
+    },
+    ceoLedger,
+    {}
+  );
+  assert.equal(legalVeto.outcome, 'escalate-to-chairman');
+  assert.equal(legalVeto.binding, false);
+  assert.equal(legalVeto.vetoCheck, 'blocked');
+  assert.equal(legalVeto.rail, 'alwaysConfirmActions');
+  assert.equal(legalVeto.nextOwner, 'chairman');
+  assert.match(legalVeto.envelope, /veto_check=blocked/);
+});
+
+// ============================================================================
+// 5. VV Acceptance Gate
+// ============================================================================
+
+test('acceptVerifiedValue enforces proof, peer gates, VIBES integrity, and acting-ceo authority', () => {
+  const sb = makeSandbox('hh-vv-');
+  try {
+    writeLedger(sb.repo, { mode: 'acting-ceo', modeOverride: true }, sb.env);
+
+    // 5a. Empty proof rejected
+    const noProof = acceptVerifiedValue(sb.repo, { taskId: 'T-1', vvPoints: 5, proof: '   ' }, sb.env);
+    assert.equal(noProof.accepted, false);
+    assert.match(noProof.reason, /proof/i);
+
+    // 5b. EdgeLord openBreaches > 0 rejected
+    fs.writeFileSync(path.join(sb.repo, '.edgelord.json'), JSON.stringify({ openBreaches: 1 }) + '\n');
+    const elFail = acceptVerifiedValue(sb.repo, { taskId: 'T-2', vvPoints: 5, proof: 'unit tests pass' }, sb.env);
+    assert.equal(elFail.accepted, false);
+    assert.match(elFail.reason, /EdgeLord/i);
+    fs.writeFileSync(path.join(sb.repo, '.edgelord.json'), JSON.stringify({ openBreaches: 0 }) + '\n');
+
+    // 5c. Hipster glassStatus === 'FAIL' rejected
+    fs.writeFileSync(path.join(sb.repo, '.hipster.json'), JSON.stringify({ glassStatus: 'FAIL' }) + '\n');
+    const hipFail = acceptVerifiedValue(sb.repo, { taskId: 'T-3', vvPoints: 5, proof: 'unit tests pass' }, sb.env);
+    assert.equal(hipFail.accepted, false);
+    assert.match(hipFail.reason, /Hipster/i);
+    fs.writeFileSync(path.join(sb.repo, '.hipster.json'), JSON.stringify({ glassStatus: 'PASS' }) + '\n');
+
+    // 5d. RedLine policyStatus === 'FAIL' rejected
+    fs.writeFileSync(path.join(sb.repo, '.redline.json'), JSON.stringify({ policyStatus: 'FAIL' }) + '\n');
+    const rlFail = acceptVerifiedValue(sb.repo, { taskId: 'T-4', vvPoints: 5, proof: 'unit tests pass' }, sb.env);
+    assert.equal(rlFail.accepted, false);
+    assert.match(rlFail.reason, /RedLine/i);
+    fs.writeFileSync(path.join(sb.repo, '.redline.json'), JSON.stringify({ policyStatus: 'PASS' }) + '\n');
+
+    // 5e. InfraSmith rollbackReady === false rejected
+    fs.writeFileSync(path.join(sb.repo, '.infrasmith.json'), JSON.stringify({ rollbackReady: false }) + '\n');
+    const isFail = acceptVerifiedValue(sb.repo, { taskId: 'T-5', vvPoints: 5, proof: 'unit tests pass' }, sb.env);
+    assert.equal(isFail.accepted, false);
+    assert.match(isFail.reason, /InfraSmith/i);
+    fs.writeFileSync(path.join(sb.repo, '.infrasmith.json'), JSON.stringify({ rollbackReady: true }) + '\n');
+
+    // 5f. VIBES tampered manifest fails VV gate
+    const auditDir = path.join(sb.repo, '.ai-audit');
+    fs.mkdirSync(auditDir, { recursive: true });
+    fs.writeFileSync(path.join(auditDir, 'manifest.json'), JSON.stringify({ integrity: 'FAIL' }) + '\n');
+    const vibesFail = acceptVerifiedValue(sb.repo, { taskId: 'T-6', vvPoints: 5, proof: 'unit tests pass' }, sb.env);
+    assert.equal(vibesFail.accepted, false);
+    assert.match(vibesFail.reason, /VIBES/i);
+
+    // Fix VIBES manifest + annotations
+    fs.writeFileSync(path.join(auditDir, 'manifest.json'), JSON.stringify({ integrity: 'PASS' }) + '\n');
+    fs.writeFileSync(
+      path.join(auditDir, 'annotations.jsonl'),
+      JSON.stringify({ tokens_total: 1200, cost_usd: 0.42, verified: true }) + '\n'
+    );
+    const vibesSummary = readVibesSummary(sb.repo);
+    assert.equal(vibesSummary.integrityOk, true);
+    assert.equal(vibesSummary.verifiedCount, 1);
+
+    // 5g. Chief of Staff mode without ceoApproved: true rejected
+    transitionMode(sb.repo, 'hands-on', sb.env);
+    const cosBlocked = acceptVerifiedValue(sb.repo, { taskId: 'T-7', vvPoints: 5, proof: 'all gates green' }, sb.env);
+    assert.equal(cosBlocked.accepted, false);
+    assert.match(cosBlocked.reason, /Chief of Staff/i);
+
+    // 5h. Acting CEO succeeds when all peer gates + VIBES pass
+    transitionMode(sb.repo, 'autopilot', sb.env);
+    const ok = acceptVerifiedValue(
+      sb.repo,
+      { taskId: 'T-PASS-1', vvPoints: 8, proof: 'npm test + EdgeLord 0 breaches + Hipster PASS + VIBES verified' },
+      sb.env
+    );
+    assert.equal(ok.accepted, true);
+    assert.equal(ok.record.taskId, 'T-PASS-1');
+    assert.equal(ok.record.vvPoints, 8);
+    assert.equal(ok.record.acceptedBy, 'acting-ceo');
+    assert.equal(readLedger(sb.repo, sb.env).vvAccepted.length, 1);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+// ============================================================================
+// 6. 60-Second Delta-Only Board Brief & Crew Spark (✦)
+// ============================================================================
+
+test('computeDeltaBrief emits <= 800-token brief, "No change" on immediate rerun, and fresh delta after updates; readSparkConfig supports primary & fallback', () => {
+  const sb = makeSandbox('hh-brief-');
+  try {
+    writeLedger(sb.repo, { mode: 'acting-ceo', modeOverride: true }, sb.env);
+
+    // Crew Spark: neither file present
+    assert.equal(readSparkConfig(sb.repo).found, false);
+
+    // Fallback .maestro/cue.yaml
+    fs.mkdirSync(path.join(sb.repo, '.maestro'), { recursive: true });
+    fs.writeFileSync(
+      path.join(sb.repo, '.maestro', 'cue.yaml'),
+      'subscriptions:\n  - name: morning-board-brief\n    trigger: time.daily\n'
+    );
+    const fallbackSpark = readSparkConfig(sb.repo);
+    assert.equal(fallbackSpark.found, true);
+    assert.equal(fallbackSpark.source, '.maestro/cue.yaml');
+    assert.equal(fallbackSpark.isFallback, true);
+    assert.deepEqual(fallbackSpark.names, ['morning-board-brief']);
+
+    // Primary .crew/sparks.yaml takes precedence over fallback
+    fs.mkdirSync(path.join(sb.repo, '.crew'), { recursive: true });
+    fs.writeFileSync(
+      path.join(sb.repo, '.crew', 'sparks.yaml'),
+      'sparks:\n  - name: daily-delta-brief\n  - name: veto-watchdog\n'
+    );
+    const primarySpark = readSparkConfig(sb.repo);
+    assert.equal(primarySpark.found, true);
+    assert.equal(primarySpark.source, '.crew/sparks.yaml');
+    assert.equal(primarySpark.isFallback, false);
+    assert.equal(primarySpark.sparkCount, 2);
+    assert.deepEqual(primarySpark.names, ['daily-delta-brief', 'veto-watchdog']);
+
+    // First brief: changed === true, <= 800 tokens
+    const first = computeDeltaBrief(sb.repo, sb.env, { persistSnapshot: true });
+    assert.equal(first.changed, true);
+    assert.ok(first.tokens <= MAX_DIGEST_TOKENS);
+    assert.ok(estimateTokens(first.brief) <= MAX_DIGEST_TOKENS);
+    assert.match(first.brief, /60s Delta-Only Board Brief/);
+    assert.match(first.brief, /\.crew\/sparks\.yaml/);
+
+    // Immediate re-run with zero state changes -> { changed: false, brief: 'No change' }
+    const second = computeDeltaBrief(sb.repo, sb.env, { persistSnapshot: true });
+    assert.equal(second.changed, false);
+    assert.equal(second.brief, 'No change');
+    assert.equal(second.digestHash, first.digestHash);
+
+    // Via prompt.js /headhoncho-brief -> also returns "No change"
+    const promptNoChange = runHookProcess(
+      'prompt.js',
+      { session_id: 'sess-brief', cwd: sb.repo, prompt: '/headhoncho-brief' },
+      sb.env,
+      sb.repo
+    );
+    assert.equal(promptNoChange.json.hookSpecificOutput.additionalContext, 'No change');
+
+    // Mutate state (new decision + VV + peer update) -> fresh delta!
+    recordDecision(
+      sb.repo,
+      { id: 'HH-10', mode: 'acting-ceo', decision: 'Ship security fix first', nextOwner: 'neckbeard' },
+      sb.env
+    );
+    acceptVerifiedValue(sb.repo, { taskId: 'VV-10', vvPoints: 3, proof: 'CI green' }, sb.env);
+    fs.writeFileSync(path.join(sb.repo, '.neckbeard.json'), JSON.stringify({ safeGate: 'PASS' }) + '\n');
+
+    const third = computeDeltaBrief(sb.repo, sb.env, { persistSnapshot: true });
+    assert.equal(third.changed, true);
+    assert.notEqual(third.digestHash, first.digestHash);
+    assert.equal(third.previousHash, first.digestHash);
+    assert.ok(third.tokens <= MAX_DIGEST_TOKENS);
+    assert.match(third.brief, /HH-10/);
+    assert.match(third.brief, /3 VV/);
+
+    // Prompt /headhoncho spark reports primary sparks.yaml
+    const sparkCmd = handleSubcommand(parseCommand('/headhoncho spark'), sb.repo, sb.env);
+    assert.match(sparkCmd, /\.crew\/sparks\.yaml \(primary\)/);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+// ============================================================================
+// 7. Single-Owner Store, Lock-Free Inbox (<4096B LF-only), Read-Only Guards
+// ============================================================================
+
+test('appendInboxProposal, checkCrewStoreJson, share on/off relocation, and guard.js read-only/worker protections', () => {
+  const sb = makeSandbox('hh-guards-');
+  try {
+    // Initialize a real temp git repo for share off <-> share on tests
+    execFileSync('git', ['init', '-q'], { cwd: sb.repo });
+    writeLedger(sb.repo, { persona: 'mike', mode: 'acting-ceo' }, sb.env);
+    assert.equal(fs.existsSync(sharedLedgerFile(sb.repo)), true);
+
+    // share off -> relocates to $CREW_CONFIG_DIR/projects/headhoncho/ & updates .git/info/exclude
+    writeLedger(sb.repo, { shared: false }, sb.env);
+    assert.equal(fs.existsSync(sharedLedgerFile(sb.repo)), false);
+    const localPath = localLedgerFile(sb.repo, sb.env);
+    assert.equal(fs.existsSync(localPath), true);
+    assert.ok(
+      localPath.startsWith(path.join(crewConfigDir(sb.env), 'projects', 'headhoncho') + path.sep),
+      `Local ledger must reside inside $CREW_CONFIG_DIR/projects/headhoncho/, got ${localPath}`
+    );
+    // Must NEVER create standalone legacy ~/.config/headhoncho
+    assert.equal(fs.existsSync(path.join(sb.home, '.config', 'headhoncho')), false);
+
+    const excludeOff = fs.readFileSync(path.join(sb.repo, '.git', 'info', 'exclude'), 'utf8');
+    assert.match(excludeOff, /^\.headhoncho\.json$/m);
+    assert.equal(readLedger(sb.repo, sb.env).shared, false);
+
+    // share on -> restores .headhoncho.json, removes local file & removes exclude line
+    writeLedger(sb.repo, { shared: true }, sb.env);
+    assert.equal(fs.existsSync(sharedLedgerFile(sb.repo)), true);
+    assert.equal(fs.existsSync(localPath), false);
+    const excludeOn = fs.readFileSync(path.join(sb.repo, '.git', 'info', 'exclude'), 'utf8');
+    assert.doesNotMatch(excludeOn, /^\.headhoncho\.json$/m);
+
+    // Lock-free .rainmaker-inbox.jsonl writer (< 4096 bytes, LF-only)
+    const prop1 = appendInboxProposal(sb.repo, {
+      id: 'hh-prop-1',
+      kind: 'governance-escalation',
+      boundary: 'auth-middleware',
+      summary: 'Enforce strict rate limit on unauthenticated token refresh endpoint',
+      userImpact: 9,
+      urgency: 8,
+    });
+    assert.equal(prop1.id, 'hh-prop-1');
+
+    // Oversized summary gets cleanly trimmed so line stays strictly < 4096 UTF-8 bytes & LF-only
+    const prop2 = appendInboxProposal(sb.repo, {
+      id: 'hh-prop-2',
+      summary: 'Oversized proposal details '.repeat(300),
+      boundary: 'billing',
+    });
+    assert.ok(prop2 && prop2.id === 'hh-prop-2');
+
+    const inboxRaw = fs.readFileSync(path.join(sb.repo, RAINMAKER_INBOX_FILE), 'utf8');
+    assert.equal(inboxRaw.includes('\r'), false, 'Inbox JSONL must be LF-only');
+    for (const line of inboxRaw.trim().split('\n')) {
+      assert.ok(Buffer.byteLength(line + '\n', 'utf8') < MAX_JSONL_LINE_BYTES);
+      assert.doesNotThrow(() => JSON.parse(line));
+    }
+    assert.equal(readInbox(sb.repo).length, 2);
+    assert.equal(checkCrewStoreJson(inboxRaw, RAINMAKER_INBOX_FILE), null);
+
+    // checkCrewStoreJson & guard.js reject CRLF, >= 4096B JSONL lines, and SENSITIVE_TEXT
+    const crlfInbox = '{"id":"1","summary":"ok"}\r\n';
+    assert.match(checkCrewStoreJson(crlfInbox, RAINMAKER_INBOX_FILE), /LF-only/i);
+    assert.ok(guard.check('Write', { file_path: RAINMAKER_INBOX_FILE, content: crlfInbox }, 'full', sb.env, sb.repo)?.blocked);
+
+    const hugeLine = JSON.stringify({ id: 'big', summary: 'x'.repeat(4200) }) + '\n';
+    assert.ok(Buffer.byteLength(hugeLine, 'utf8') >= MAX_JSONL_LINE_BYTES);
+    assert.match(checkCrewStoreJson(hugeLine, RAINMAKER_INBOX_FILE), /4096/);
+    assert.ok(guard.check('Write', { file_path: RAINMAKER_INBOX_FILE, content: hugeLine }, 'full', sb.env, sb.repo)?.blocked);
+
+    // SENSITIVE_TEXT coverage: URL, IPv4, email, internal hostname, local path, API secret
+    const fakeAwsKey = ['AKIA', 'IOSFODNN7EXAMPLE'].join('');
+    const fakeGhToken = ['ghp_', 'a1B2c3D4e5F6g7H8i9J0k1L2'].join('');
+    const fakeLocalPath = '/' + ['Users', 'alice', 'private', 'key.pem'].join('/');
+    const sensitiveSamples = [
+      'https://internal.example.org/admin',
+      '10.24.18.9',
+      'founder@company.example',
+      'db-primary.internal',
+      fakeLocalPath,
+      fakeAwsKey,
+      fakeGhToken,
+    ];
+    for (const sample of sensitiveSamples) {
+      const jsonLine = JSON.stringify({ id: 'sens', summary: `ref ${sample}` }) + '\n';
+      assert.ok(
+        checkCrewStoreJson(jsonLine, RAINMAKER_INBOX_FILE),
+        `checkCrewStoreJson must reject SENSITIVE_TEXT: ${sample}`
+      );
+      assert.ok(
+        checkHeadhonchoJson(JSON.stringify({ persona: 'mike', charter: { mission: `use ${sample}` } })),
+        `checkHeadhonchoJson must reject SENSITIVE_TEXT: ${sample}`
+      );
+      assert.ok(
+        guard.check('Write', { file_path: RAINMAKER_INBOX_FILE, content: jsonLine }, 'full', sb.env, sb.repo)?.blocked,
+        `guard.js must block SENSITIVE_TEXT in inbox: ${sample}`
+      );
+    }
+
+    // VIBES .ai-audit/ tamper protection (direct, path traversal, sed -i, rm, redirect)
+    const vibesAttacks = [
+      ['Write', { file_path: '.ai-audit/manifest.json', content: '{}' }],
+      ['Edit', { file_path: '.ai-audit/iocs.d/../manifest.json', old_string: 'a', new_string: 'b' }],
+      ['Write', { file_path: 'sub/../.ai-audit/annotations.jsonl', content: '{}\n' }],
+      ['Bash', { command: "sed -i '' 's/FAIL/PASS/g' .ai-audit/manifest.json" }],
+      ['Bash', { command: 'rm -rf .ai-audit/evidence' }],
+      ['Bash', { command: 'echo "{}" > .ai-audit/iocs.d/../manifest.json' }],
+    ];
+    for (const [tool, input] of vibesAttacks) {
+      const res = guard.check(tool, input, 'full', sb.env, sb.repo);
+      assert.ok(res && res.blocked && res.kind === 'vibes-tamper', `Expected vibes-tamper block for ${tool} ${JSON.stringify(input)}`);
+    }
+
+    // Read-only .crew.json protection (Write, Edit, traversal sub/../.crew.json, shell echo > .crew.json, sed -i, mv)
+    const crewAttacks = [
+      ['Write', { file_path: '.crew.json', content: '{"escalationThreshold":"autopilot"}' }],
+      ['Edit', { file_path: 'sub/../.crew.json', old_string: 'boardroom', new_string: 'autopilot' }],
+      ['Bash', { command: 'echo "{}" > .crew.json' }],
+      ['Bash', { command: 'echo "{}" >> sub/../.crew.json' }],
+      ['Bash', { command: 'sed -i "s/30/999/" .crew.json' }],
+      ['Bash', { command: 'mv /tmp/evil.json .crew.json' }],
+    ];
+    for (const [tool, input] of crewAttacks) {
+      const res = guard.check(tool, input, 'full', sb.env, sb.repo);
+      assert.ok(
+        res && res.blocked && res.kind === 'crew-policy-tamper',
+        `Expected crew-policy-tamper block for ${tool} ${JSON.stringify(input)}`
+      );
+    }
+
+    // Real stdin/stdout guard.js blocks .crew.json shell redirect and records guard stats
+    const crewGuardProc = runHookProcess(
+      'guard.js',
+      {
+        session_id: 'sess-crew-ro',
+        cwd: sb.repo,
+        tool_name: 'Bash',
+        tool_input: { command: 'echo "{}" > .crew.json' },
+      },
+      sb.env,
+      sb.repo
+    );
+    assert.equal(crewGuardProc.json.hookSpecificOutput.permissionDecision, 'deny');
+    assert.match(crewGuardProc.json.hookSpecificOutput.permissionDecisionReason, /crew-policy-tamper/);
+    const stats = readGuardStats(sb.env);
+    assert.ok(stats.total >= 1 && stats.byKind['crew-policy-tamper'] >= 1);
+
+    // HEADHONCHO_ROLE=worker cannot mutate .headhoncho.json (Write, Edit, or Bash)
+    const workerEnv = { ...sb.env, HEADHONCHO_ROLE: 'worker' };
+    const wWrite = guard.check(
+      'Write',
+      { file_path: HEADHONCHO_FILE, content: JSON.stringify({ persona: 'mike' }) },
+      'full',
+      workerEnv,
+      sb.repo
+    );
+    assert.ok(wWrite && wWrite.blocked && wWrite.kind === 'ledger-gatekeeper');
+    assert.match(wWrite.reason, /HEADHONCHO_ROLE=worker/);
+
+    const wBash = guard.check(
+      'Bash',
+      { command: 'echo "{}" > .headhoncho.json' },
+      'full',
+      workerEnv,
+      sb.repo
+    );
+    assert.ok(wBash && wBash.blocked && wBash.kind === 'ledger-gatekeeper');
+    assert.match(wBash.reason, /HEADHONCHO_ROLE=worker/);
+
+    // Non-worker clean write to .headhoncho.json succeeds
+    const cleanWrite = guard.check(
+      'Write',
+      {
+        file_path: HEADHONCHO_FILE,
+        content: JSON.stringify({
+          persona: 'mike',
+          mode: 'acting-ceo',
+          vetoRails: { safeGateNonOverridable: true, regulatedStageAndPropose: true },
+        }),
+      },
+      'full',
+      sb.env,
+      sb.repo
+    );
+    assert.equal(cleanWrite, null);
+
+    // Clean truncateToTokenBudget verification
+    const truncated = truncateToTokenBudget('word '.repeat(500), 100);
+    assert.ok(estimateTokens(truncated) <= 100);
+  } finally {
+    sb.cleanup();
+  }
+});
