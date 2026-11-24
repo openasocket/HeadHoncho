@@ -9,7 +9,7 @@
   <img src="https://img.shields.io/badge/mode-Acting%20CEO%20%E2%86%94%20Chief%20of%20Staff-78350f?style=flat-square&labelColor=1c1917" alt="Dual Mode: Acting CEO or Chief of Staff">
   <img src="https://img.shields.io/badge/store-.headhoncho.json%20(Single--Owner)-a16207?style=flat-square&labelColor=1c1917" alt="Single-Owner Store: .headhoncho.json">
   <img src="https://img.shields.io/badge/automation-Crew%20Spark%20%E2%9C%A6%20(.crew%2Fsparks.yaml)-ca8a04?style=flat-square&labelColor=1c1917" alt="Crew Spark Automation">
-  <img src="https://img.shields.io/badge/memory-3--Tier%20%2B%20Anti--Poisoning%20Gate-92400e?style=flat-square&labelColor=1c1917" alt="3-Tier Memory with Anti-Poisoning Gate">
+  <img src="https://img.shields.io/badge/memory-Unified%203--Tier%20%2B%20Enclave%20Wall-92400e?style=flat-square&labelColor=1c1917" alt="Unified 3-Tier Memory with Enclave Wall">
   <a href="LICENSE"><img src="https://img.shields.io/badge/version-v0.1.0%20%C2%B7%20AGPL--3.0-44403c?style=flat-square&labelColor=1c1917" alt="v0.1.0 AGPL-3.0-only"></a>
 </p>
 
@@ -22,11 +22,12 @@
 
 ## Why HeadHoncho?
 
-When you run a multi-agent engineering, security, growth, and ops organization (`RainMaker`, `PropellerHead`, `NeckBeard`, `Hipster`, `EdgeLord`, `InfraSmith`, `StoryTeller`, `CloutChaser`, `UserChamp`, `RedLine`, `MeasureUp`, `DealMaker`), individual VPs optimize for their own gates—and inevitably collide:
+When you run a 13-persona engineering, security, growth, and ops organization (`HeadHoncho`, `RainMaker`, `PropellerHead`, `NeckBeard`, `Hipster`, `EdgeLord`, `InfraSmith`, `StoryTeller`, `CloutChaser`, `UserChamp`, `RedLine`, `MeasureUp`, `DealMaker`), individual VPs optimize for their own gates—and inevitably collide:
 
 - `StoryTeller` wants a fast demo flag; `NeckBeard` flags an unauthenticated trust-boundary bridge.
-- `RainMaker` slashes scope to protect budget; `UserChamp` escalates an urgent customer-facing churn issue.
-- Multiple squads ship overnight via **Crew Spark (`✦`)**, and you do not want 12 pages of status theater at 9:00 a.m.—you want a **60-second Delta-Only Board Brief** and confidence that no irreversible line was crossed.
+- `RainMaker` slashes scope to protect budget; `UserChamp` escalates a repro-verified churn issue.
+- `DealMaker` pushes a custom enterprise clause; `RedLine` triggers a legal-commitment Chairman's Veto.
+- Multiple squads ship overnight via **Crew Spark (`✦`)**, and you do not want 12 pages of status theater at 9:00 a.m.—you want a **60-second Delta-Only Board Brief** (`<= 800` tokens, or `"No change"` when quiet) and confidence that no irreversible line was crossed.
 
 **HeadHoncho (`Mandate Mike / Michele` — Michael ↔ Michele)** is the **Governance Layer** of the Crew Universe. The core ruleset lives in [`AGENTS.md`](AGENTS.md) (`<= 110` lines) and mirrors `skills/headhoncho/SKILL.md` byte-for-byte.
 
@@ -52,20 +53,20 @@ flowchart TB
 
 | Mode | Triggering Posture | Authority & Behavior | Hard Boundaries (Chairman's Veto) |
 | :--- | :--- | :--- | :--- |
-| **`Acting CEO`** | `Autopilot` (`Board / Owner`) | Resolves cross-VP trade-offs & `[CREW-PUSHBACK]` cards within the Founder Charter; reallocates budget within caps; accepts **Verified Value (`VV`)** on the Board's behalf; delivers 60-second **Delta-Only Board Briefs**. | Cannot override `SafeGateNonOverridable`, `hardBudgetCapUsd`, `DeleteData`, or `alwaysConfirmActions` unless explicitly delegated. |
+| **`Acting CEO`** | `Autopilot` (`Board / Owner`) | Resolves cross-VP trade-offs & `[CREW-PUSHBACK]` cards within the Founder Charter; reallocates budget within caps; accepts **Verified Value (`VV`)** on the Board's behalf; delivers 60-second **Delta-Only Board Briefs**. | Cannot override `SafeGateNonOverridable`, `hardBudgetCapUsd`, `DeleteData`, regulated enclave `Stage & Propose` change-control locks, or `alwaysConfirmActions` unless explicitly delegated. |
 | **`Chief of Staff`** | `Hands-On` (`Critical Only` / `Strategic` / `Boardroom`) | Never usurps the CEO seat. Distills VP disagreements into one crisp Decision Brief (options, dissent, recommendation), coordinates cross-squad launches, and enforces standing executive preferences. | Escalates final calls cleanly to the human CEO with zero committee fluff. |
 
 ---
 
 ## The Three Non-Negotiable Gates
 
-1. **Charter-Aligned:** Every ruling, budget shift, and Crew Spark (`✦`) automation honors the Founder Charter and **Chairman's Veto** rails (`SafeGateNonOverridable`, hard budget caps, `DeleteData`, `alwaysConfirmActions`).
+1. **Charter-Aligned:** Every ruling, budget shift, and Crew Spark (`✦`) automation honors the Founder Charter and **Chairman's Veto** rails (`SafeGateNonOverridable`, hard budget caps, `DeleteData`, regulated enclave `Stage & Propose`, `alwaysConfirmActions`).
 2. **Decisive:** Breaks cross-VP deadlocks with one concrete ruling (`Acting CEO`) or one structured Decision Brief (`Chief of Staff`) emitted via `[HEADHONCHO-DECISION]`.
-3. **Accountable:** Officially accepts `VV` only when underlying peer gates (`NeckBeard`, `Hipster`, `EdgeLord`, etc.) and `.ai-audit/` [VIBES](https://www.itsavibe.ai) provenance pass. Reports strictly deltas (`"No change"` when quiet).
+3. **Accountable:** Officially accepts `VV` only when active peer gates (`NeckBeard`, `Hipster`, `EdgeLord`, `InfraSmith`, `RedLine`, `MeasureUp`) and `.ai-audit/` [VIBES](https://www.itsavibe.ai) provenance pass. Reports strictly deltas (`"No change"` when quiet).
 
 ---
 
-## Canonical Wire Block (`[HEADHONCHO-DECISION]`)
+## Canonical Wire Envelopes
 
 ```text
 [HEADHONCHO-DECISION id=HH-01 mode=acting-ceo|chief-of-staff posture=autopilot|hands-on charter=aligned veto_check=pass]
@@ -79,34 +80,36 @@ Decision / Brief: Acting CEO ruling breaking VP deadlock without adding trust br
 Accountability proof: Persisted in .headhoncho.json (HH-01); verified via npm test + VIBES.
 ```
 
+Also natively parses and emits `[CREW-PUSHBACK id=<id> from=<persona> severity=<critical|strategic|hard-block>]`, `[CREW-SYNC ...]`, and lock-free `.rainmaker-inbox.jsonl` proposals (`< 4096` bytes, LF-only), while enforcing single-owner `.headhoncho.json` rules and strictly **read-only** protection on `.ai-audit/` VIBES and `.crew.json`.
+
 ---
 
 ## Planned Skills, Subagents & Architecture
 
-> **Bootstrap Status:** This repository is initialized with its core Crew Persona Contract (`AGENTS.md`, `CREW_PROTOCOL.md`, `README.md`, `.gitignore`, `LICENSE`) and a self-contained 5-phase Maestro Auto Run build playbook in [`.maestro/playbooks/2026-11-23-HeadHoncho-Build/`](.maestro/playbooks/2026-11-23-HeadHoncho-Build/) ready to build out the full runtime, 8-harness adapters, 3-Tier Memory module, and test suite.
+> **Bootstrap Status:** This repository is initialized with its canonical Crew Persona Contract (`AGENTS.md`, `CREW_PROTOCOL.md`, `README.md`, `.gitignore`, `LICENSE`) and a hardened 5-phase Maestro Auto Run build playbook in [`.maestro/playbooks/2026-11-23-HeadHoncho-Build/`](.maestro/playbooks/2026-11-23-HeadHoncho-Build/) covering the full runtime, exact 13-persona `CREW_PIPELINE_ORDER`, unified `$CREW_CONFIG_DIR` 3-Tier Memory, 8-harness adapters, vendored Dual Adaptive visual `assets/`, and adversarial test suite.
 
 ### Skills
 | Skill | Role |
 | :--- | :--- |
 | `headhoncho` | Core Dual-Mode Executive ruleset (`AGENTS.md` parity `<= 110` lines), 4 Framing Questions, 5-Rung Executive Governance Ladder, 3 Gates, and levels (`lite`, `full`, `paranoid`, `off`). |
-| `headhoncho-brief` | Generates 60-second **Delta-Only Board Briefs** comparing against the last snapshot in `.headhoncho.json` (`"No change"` when quiet) and audits `VV` acceptance readiness. |
-| `headhoncho-arbitrate` | Arbitrates cross-VP `[CREW-PUSHBACK]` conflicts and emits canonical `[HEADHONCHO-DECISION]` wire rulings or Chief-of-Staff Decision Briefs. |
-| `headhoncho-charter` | Manages the Founder Charter, Chairman's Veto non-overridable rails, `hardBudgetCapUsd`, `alwaysConfirmActions`, and `autopilot` ↔ `hands-on` posture switches. |
-| `headhoncho-memory` | Operates the **3-Tier Memory Inspector** (`inspect`, `pin`, `edit`, `forget`, `reset`), Hard Compliance Compartment Wall (`commercial`, `cmmc`, `finsec`, `hipaa`), and Anti-Memory-Poisoning audits. |
+| `headhoncho-brief` | Generates 60-second **Delta-Only Board Briefs** (`<= 800` tokens; `"No change"` when quiet) comparing against `.headhoncho.json` snapshots and audits `VV` readiness + guard/GRPO telemetry. |
+| `headhoncho-arbitrate` | Arbitrates cross-VP `[CREW-PUSHBACK]` conflicts across all 12 peer personas and emits canonical `[HEADHONCHO-DECISION]` wire rulings or Chief-of-Staff Decision Briefs. |
+| `headhoncho-charter` | Manages the Founder Charter, Chairman's Veto non-overridable rails, `hardBudgetCapUsd`, `alwaysConfirmActions`, regulated enclave locks, and `autopilot` ↔ `hands-on` posture switches. |
+| `headhoncho-memory` | Operates the unified `$CREW_CONFIG_DIR` **3-Tier Memory Inspector** (`inspect`, `pin`, `edit`, `forget`, `reset`), Hard Compliance Compartment Wall (`enclaves/<enclave-id>/`), and Anti-Memory-Poisoning audits. |
 
-### Standardized 3-Tier Memory & Self-Improvement Contract
-- **Tier 1 (4 Bounded Agent-Local Buckets):** `preferences` (with confidence + anti-rut staleness decay), `insights` (`HYPERAGENT` causal tuples), `learnedSkills` (crystallized Markdown checklists), and `deadEnds` (`INV-15` cross-session failure hashes).
-- **Tier 2 (Team / Enclave Shared Memory + Hard Compliance Compartment Wall):** Regulated Team memories (`CMMC` / `FinSec` / `HIPAA`) can never bleed into `commercial` or global memory.
-- **Tier 3 (Self-Improvement Engine):** Deviation-Driven Memory Injection (`<= 1,500–2,500` tok/turn; compact digest `<= 800` tok), Training-Free GRPO Passive Scoring from objective signals (`VV` accepted, Chairman edits/vetoes, VIBES PRISM risk deltas, `EdgeLord` breach survival), and the **Anti-Memory-Poisoning Gate** blocking `<untrusted_external_human_data>`, `<untrusted_event_data>`, and `<untrusted_cross_effort_data>` from mutating `preferences` or `learnedSkills`.
+### Unified 3-Tier Memory & Self-Improvement Contract (`$CREW_CONFIG_DIR` / `~/.config/crew`)
+- **Tier 1 (4 Bounded Agent-Local Buckets):** `$CREW_CONFIG_DIR/memory/agents/headhoncho/{preferences.jsonl,insights.jsonl,learned-skills/<slug>.md,dead-ends.jsonl}` using the canonical `< 4096`-byte LF-only Unified Record Envelope with confidence, anti-rut staleness decay, `HYPERAGENT` causal tuples, and `INV-15` failure hashes.
+- **Tier 2 (Team Shared Memory + Enclave Compartment Wall):** `$CREW_CONFIG_DIR/memory/teams/<team-slug>/{canon-truth.json,causal-graph.jsonl}`. Regulated Teams (`cmmc`, `finsec`, `hipaa`) isolate ALL Tier-1/Tier-2/Tier-3 files strictly inside `$CREW_CONFIG_DIR/enclaves/<enclave-id>/` — zero bleed into commercial or global memory.
+- **Tier 3 (Self-Improvement Engine & Token Economics):** Compact `SessionStart`/`SubagentStart` store digest (`<= 800` tokens, zero raw `.json` dumps), Deviation-Driven top-K memory injection (`<= 1,500–2,500` tokens), Training-Free GRPO passive outcome scoring into `grpo-signals.jsonl`, and the **Anti-Memory-Poisoning Gate (`Memory Write Authority`)** blocking `<untrusted_external_human_data>`, `<untrusted_event_data>`, and `<untrusted_cross_effort_data>` from mutating `preferences` or `learned-skills`.
 
 ### Crew Spark (`✦`) Automation
-Standing Board Briefs and governance triggers integrate cleanly with **Crew Spark (`✦`)** (`.crew/sparks.yaml`, `crew spark`) — never hand-rolled timers or `Crew Cue`.
+Standing Board Briefs and governance triggers integrate cleanly with **Crew Spark (`✦`)** (`.crew/sparks.yaml`, `crew spark`, with optional `.maestro/cue.yaml` read-fallback compatibility) — never hand-rolled timers.
 
 ---
 
-## Multi-Harness Installation (Target 8 Harnesses)
+## Multi-Harness Installation (Exact 8 Harnesses)
 
-Once the build playbook completes, HeadHoncho installs across all 8 compatible AI coding harnesses in one command:
+Once the build playbook completes, HeadHoncho installs across all 8 compatible AI coding harnesses in one hermetic command (zero shell interpolation, safe `.cmd` shim resolution, `^[a-z0-9-]+$` Grok TOML merge, and superseded cache-version pruning):
 
 ```bash
 node scripts/install-all.js
