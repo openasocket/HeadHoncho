@@ -10,10 +10,12 @@
     "mission": "Ship verified high-leverage outcomes with zero security regressions and crisp Board accountability",
     "guardrails": [
       "Preserve SafeGateNonOverridable across all squads",
+      "Enforce Worktree-Only Autopilot (INV-LLM-06) — never run unattended Autopilot on main checkout",
       "Require live-glass and hostile verification before accepting VV"
     ],
     "hardBudgetCapUsd": 50,
     "alwaysConfirmActions": [
+      "database-migration",
       "production-deploy",
       "public-publish",
       "delete-data",
@@ -23,6 +25,7 @@
   },
   "vetoRails": {
     "safeGateNonOverridable": true,
+    "worktreeOnlyAutopilot": true,
     "requireVerifiedVvProof": true,
     "blockUnconfirmedIrreversible": true,
     "regulatedStageAndPropose": true

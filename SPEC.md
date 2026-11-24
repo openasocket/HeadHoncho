@@ -36,10 +36,11 @@ When `.crew.json` exists in the repository root, HeadHoncho reads it strictly **
 Even under `Autopilot` (`acting-ceo`), HeadHoncho enforces five fail-closed **Chairman's Veto** rails (`validateChairmanVeto` and `hooks/guard.js`). Tripping any rail forces `veto_check=blocked`, `binding: false`, and an immediate 3-line Chairman Escalation Brief:
 
 1. **`SafeGateNonOverridable`:** Blocks any decision, edit, or `VV` acceptance that overrides an active `NeckBeard` or `EdgeLord` trust-boundary/security failure, tampers with `.ai-audit/` VIBES DSSE audit integrity, or attempts to flip `vetoRails.safeGateNonOverridable` to `false`.
-2. **`hardBudgetCapUsd`:** Blocks any expenditure or reallocation exceeding `min(charter.hardBudgetCapUsd, crewPolicy.missionBudgetCapUsd)` and rejects negative or `NaN` budget ceilings.
-3. **`DeleteData`:** Blocks irreversible data deletion or destructive production state loss (`delete-data`, destructive shell patterns in `paranoid` guard) without explicit Chairman confirmation.
-4. **`alwaysConfirmActions`:** Blocks high-impact irreversible actions (`production-deploy`, `public-publish`, `delete-data`, `legal-commitment`, plus any actions declared in `.crew.json`) unless matched by an explicit non-revoked entry in `charter.delegations`.
-5. **Regulated `Stage & Propose` Change-Control Lock (`INV-DC-10`):** When `compartment` is regulated (`cmmc`, `finsec`, `hipaa`) or `enclaveId` is non-null, `vetoRails.regulatedStageAndPropose` MUST remain `true`. Unilateral `Autopilot` promotion of regulated datasets, tools, models, or compliance boundary changes is forbidden; signed human Chairman sign-off is mandatory.
+2. **`WorktreeOnlyAutopilot` (`INV-LLM-06`):** New threads start **Supervised**; unattended `Autopilot` write/exec autonomy unlocks **only** inside a verified isolated git worktree (`CREW_PORT_BASE`, `CREW_DB_PATH`, `CREW_TMP_DIR`) — never directly on the primary checkout. Blocks setting `vetoRails.worktreeOnlyAutopilot` to `false`.
+3. **`hardBudgetCapUsd`:** Blocks any expenditure or reallocation exceeding `min(charter.hardBudgetCapUsd, crewPolicy.missionBudgetCapUsd)` and rejects negative or `NaN` budget ceilings.
+4. **`DeleteData` & Irreversible Migrations:** Blocks irreversible data deletion, schema/database migrations (`database-migration`), and destructive production state loss without explicit Chairman confirmation.
+5. **`alwaysConfirmActions`:** Blocks high-impact irreversible actions (`database-migration`, `production-deploy`, `public-publish`, `delete-data`, `legal-commitment`, plus any actions declared in `.crew.json`) unless matched by an explicit non-revoked entry in `charter.delegations`.
+6. **Regulated `Stage & Propose` Change-Control Lock (`INV-DC-10`):** When `compartment` is regulated (`cmmc`, `finsec`, `hipaa`) or `enclaveId` is non-null, `vetoRails.regulatedStageAndPropose` MUST remain `true`. Unilateral `Autopilot` promotion of regulated datasets, tools, models, or compliance boundary changes is forbidden; signed human Chairman sign-off is mandatory.
 
 ---
 
@@ -59,7 +60,7 @@ HeadHoncho is the **sole writer** of `.headhoncho.json`. Parallel subagents and 
 | `enclaveId` | `string \| null` | Validated slug for regulated enclave isolation (`null` in commercial mode). |
 | `compartment` | `'commercial' \| 'cmmc' \| 'finsec' \| 'hipaa'` | Active compliance compartment wall. |
 | `charter` | `{ mission, guardrails[], hardBudgetCapUsd, alwaysConfirmActions[], delegations[] }` | Founder Charter bounds and explicit delegations. |
-| `vetoRails` | `{ safeGateNonOverridable: true, requireVerifiedVvProof: true, blockUnconfirmedIrreversible: true, regulatedStageAndPropose: true }` | Non-overridable Chairman's Veto locks. |
+| `vetoRails` | `{ safeGateNonOverridable: true, worktreeOnlyAutopilot: true, requireVerifiedVvProof: true, blockUnconfirmedIrreversible: true, regulatedStageAndPropose: true }` | Non-overridable Chairman's Veto & `INV-LLM-06` locks. |
 | `decisions` | `Decision[]` | Sanitized audit ledger of issued rulings and CoS Decision Briefs. |
 | `vvAccepted` | `VvRecord[]` | Verified Value (`VV`) acceptance records with mandatory non-empty `proof`. |
 | `briefSnapshots` | `BriefSnapshot[]` | SHA-256 digest checkpoints enabling `"No change"` / Delta-Only Board Briefs. |
@@ -170,11 +171,11 @@ All persistent memory, non-shared project ledgers, agent config, and telemetry l
 
 ## 6. Crew Spark (`✦`), 8-Harness Parity, Hermetic Installer & Visual Assets
 
-### 6.1 Crew Spark (`✦`) Automation & Delta-Only Board Briefs
+### 6.1 Crew Spark (`✦`) Automation, `DECISIONS.md` Log & 4-Part Delta-Only Board Briefs
 
-Standing executive schedules and event triggers live in **`.crew/sparks.yaml`** (`crew spark`), with optional read-only fallback support for `.maestro/cue.yaml` where present. HeadHoncho never creates hand-rolled timers or shell polling loops. Standing brief sweeps compute a SHA-256 digest across `.headhoncho.json`, `.crew.json`, all 12 peer stores, pending `.rainmaker-inbox.jsonl` items, `.ai-audit/annotations.jsonl` spend/verified counts, guard telemetry, and Spark status:
+Standing executive schedules and event triggers live in **`.crew/sparks.yaml`** (`crew spark`), with optional read-only fallback support for `.maestro/cue.yaml` where present. HeadHoncho never creates hand-rolled timers or shell polling loops. Whenever a brief is thin and does not cross the active escalation bar, HeadHoncho makes the leanest safe call and appends 1 reversible line to **`DECISIONS.md`** (`YYYY-MM-DD | headhoncho | <call> | <why> | revert: <how>`). Standing brief sweeps compute a SHA-256 digest across `.headhoncho.json`, `DECISIONS.md`, `.crew.json`, all 12 peer stores, pending `.rainmaker-inbox.jsonl` items, `.ai-audit/annotations.jsonl` spend/verified counts, guard telemetry, and Spark status:
 - If unchanged from the latest `briefSnapshots` entry: emit `"No change"` (`~2` tokens).
-- If changed: emit a 60-second **Delta-Only Board Brief** (`<= 800` tokens) and persist the snapshot when requested.
+- If changed: emit a 4-part 60-second **Morning / Delta-Only Board Brief** (`Done · Waiting on You · Failed · Cost`, `<= 800` tokens) with 1-line mobile approval pings (`what · where · diff link`) for any pending sign-off, and persist the snapshot when requested.
 
 ### 6.2 Exact 8-Harness Layout & Hermetic Installer (`scripts/install-all.js`)
 

@@ -39,6 +39,7 @@ const {
   parseCrewPushback,
   arbitratePushback,
   recordDecision,
+  appendDecisionLog,
   readVibesSummary,
   acceptVerifiedValue,
   computeDeltaBrief,
@@ -180,6 +181,7 @@ function parseCommand(prompt) {
     if (sub === 'brief') return { action: 'brief', value: '' };
     if (sub === 'arbitrate') return { action: 'arbitrate', value: '' };
     if (sub === 'charter') return { action: 'charter', value: '' };
+    if (sub === 'decide' || sub === 'assume') return { action: 'decide', value: '' };
     if (sub === 'budget') return { action: 'budget', value: '' };
     if (sub === 'enclave' || sub === 'compartment') return { action: 'enclave', value: '' };
     if (sub === 'vv') return { action: 'vv', value: '' };
@@ -201,6 +203,7 @@ function parseCommand(prompt) {
   if (sub === 'brief') return { action: 'brief', value: afterSub };
   if (sub === 'arbitrate') return { action: 'arbitrate', value: afterSub };
   if (sub === 'charter') return { action: 'charter', value: afterSub };
+  if (sub === 'decide' || sub === 'assume') return { action: 'decide', value: afterSub };
   if (sub === 'budget') return { action: 'budget', value: afterSub };
   if (sub === 'enclave' || sub === 'compartment') return { action: 'enclave', value: afterSub };
   if (sub === 'vv') return { action: 'vv', value: afterSub };
@@ -421,7 +424,7 @@ function handleSubcommand(cmd, cwd, env = process.env) {
         `Mission: ${active.charter.mission}\n` +
         `Hard Budget Cap: $${active.charter.hardBudgetCapUsd.toFixed(2)}${crewPolicy && crewPolicy.missionBudgetCapUsd !== null ? ` (.crew.json cap: $${crewPolicy.missionBudgetCapUsd.toFixed(2)})` : ''}\n` +
         `Always Confirm: ${(active.charter.alwaysConfirmActions || []).join(', ') || 'none'}\n` +
-        `Delegations: ${(active.charter.delegations || []).length} | Veto Rails: SafeGateNonOverridable=true, Stage&Propose=true.\n\n` +
+        `Delegations: ${(active.charter.delegations || []).length} | Veto Rails: SafeGateNonOverridable=true, WorktreeOnlyAutopilot=true (INV-LLM-06), Stage&Propose=true.\n\n` +
         formatLedgerContext(cwd, safeEnv)
       );
     }
@@ -453,6 +456,28 @@ function handleSubcommand(cmd, cwd, env = process.env) {
     const missionText = first === 'mission' && tail ? tail : rawVal;
     const saved = writeLedger(cwd, { charter: { mission: missionText } }, safeEnv);
     return `HEADHONCHO Founder Charter mission saved (${saved.shared ? '.headhoncho.json, shared' : 'local'}): "${saved.charter.mission}". Confirm in one short line.\n\n${formatLedgerContext(cwd, safeEnv)}`;
+  }
+
+  if (cmd.action === 'decide') {
+    const rawVal = String(cmd.value || '').trim();
+    if (!rawVal) {
+      return 'Usage: /headhoncho decide <call> | <why> | <revert> (appends 1 reversible line to DECISIONS.md).';
+    }
+    const parts = rawVal.split('|').map((p) => p.trim());
+    if (parts.length < 3 || !parts[0] || !parts[1] || !parts[2]) {
+      return 'Usage: /headhoncho decide <call> | <why> | <revert> (all 3 pipe-separated fields are required).';
+    }
+    try {
+      const res = appendDecisionLog(cwd, {
+        persona: 'headhoncho',
+        call: parts[0],
+        why: parts[1],
+        revert: parts.slice(2).join(' / '),
+      });
+      return `HEADHONCHO DECISIONS.md appended: ${res.line}. Confirm in one short line.`;
+    } catch (err) {
+      return `HEADHONCHO decide error: ${err.message}`;
+    }
   }
 
   if (cmd.action === 'budget') {
@@ -594,7 +619,7 @@ async function main() {
   if (cmd === 'unknown') {
     emitContext(
       'UserPromptSubmit',
-      `HEADHONCHO: unknown command or level. Use lite, full, paranoid, off, persona mike|michele, mode autopilot|hands-on, brief, arbitrate, charter [mission], budget [usd], enclave [commercial|cmmc|finsec|hipaa], vv, crew, spark, memory [inspect|pin|unpin|edit|forget|reset], or share on|off. Level stays ${current}.`
+      `HEADHONCHO: unknown command or level. Use lite, full, paranoid, off, persona mike|michele, mode autopilot|hands-on, brief, arbitrate, charter [mission], decide <call> | <why> | <revert>, budget [usd], enclave [commercial|cmmc|finsec|hipaa], vv, crew, spark, memory [inspect|pin|unpin|edit|forget|reset], or share on|off. Level stays ${current}.`
     );
     return;
   }

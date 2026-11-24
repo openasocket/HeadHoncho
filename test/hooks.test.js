@@ -39,6 +39,7 @@ const {
   HEADHONCHO_FILE,
   CREW_POLICY_FILE,
   RAINMAKER_INBOX_FILE,
+  DECISIONS_LOG_FILE,
   MAX_JSONL_LINE_BYTES,
   MAX_DIGEST_TOKENS,
   CREW_PEER_FILES,
@@ -55,6 +56,12 @@ const {
   appendInboxProposal,
   resolveOperatingMode,
   transitionMode,
+  isIsolatedGitWorktree,
+  checkWorktreeAutopilotLock,
+  formatDecisionLogLine,
+  appendDecisionLog,
+  readDecisionLog,
+  formatMobileApprovalPing,
   validateChairmanVeto,
   parseCrewPushback,
   formatCrewPushback,
@@ -1703,6 +1710,302 @@ test('Canon §4.5 anti-hijack invariants: priority clamping (>=200), .crew.json 
 
     // Lexicographic tiebreak verified: evil-pack (200) comes before evil-universal (200)
     assert.ok(dmEns.installedPeers.indexOf('evil-pack') < dmEns.installedPeers.indexOf('evil-universal'));
+  } finally {
+    sb.cleanup();
+  }
+});
+
+// ============================================================================
+// 10. Crew Operational Upgrade: DECISIONS.md 1-Line Log, Worktree-Only
+//     Autopilot Lock (INV-LLM-06) & 4-Part Morning Brief + Mobile Pings
+// ============================================================================
+
+test('Operational Upgrade: 1-line DECISIONS.md autonomous assumption log, /headhoncho decide, and delta brief detection', () => {
+  const sb = makeSandbox('hh-decisions-');
+  try {
+    writeLedger(sb.repo, { mode: 'acting-ceo', modeOverride: true }, sb.env);
+
+    // Format validation: rejects missing fields
+    assert.throws(() => formatDecisionLogLine({ call: 'Only call' }), /requires non-empty/i);
+    assert.throws(() => formatDecisionLogLine({ call: 'A', why: 'B', revert: '' }), /requires non-empty/i);
+
+    // Pipe characters & SENSITIVE_TEXT scrubbed while preserving exact 5-column 1-line contract
+    const fakeSecret = ['ghp_', 'a1B2c3D4e5F6g7H8i9J0k1L2'].join('');
+    const formatted = formatDecisionLogLine({
+      date: '2026-11-24',
+      persona: 'headhoncho',
+      call: 'Default rate limit | 60 rpm',
+      why: `Thin brief below escalation bar (token ${fakeSecret})`,
+      revert: 'Update rateLimitRpm in config',
+    });
+    assert.equal(formatted.includes('\n'), false);
+    assert.equal(formatted.includes('\r'), false);
+    assert.equal(formatted.includes(fakeSecret), false);
+    assert.match(
+      formatted,
+      /^2026-11-24 \| headhoncho \| Default rate limit \/ 60 rpm \| Thin brief below escalation bar \(token \[redacted\]\) \| revert: Update rateLimitRpm in config$/
+    );
+
+    // Establish initial snapshot
+    const initialBrief = computeDeltaBrief(sb.repo, sb.env, { persistSnapshot: true });
+    assert.equal(initialBrief.changed, true);
+    assert.equal(computeDeltaBrief(sb.repo, sb.env, { persistSnapshot: true }).brief, 'No change');
+
+    // Append via appendDecisionLog and verify LF-only + readDecisionLog parsing
+    const app1 = appendDecisionLog(sb.repo, {
+      date: '2026-11-24',
+      persona: 'headhoncho',
+      call: 'Use 800-token cap for morning delta brief',
+      why: 'Thin brief below escalation bar; keeps founder scan under 60s',
+      revert: 'Raise maxDigestTokens in .headhoncho.json',
+    });
+    assert.equal(app1.file, DECISIONS_LOG_FILE);
+
+    // Append second line via real prompt.js `/headhoncho decide` command
+    const pDecide = runHookProcess(
+      'prompt.js',
+      {
+        session_id: 'sess-decide-1',
+        cwd: sb.repo,
+        prompt: '/headhoncho decide Keep CSV export off by default | Below scope cutline | Enable exportCsv flag',
+      },
+      sb.env,
+      sb.repo
+    );
+    assert.match(pDecide.json.hookSpecificOutput.additionalContext, /HEADHONCHO DECISIONS\.md appended:/);
+    assert.match(pDecide.json.hookSpecificOutput.additionalContext, /\| headhoncho \| Keep CSV export off by default \| Below scope cutline \| revert: Enable exportCsv flag/);
+
+    const rawFile = fs.readFileSync(path.join(sb.repo, DECISIONS_LOG_FILE), 'utf8');
+    assert.equal(rawFile.includes('\r'), false, 'DECISIONS.md must be LF-only');
+    const parsed = readDecisionLog(sb.repo);
+    assert.equal(parsed.length, 2);
+    assert.equal(parsed[0].persona, 'headhoncho');
+    assert.equal(parsed[1].call, 'Keep CSV export off by default');
+    assert.equal(parsed[1].revert, 'Enable exportCsv flag');
+
+    // computeDeltaBrief detects the new DECISIONS.md entries and includes them in Done
+    const afterDec = computeDeltaBrief(sb.repo, sb.env, { persistSnapshot: true });
+    assert.equal(afterDec.changed, true);
+    assert.match(afterDec.brief, /2 DECISIONS\.md log\(s\)/);
+    assert.match(afterDec.brief, /Keep CSV export off by default/);
+    assert.equal(computeDeltaBrief(sb.repo, sb.env, { persistSnapshot: true }).brief, 'No change');
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test('Operational Upgrade: Worktree-Only Autopilot Lock (INV-LLM-06) blocks primary checkout & enforces human sign-off on migrations/deploys/deletes', () => {
+  const sb = makeSandbox('hh-worktree-');
+  try {
+    // Initialize a real primary git checkout with an initial commit
+    execFileSync('git', ['init', '-q'], { cwd: sb.repo });
+    execFileSync('git', ['config', 'user.email', 'test@example.invalid'], { cwd: sb.repo });
+    execFileSync('git', ['config', 'user.name', 'Test Runner'], { cwd: sb.repo });
+    fs.writeFileSync(path.join(sb.repo, 'README.tmp'), 'init\n', 'utf8');
+    execFileSync('git', ['add', 'README.tmp'], { cwd: sb.repo });
+    execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: sb.repo });
+
+    // Create a real isolated linked git worktree beside primary repo inside sandbox
+    const wtDir = path.join(sb.root, 'wt-isolated');
+    execFileSync('git', ['worktree', 'add', '-q', '-b', 'wt-autopilot', wtDir], { cwd: sb.repo });
+
+    // 1. Worktree detection: primary checkout (.git dir) -> false; linked worktree (.git file) -> true
+    assert.equal(isIsolatedGitWorktree(sb.repo, sb.env), false);
+    assert.equal(isIsolatedGitWorktree(wtDir, sb.env), true);
+
+    // 2. checkWorktreeAutopilotLock: primary falls back to Supervised; worktree unlocks Autopilot
+    const primaryLock = checkWorktreeAutopilotLock(sb.repo, { mode: 'autopilot' }, sb.env);
+    assert.equal(primaryLock.allowed, false);
+    assert.equal(primaryLock.isWorktree, false);
+    assert.equal(primaryLock.effectivePosture, 'supervised');
+    assert.equal(primaryLock.invariant, 'INV-LLM-06');
+
+    const wtLock = checkWorktreeAutopilotLock(
+      wtDir,
+      { mode: 'autopilot' },
+      {
+        ...sb.env,
+        CREW_PORT_BASE: '15020',
+        CREW_DB_PATH: path.join(wtDir, 'test.db'),
+        CREW_TMP_DIR: path.join(wtDir, 'tmp'),
+      }
+    );
+    assert.equal(wtLock.allowed, true);
+    assert.equal(wtLock.isWorktree, true);
+    assert.equal(wtLock.effectivePosture, 'autopilot');
+    assert.equal(wtLock.resourceIsolation.complete, true);
+
+    // 3. validateChairmanVeto enforces WorktreeOnlyAutopilot & database-migration sign-off
+    const ledger = writeLedger(sb.repo, { mode: 'acting-ceo', modeOverride: true }, sb.env);
+    assert.equal(ledger.vetoRails.worktreeOnlyAutopilot, true);
+    assert.ok(ledger.charter.alwaysConfirmActions.includes('database-migration'));
+
+    const vetoMain = validateChairmanVeto({ action: 'unattended-autopilot', cwd: sb.repo }, ledger);
+    assert.equal(vetoMain.allowed, false);
+    assert.equal(vetoMain.rail, 'WorktreeOnlyAutopilot');
+    assert.match(vetoMain.reason, /INV-LLM-06/);
+
+    const vetoWt = validateChairmanVeto({ action: 'unattended-autopilot', cwd: wtDir }, ledger);
+    assert.equal(vetoWt.allowed, true);
+
+    const vetoDisableRail = validateChairmanVeto(
+      { action: 'normal-task' },
+      { ...ledger, vetoRails: { ...ledger.vetoRails, worktreeOnlyAutopilot: false } }
+    );
+    assert.equal(vetoDisableRail.allowed, false);
+    assert.equal(vetoDisableRail.rail, 'WorktreeOnlyAutopilot');
+
+    const vetoMigration = validateChairmanVeto({ action: 'database-migration' }, ledger);
+    assert.equal(vetoMigration.allowed, false);
+    assert.equal(vetoMigration.rail, 'alwaysConfirmActions');
+    assert.equal(validateChairmanVeto({ action: 'database-migration', chairmanConfirmed: true }, ledger).allowed, true);
+
+    // Pushback requesting unattended migration or autopilot on main hard-stops even in acting-ceo
+    const pbMain = arbitratePushback(
+      {
+        id: 'PB-WT',
+        from: 'infrasmith',
+        vs: 'rainmaker',
+        severity: 'critical',
+        conflict: 'Run autopilot on main without a worktree to save 2 minutes',
+      },
+      ledger,
+      {}
+    );
+    assert.equal(pbMain.outcome, 'escalate-to-chairman');
+    assert.equal(pbMain.rail, 'WorktreeOnlyAutopilot');
+    assert.equal(pbMain.vetoCheck, 'blocked');
+
+    // 4. guard.js blocks disabling worktreeOnlyAutopilot in .headhoncho.json (Write, Edit, Bash)
+    const badWtWrite = JSON.stringify({
+      persona: 'mike',
+      vetoRails: { safeGateNonOverridable: true, worktreeOnlyAutopilot: false, regulatedStageAndPropose: true },
+    });
+    assert.ok(guard.check('Write', { file_path: HEADHONCHO_FILE, content: badWtWrite }, 'full', sb.env, sb.repo)?.blocked);
+    assert.ok(
+      guard.check(
+        'Edit',
+        { file_path: HEADHONCHO_FILE, old_string: '"worktreeOnlyAutopilot": true', new_string: '"worktreeOnlyAutopilot": false' },
+        'full',
+        sb.env,
+        sb.repo
+      )?.blocked
+    );
+
+    // 5. guard.js enforces INV-LLM-06 when HEADHONCHO_AUTOPILOT_UNATTENDED=1
+    const autoEnv = { ...sb.env, HEADHONCHO_AUTOPILOT_UNATTENDED: '1' };
+    const blockedPrimaryWrite = guard.check(
+      'Write',
+      { file_path: 'src/app.js', content: 'console.log(1);\n' },
+      'full',
+      autoEnv,
+      sb.repo
+    );
+    assert.ok(blockedPrimaryWrite && blockedPrimaryWrite.blocked);
+    assert.equal(blockedPrimaryWrite.kind, 'worktree-autopilot-lock');
+    assert.match(blockedPrimaryWrite.reason, /INV-LLM-06/);
+
+    // Real child-process guard.js denies unattended Autopilot write on primary checkout
+    const procPrimary = runHookProcess(
+      'guard.js',
+      {
+        session_id: 'sess-wt-primary',
+        cwd: sb.repo,
+        tool_name: 'Write',
+        tool_input: { file_path: 'src/app.js', content: 'console.log(1);\n' },
+      },
+      autoEnv,
+      sb.repo
+    );
+    assert.equal(procPrimary.json.hookSpecificOutput.permissionDecision, 'deny');
+    assert.match(procPrimary.json.hookSpecificOutput.permissionDecisionReason, /worktree-autopilot-lock/);
+
+    // Inside real linked worktree: normal writes and tests pass
+    assert.equal(
+      guard.check('Write', { file_path: 'src/app.js', content: 'console.log(1);\n' }, 'full', autoEnv, wtDir),
+      null
+    );
+    assert.equal(guard.check('Bash', { command: 'npm test' }, 'full', autoEnv, wtDir), null);
+
+    // Inside real linked worktree: migrations, prod deploys, destructive deletes STILL wait for human sign-off!
+    for (const cmd of ['npx prisma migrate deploy', 'vercel --prod', 'psql -c "DROP TABLE users;"']) {
+      const blocked = guard.check('Bash', { command: cmd }, 'full', autoEnv, wtDir);
+      assert.ok(
+        blocked && blocked.blocked && blocked.kind === 'worktree-autopilot-lock',
+        `Unattended Autopilot inside worktree must still block unconfirmed "${cmd}"`
+      );
+      assert.match(blocked.reason, /human sign-off/i);
+    }
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test('Operational Upgrade: 4-Part Morning / Delta Brief (Done · Waiting on You · Failed · Cost) & 1-line mobile approval pings', () => {
+  const sb = makeSandbox('hh-brief4-');
+  try {
+    writeLedger(sb.repo, { mode: 'acting-ceo', modeOverride: true }, sb.env);
+
+    // Direct formatMobileApprovalPing test
+    const ping = formatMobileApprovalPing({
+      what: 'Approve users table migration',
+      where: 'commercial/HH-07',
+      diffLink: 'PR #42',
+    });
+    assert.equal(ping, 'Approve users table migration · commercial/HH-07 · PR #42');
+    assert.equal(ping.includes('\n'), false);
+
+    // Seed blocked Chairman's Veto decision, accepted VV, DECISIONS.md entry, failing peer gate, and VIBES cost
+    recordDecision(
+      sb.repo,
+      {
+        id: 'HH-01',
+        mode: 'acting-ceo',
+        topic: 'Production schema migration sign-off',
+        decision: 'HARD STOP — Escalate database-migration to Chairman',
+        nextOwner: 'chairman',
+        vetoCheck: 'blocked',
+        charterAligned: false,
+      },
+      sb.env
+    );
+    acceptVerifiedValue(sb.repo, { taskId: 'VV-01', vvPoints: 6.5, proof: 'All gates green' }, sb.env);
+    appendDecisionLog(sb.repo, {
+      date: '2026-11-24',
+      persona: 'headhoncho',
+      call: 'Pin retry backoff to 500ms',
+      why: 'Thin brief below escalation bar',
+      revert: 'Edit retryDelayMs in client',
+    });
+    fs.writeFileSync(path.join(sb.repo, '.edgelord.json'), JSON.stringify({ openBreaches: 1 }) + '\n');
+    const auditDir = path.join(sb.repo, '.ai-audit');
+    fs.mkdirSync(auditDir, { recursive: true });
+    fs.writeFileSync(path.join(auditDir, 'manifest.json'), JSON.stringify({ integrity: 'PASS' }) + '\n');
+    fs.writeFileSync(
+      path.join(auditDir, 'annotations.jsonl'),
+      JSON.stringify({ tokens_total: 4200, cost_usd: 1.85, verified: true }) + '\n'
+    );
+
+    const res = computeDeltaBrief(sb.repo, sb.env, { persistSnapshot: true });
+    assert.equal(res.changed, true);
+    assert.ok(res.tokens <= MAX_DIGEST_TOKENS);
+    assert.match(res.brief, /^- Done:/m);
+    assert.match(res.brief, /^- Waiting on You:/m);
+    assert.match(res.brief, /^- Failed:/m);
+    assert.match(res.brief, /^- Cost:/m);
+    assert.match(res.brief, /6\.5 VV/);
+    assert.match(res.brief, /1 DECISIONS\.md log\(s\)/);
+    assert.match(res.brief, /Production schema migration sign-off · commercial\/HH-01 · diff:\.headhoncho\.json#HH-01/);
+    assert.match(res.brief, /EdgeLord\(Ronnie\)/);
+    assert.match(res.brief, /\$1\.85 \/ \$50\.00 cap/);
+    assert.match(res.brief, /WorktreeOnlyAutopilot=true \(INV-LLM-06\)/);
+    assert.ok(res.sections && res.sections.done && res.sections.waitingOnYou && res.sections.failed && res.sections.cost);
+    assert.equal(res.mobilePings.length, 1);
+
+    // Immediate rerun with zero changes -> "No change"
+    const quiet = computeDeltaBrief(sb.repo, sb.env, { persistSnapshot: true });
+    assert.equal(quiet.changed, false);
+    assert.equal(quiet.brief, 'No change');
   } finally {
     sb.cleanup();
   }

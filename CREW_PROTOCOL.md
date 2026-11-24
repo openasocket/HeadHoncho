@@ -73,10 +73,14 @@ Every Universal persona and every **`DomainCraft`** vertical specialist pack (`C
 - **Chairman's Veto Non-Overridable Rails (`HeadHoncho` Hard Constraint):**
   - Even under `Autopilot` (`Acting CEO`), `HeadHoncho` can **NEVER** override:
     1. `SafeGateNonOverridable` (active `NeckBeard`/`EdgeLord` trust-boundary or security gate failures, VIBES DSSE audit integrity).
-    2. `hardBudgetCapUsd` (hard financial/token ceilings set by the Chairman or `.crew.json`).
-    3. `DeleteData` (irreversible data deletion or destructive production state loss).
-    4. `alwaysConfirmActions` (production deploys, public publishes, irreversible external/legal/financial commitments) unless explicitly delegated by the human Chairman in the Founder Charter.
-    5. **Regulated `Stage & Propose` Change-Control Lock (`INV-DC-10`):** Inside a regulated enclave (`cmmc`, `finsec`, `hipaa`), promotion of regulated `DomainCraft` datasets/tools/models or compliance boundary changes requires signed human Chairman sign-off and can never be auto-promoted under `Autopilot`.
+    2. `WorktreeOnlyAutopilot` (`INV-LLM-06`): new threads start **Supervised**; unattended Autopilot write/exec autonomy unlocks **only** inside an isolated git worktree (`CREW_PORT_BASE`, `CREW_DB_PATH`, `CREW_TMP_DIR`), never directly on the primary checkout.
+    3. `hardBudgetCapUsd` (hard financial/token ceilings set by the Chairman or `.crew.json`).
+    4. `DeleteData` & Irreversible Migrations (irreversible data deletion, schema/database migrations, destructive production state loss).
+    5. `alwaysConfirmActions` (`database-migration`, `production-deploy`, `public-publish`, `delete-data`, `legal-commitment`) unless explicitly delegated by the human Chairman in the Founder Charter.
+    6. **Regulated `Stage & Propose` Change-Control Lock (`INV-DC-10`):** Inside a regulated enclave (`cmmc`, `finsec`, `hipaa`), promotion of regulated `DomainCraft` datasets/tools/models or compliance boundary changes requires signed human Chairman sign-off and can never be auto-promoted under `Autopilot`.
+- **1-Line `DECISIONS.md` Autonomous Assumption Log & 4-Part Delta Brief:**
+  - When a brief is thin and stays below the active escalation bar, `HeadHoncho` makes the leanest safe call, appends 1 reversible line to `DECISIONS.md` (`YYYY-MM-DD | headhoncho | <call> | <why> | revert: <how>`), and keeps moving.
+  - Standing morning/delta briefs (`<= 800` tokens, `"No change"` when quiet) use 4 scannable sections (`Done · Waiting on You · Failed · Cost`) with 1-line mobile approval pings (`what · where · diff link`).
 - **Universal Censorship Guard (`PreToolUse`):**
   - Every Crew JSON store, `.rainmaker-inbox.jsonl`, `.crew/sparks.yaml`, and `$CREW_CONFIG_DIR` memory file is strictly censored against secrets, URLs (`http://`, `https://`), internal hostnames, IPv4/IPv6 addresses, emails, and absolute local filesystem paths.
 
