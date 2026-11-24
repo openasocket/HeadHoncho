@@ -4,13 +4,14 @@
 
 Context: Build the core zero-dependency Node.js (>= 18) governance modules under `hooks/` following `AGENTS.md`, `CREW_PROTOCOL.md`, and `SPEC.md`. All modules MUST be CommonJS (`'use strict';`), have zero external npm dependencies, make zero network calls, target unified `$CREW_CONFIG_DIR` (`~/.config/crew` default, NEVER divergent per-persona config roots), and enforce strict censorship against secrets, URLs, internal hostnames, IPs, emails, and absolute local paths.
 
-- [ ] Implement `hooks/ensemble.js` for exact 13-Persona Universal Crew Singleton vs. Multi-Peer Ensemble coexistence:
+- [x] Implement `hooks/ensemble.js` for exact 13-Persona Universal Crew Singleton vs. Multi-Peer Ensemble coexistence:
   - Define the **exact** canonical `CREW_PIPELINE_ORDER` array matching `CREW_PROTOCOL.md` §1:
     `['headhoncho', 'rainmaker', 'propellerhead', 'neckbeard', 'hipster', 'edgelord', 'infrasmith', 'storyteller', 'cloutchaser', 'userchamp', 'redline', 'measureup', 'dealmaker']`
   - Define `CREW_STORE_FILES` mapping all 13 persona IDs to `.{id}.json`.
   - Implement `detectCrewEnsemble(selfId, cwd = process.cwd(), env = process.env)` supporting `CREW_SOLO_PERSONA` override and scanning all 8 harness plugin roots (`.claude`, `.codex`, `.copilot`, `.grok/installed-plugins`, `.gemini/config/plugins`, `.gemini/extensions`, `.pi/agent/extensions` / `.omp`, `.config/opencode/plugins`) plus repo-local `.{id}.json` stores.
   - Implement `formatEnsembleRules(rawRulesText, ensembleInfo)` that preserves the full solo 3-line footer when `isEnsemble === false`, adapts `"End every reply with ..."` to domain-routed Ensemble mode when `isEnsemble === true`, and prepends a concise `[Crew Universe Ensemble Active: ...]` 13-persona domain-routing coordination banner ONLY when `isEnsembleLeader === true` (never hardcoding "5-Character" or "all 5 footers").
   - Export `{ CREW_PIPELINE_ORDER, CREW_STORE_FILES, detectCrewEnsemble, formatEnsembleRules }`.
+  - Completion note: Implemented `hooks/ensemble.js` with exact 13-persona `CREW_PIPELINE_ORDER`, `CREW_STORE_FILES`, 8-harness + repo-local store detection in `detectCrewEnsemble`, `CREW_SOLO_PERSONA` override, and leader-gated 13-persona `formatEnsembleRules`; verified `ENSEMBLE_OK`.
 
 - [ ] Implement `hooks/lib.js` for HeadHoncho session state, unified `$CREW_CONFIG_DIR` paths, levels, personas, dual modes, token estimation, telemetry, and hook I/O:
   - Support `LEVELS = ['lite', 'full', 'paranoid']`, `DEFAULT_LEVEL = 'full'` (`ultra` normalizes to `paranoid`, `off` supported).
