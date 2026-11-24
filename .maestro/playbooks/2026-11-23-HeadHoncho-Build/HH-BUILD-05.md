@@ -45,7 +45,8 @@ Context: Build a comprehensive, zero-dependency `node:test` test suite under `te
     - Assert `syncAllHarnesses({ dryRun: true })` completes cleanly without mutating the filesystem.
   - Completion note: Created `test/portable.test.js` with 6 zero-dependency `node:test` suites enforcing 8-harness manifest & `hooks/claude-hooks.json` layout (asserting absence of `hooks/hooks.json` and dynamic `import()` of OpenCode & Pi ESM adapters), `AGENTS.md` `<= 110`-line byte-for-byte parity with `skills/headhoncho/SKILL.md`, Shared Pitch parity across `package.json`/manifests/`README.md`, zero local home path & divergent config hygiene across all committed docs/specs/agents/skills/hooks, all 45 vendored PNG/SVG/ICO asset signatures & README link integrity, `resolveCmdShim`/`buildSafeSpawnSpec` `RT-GATE-10` fail-closed tests, hardened `mergeGrokEnabledPluginsToml` tests, and isolated temp-HOME superseded cache pruning + non-mutating `dryRun: true` checks; all 6 tests passed.
 
-- [ ] Run the full verification suite (`npm test && node scripts/install-all.js --dry-run --json`) and fix any failures until 100% of tests pass with zero warnings or skipped assertions.
+- [x] Run the full verification suite (`npm test && node scripts/install-all.js --dry-run --json`) and fix any failures until 100% of tests pass with zero warnings or skipped assertions.
+  - Completion note: Executed `npm test && node scripts/install-all.js --dry-run --json` with 20/20 `node:test` tests passing (0 fail, 0 skipped, 0 warnings across `test/hooks.test.js`, `test/memory.test.js`, and `test/portable.test.js`) and clean 8-harness JSON dry-run output (`v0.1.0`); updated `README.md` build status section to reflect the completed v0.1.0 implementation.
 
 ## Manual Follow-Up (not executed by Auto Run)
 
