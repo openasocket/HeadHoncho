@@ -388,7 +388,7 @@ function rules(level = DEFAULT_LEVEL, persona = DEFAULT_PERSONA, mode = DEFAULT_
 
   return (
     `HEADHONCHO MODE ACTIVE (${personaLabel(activePersona)} · ${modeLabel(activeMode)} [${activePosture}]), level: ${activeLevel}. ` +
-    'Switch with /headhoncho, /mandate, /mike, /michele, $headhoncho, or @headhoncho, then lite, full, paranoid, or off.\n\n' +
+    'Switch: /headhoncho|/mandate|/mike|/michele [lite|full|paranoid|off].\n\n' +
     body.trim()
   );
 }

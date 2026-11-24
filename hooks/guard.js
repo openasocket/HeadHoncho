@@ -18,6 +18,10 @@ const {
   RAINMAKER_INBOX_FILE,
   MAX_JSONL_LINE_BYTES,
   CREW_PEER_FILES,
+  stripInvisibleChars,
+  decodeJsonEscapes,
+  decodeUrlPercent,
+  buildInspectionViews,
   findSensitiveMatch,
   checkHeadhonchoJson,
   checkCrewStoreJson,
@@ -50,18 +54,7 @@ const EDIT_TOOLS = new Set([
 
 const SHELL_TOOLS = new Set(['bash', 'shell', 'run_command', 'terminal']);
 
-const SIBLING_STORE_SET = new Set(Object.values(CREW_PEER_FILES));
-
-const VIBES_PROTECTED_SUBPATHS = [
-  'manifest.json',
-  'annotations.jsonl',
-  '.session_state.json',
-  'blobs',
-  'attestations',
-  'incidents',
-  'evidence',
-  'wal',
-];
+const SIBLING_STORE_SET = new Set(Object.values(CREW_PEER_FILES).map((f) => f.toLowerCase()));
 
 const SECRET_RULES = [
   { name: 'private key', re: /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----/ },
@@ -84,13 +77,29 @@ function normalizeToolName(toolName) {
   return String(toolName || '').trim().toLowerCase();
 }
 
-function normalizePosixPath(rawPath) {
-  let s = String(rawPath || '').trim();
+function normalizeSegmentForBoundary(seg) {
+  return String(seg || '')
+    .replace(/:.*$/, '')
+    .replace(/[. ]+$/, '')
+    .toLowerCase();
+}
+
+function normalizePosixPath(rawPath, cwdPosix = '') {
+  let s = stripInvisibleChars(String(rawPath || '')).trim();
   if (!s) return '';
   if ((s.startsWith('"') && s.endsWith('"')) || (s.startsWith("'") && s.endsWith("'"))) {
     s = s.slice(1, -1);
   }
+  if (s.includes('\\u') || s.includes('\\U') || s.includes('\\x') || s.includes('\\X')) {
+    s = decodeJsonEscapes(s);
+  }
+  if (s.includes('%')) {
+    s = decodeUrlPercent(s);
+  }
   s = s.replace(/\\/g, '/');
+  if (cwdPosix && !s.startsWith('/') && !/^[A-Za-z]:\//.test(s)) {
+    return path.posix.normalize(path.posix.join(cwdPosix, s));
+  }
   return path.posix.normalize(s);
 }
 
@@ -263,8 +272,9 @@ function extractShellMutatedPaths(command) {
     }
   }
 
-  // 2. Inspect each command segment
+  // 2. Inspect each command segment (tracking `cd` across chained segments)
   const segments = splitShellSegments(raw);
+  let simCwd = '';
   for (const seg of segments) {
     const tokens = tokenizeShellSegment(seg);
     if (tokens.length === 0) continue;
@@ -289,12 +299,27 @@ function extractShellMutatedPaths(command) {
     const cmd = path.posix.basename(tokens[idx]).toLowerCase();
     const args = tokens.slice(idx + 1);
 
+    if (cmd === 'cd' && args[0]) {
+      simCwd = normalizePosixPath(args[0], simCwd);
+      continue;
+    }
+
     const pushArgPath = (op, p) => {
       if (!p || p === '-' || p === '--') return;
-      targets.push({ op, raw: p, norm: normalizePosixPath(p) });
+      targets.push({ op, raw: p, norm: normalizePosixPath(p, simCwd) });
     };
 
-    if (cmd === 'rm' || cmd === 'unlink' || cmd === 'shred' || cmd === 'rmdir' || cmd === 'touch' || cmd === 'chmod' || cmd === 'chown') {
+    if (
+      cmd === 'rm' ||
+      cmd === 'unlink' ||
+      cmd === 'shred' ||
+      cmd === 'rmdir' ||
+      cmd === 'touch' ||
+      cmd === 'chmod' ||
+      cmd === 'chown' ||
+      cmd === 'chattr' ||
+      cmd === 'sponge'
+    ) {
       for (const a of args) {
         if (!a.startsWith('-')) pushArgPath(cmd, a);
       }
@@ -324,7 +349,7 @@ function extractShellMutatedPaths(command) {
       }
       // Both source and destination of mv mutate the path
       for (const p of pos) pushArgPath('mv', p);
-    } else if (cmd === 'cp' || cmd === 'install') {
+    } else if (cmd === 'cp' || cmd === 'install' || cmd === 'ln') {
       const pos = [];
       let targetDir = null;
       for (let i = 0; i < args.length; i++) {
@@ -343,14 +368,23 @@ function extractShellMutatedPaths(command) {
       if (targetDir) {
         pushArgPath(cmd, targetDir);
         for (const src of pos) {
-          pushArgPath(cmd, path.posix.join(normalizePosixPath(targetDir), path.posix.basename(normalizePosixPath(src))));
+          pushArgPath(cmd, path.posix.join(normalizePosixPath(targetDir, simCwd), path.posix.basename(normalizePosixPath(src))));
         }
       } else if (pos.length >= 2) {
         const dest = pos[pos.length - 1];
         pushArgPath(cmd, dest);
         // If copying into a directory like .ai-audit/, check dest + basename(src)
         for (let i = 0; i < pos.length - 1; i++) {
-          pushArgPath(cmd, path.posix.join(normalizePosixPath(dest), path.posix.basename(normalizePosixPath(pos[i]))));
+          pushArgPath(cmd, path.posix.join(normalizePosixPath(dest, simCwd), path.posix.basename(normalizePosixPath(pos[i]))));
+        }
+      } else if (pos.length === 1) {
+        pushArgPath(cmd, pos[0]);
+      }
+    } else if (cmd === 'git') {
+      const sub = (args[0] || '').toLowerCase();
+      if (sub === 'rm' || sub === 'mv' || sub === 'clean' || sub === 'checkout' || sub === 'restore') {
+        for (const a of args.slice(1)) {
+          if (!a.startsWith('-')) pushArgPath(`git ${sub}`, a);
         }
       }
     } else if (cmd === 'tee') {
@@ -436,27 +470,11 @@ function extractShellMutatedPaths(command) {
   return targets;
 }
 
-// 1. Immutable VIBES .ai-audit/ Protection
+// 1. Immutable VIBES .ai-audit/ Protection (Fail-Closed on ALL paths under .ai-audit/)
 function isVibesProtectedPath(normPath) {
   if (!normPath) return false;
-  const p = normPath.replace(/\/+$/, '');
-  if (p === '.ai-audit' || p.endsWith('/.ai-audit')) return true;
-
-  const marker = '/.ai-audit/';
-  let sub = null;
-  if (p.startsWith('.ai-audit/')) {
-    sub = p.slice('.ai-audit/'.length);
-  } else {
-    const idx = p.indexOf(marker);
-    if (idx >= 0) sub = p.slice(idx + marker.length);
-  }
-  if (!sub) return false;
-
-  const firstSeg = sub.split('/')[0];
-  if (VIBES_PROTECTED_SUBPATHS.includes(firstSeg)) return true;
-  if (firstSeg === 'audit.db' || firstSeg.startsWith('audit.db')) return true;
-  if (firstSeg.startsWith('.pending')) return true;
-  return false;
+  const segments = String(normPath).replace(/\\/g, '/').split('/').filter(Boolean);
+  return segments.some((seg) => normalizeSegmentForBoundary(seg) === '.ai-audit');
 }
 
 function findVibesTamper(toolName, toolInput) {
@@ -487,8 +505,8 @@ function findVibesTamper(toolName, toolInput) {
 // 2. Strictly Read-Only .crew.json Write-Protection
 function isCrewPolicyPath(normPath) {
   if (!normPath) return false;
-  const p = normPath.replace(/\/+$/, '');
-  return p === CREW_POLICY_FILE || p.endsWith(`/${CREW_POLICY_FILE}`);
+  const segments = String(normPath).replace(/\\/g, '/').split('/').filter(Boolean);
+  return segments.some((seg) => normalizeSegmentForBoundary(seg) === CREW_POLICY_FILE);
 }
 
 function findCrewPolicyTamper(toolName, toolInput) {
@@ -588,43 +606,46 @@ function isCommercialHeadhonchoWrite(text, cwd, env) {
 
 function validateMemoryContent(target, text, isFullWrite, cwd, env) {
   const raw = String(text || '');
+  const views = buildInspectionViews(raw);
 
   // 4a. Anti-Memory-Poisoning Gate: block untrusted tags/tiers entering preferences, learned-skills, or .headhoncho.json
-  const untrustedMatch = UNTRUSTED_PAYLOAD_RE.exec(raw);
-  if (target.isProtectedBucket) {
-    if (untrustedMatch) {
-      return `Anti-Memory-Poisoning Gate blocked untrusted marker ${untrustedMatch[0]} targeting "${target.path}".`;
+  for (const v of views) {
+    const untrustedMatch = UNTRUSTED_PAYLOAD_RE.exec(v.text);
+    if (target.isProtectedBucket) {
+      if (untrustedMatch) {
+        return `Anti-Memory-Poisoning Gate blocked untrusted marker ${untrustedMatch[0]} targeting "${target.path}".`;
+      }
+      if (/"trustTier"\s*:\s*"untrusted"/i.test(v.text) || /^trustTier\s*:\s*["']?untrusted["']?\s*$/im.test(v.text)) {
+        return `Anti-Memory-Poisoning Gate blocked trustTier "untrusted" targeting "${target.path}".`;
+      }
+    } else if (target.kind === 'headhoncho-store') {
+      if (untrustedMatch) {
+        return `Anti-Memory-Poisoning Gate blocked untrusted marker ${untrustedMatch[0]} targeting "${HEADHONCHO_FILE}".`;
+      }
+      if (/"(?:preferences|learnedSkills|learned-skills)"/i.test(v.text) && /"trustTier"\s*:\s*"untrusted"/i.test(v.text)) {
+        return `Anti-Memory-Poisoning Gate blocked untrusted memory mutation in "${HEADHONCHO_FILE}".`;
+      }
     }
-    if (/"trustTier"\s*:\s*"untrusted"/i.test(raw) || /^trustTier\s*:\s*["']?untrusted["']?\s*$/im.test(raw)) {
-      return `Anti-Memory-Poisoning Gate blocked trustTier "untrusted" targeting "${target.path}".`;
-    }
-  } else if (target.kind === 'headhoncho-store') {
-    if (untrustedMatch) {
-      return `Anti-Memory-Poisoning Gate blocked untrusted marker ${untrustedMatch[0]} targeting "${HEADHONCHO_FILE}".`;
-    }
-    if (/"(?:preferences|learnedSkills|learned-skills)"/i.test(raw) && /"trustTier"\s*:\s*"untrusted"/i.test(raw)) {
-      return `Anti-Memory-Poisoning Gate blocked untrusted memory mutation in "${HEADHONCHO_FILE}".`;
-    }
-  }
 
-  // 4b. Hard Compliance Compartment Wall: block regulated markings in commercial memory/ or commercial .headhoncho.json
-  const markingMatch = REGULATED_MARKING_RE.exec(raw);
-  if (markingMatch) {
-    if (target.kind === 'commercial-memory' || target.kind === 'memory-grpo') {
-      return `Compartment Wall blocked regulated marking "${markingMatch[0].trim()}" in commercial memory path "${target.path}".`;
+    // 4b. Hard Compliance Compartment Wall: block regulated markings in commercial memory/ or commercial .headhoncho.json
+    const markingMatch = REGULATED_MARKING_RE.exec(v.text);
+    if (markingMatch) {
+      if (target.kind === 'commercial-memory' || target.kind === 'memory-grpo') {
+        return `Compartment Wall blocked regulated marking "${markingMatch[0].trim()}" in commercial memory path "${target.path}".`;
+      }
+      if (target.kind === 'headhoncho-store' && isCommercialHeadhonchoWrite(raw, cwd, env)) {
+        return `Compartment Wall blocked regulated marking "${markingMatch[0].trim()}" in commercial "${HEADHONCHO_FILE}".`;
+      }
     }
-    if (target.kind === 'headhoncho-store' && isCommercialHeadhonchoWrite(raw, cwd, env)) {
-      return `Compartment Wall blocked regulated marking "${markingMatch[0].trim()}" in commercial "${HEADHONCHO_FILE}".`;
-    }
-  }
 
-  // Block regulated classification/enclaveId leaking into commercial grpo-signals.jsonl or commercial memory/
-  if ((target.kind === 'commercial-memory' || target.kind === 'memory-grpo') && !target.isRegulatedPath) {
-    if (/"classification"\s*:\s*"(?:cmmc|finsec|hipaa)"/i.test(raw)) {
-      return `Compartment Wall blocked regulated classification inside commercial path "${target.path}".`;
-    }
-    if (target.isGrpo && /"enclaveId"\s*:\s*"[a-z0-9-]+"/i.test(raw)) {
-      return `Compartment Wall blocked enclave GRPO signal leaking into commercial "${target.path}".`;
+    // Block regulated classification/enclaveId leaking into commercial grpo-signals.jsonl or commercial memory/
+    if ((target.kind === 'commercial-memory' || target.kind === 'memory-grpo') && !target.isRegulatedPath) {
+      if (/"classification"\s*:\s*"(?:cmmc|finsec|hipaa)"/i.test(v.text)) {
+        return `Compartment Wall blocked regulated classification inside commercial path "${target.path}".`;
+      }
+      if (target.isGrpo && /"enclaveId"\s*:\s*"[a-z0-9-]+"/i.test(v.text)) {
+        return `Compartment Wall blocked enclave GRPO signal leaking into commercial "${target.path}".`;
+      }
     }
   }
 
@@ -727,18 +748,21 @@ function checkHeadhonchoMutation(toolName, toolInput, level, env = process.env) 
       return null;
     }
 
-    // Partial Edit / MultiEdit checks
-    if (/"safeGateNonOverridable"\s*:\s*false\b/i.test(text)) {
-      return 'Chairman Veto rail violation: cannot set vetoRails.safeGateNonOverridable to false.';
-    }
-    if (/"regulatedStageAndPropose"\s*:\s*false\b/i.test(text)) {
-      return 'Chairman Veto rail violation: cannot set vetoRails.regulatedStageAndPropose to false.';
-    }
-    if (/"hardBudgetCapUsd"\s*:\s*(?:-\d|null\b|false\b|true\b|"[^"]*")/i.test(text)) {
-      return 'Invalid charter.hardBudgetCapUsd: must be a non-negative finite number.';
-    }
-    if (/"alwaysConfirmActions"\s*:\s*(?:\[\s*\]|null\b|false\b)/i.test(text)) {
-      return 'Chairman Veto rail violation: cannot delete or empty charter.alwaysConfirmActions.';
+    // Partial Edit / MultiEdit checks (evaluated across raw + unescaped views)
+    const editViews = buildInspectionViews(text);
+    for (const v of editViews) {
+      if (/"safeGateNonOverridable"\s*:\s*false\b/i.test(v.text)) {
+        return 'Chairman Veto rail violation: cannot set vetoRails.safeGateNonOverridable to false.';
+      }
+      if (/"regulatedStageAndPropose"\s*:\s*false\b/i.test(v.text)) {
+        return 'Chairman Veto rail violation: cannot set vetoRails.regulatedStageAndPropose to false.';
+      }
+      if (/"hardBudgetCapUsd"\s*:\s*(?:-\d|null\b|false\b|true\b|"[^"]*")/i.test(v.text)) {
+        return 'Invalid charter.hardBudgetCapUsd: must be a non-negative finite number.';
+      }
+      if (/"alwaysConfirmActions"\s*:\s*(?:\[\s*\]|null\b|false\b)/i.test(v.text)) {
+        return 'Chairman Veto rail violation: cannot delete or empty charter.alwaysConfirmActions.';
+      }
     }
     const oldText = extractOldPayload(toolName, inp);
     if (/"alwaysConfirmActions"\s*:/.test(oldText) && !/"alwaysConfirmActions"\s*:/.test(text)) {
@@ -785,20 +809,22 @@ function checkHeadhonchoMutation(toolName, toolInput, level, env = process.env) 
   return null;
 }
 
-// 5. Sibling Crew Stores, .rainmaker-inbox.jsonl & .crew/sparks.yaml Censorship
+// 5. Sibling Crew Stores (Strict Single-Owner Hard-Block), .rainmaker-inbox.jsonl & .crew/sparks.yaml Censorship
 function classifyCrewStorePath(normPath) {
   if (!normPath) return null;
   const p = normPath.replace(/\/+$/, '');
   const base = path.posix.basename(p);
+  const cleanBase = normalizeSegmentForBoundary(base);
 
-  if (base === RAINMAKER_INBOX_FILE) {
-    return { kind: 'inbox', fileName: base, path: p };
+  if (cleanBase === RAINMAKER_INBOX_FILE) {
+    return { kind: 'inbox', fileName: RAINMAKER_INBOX_FILE, path: p };
   }
-  if (p === '.crew/sparks.yaml' || p.endsWith('/.crew/sparks.yaml')) {
+  const lowerPath = p.toLowerCase();
+  if (lowerPath === '.crew/sparks.yaml' || lowerPath.endsWith('/.crew/sparks.yaml')) {
     return { kind: 'sparks', fileName: 'sparks.yaml', path: p };
   }
-  if (SIBLING_STORE_SET.has(base)) {
-    return { kind: 'sibling-store', fileName: base, path: p };
+  if (SIBLING_STORE_SET.has(cleanBase)) {
+    return { kind: 'sibling-store', fileName: cleanBase, path: p };
   }
   return null;
 }
@@ -812,20 +838,34 @@ function checkSiblingAndInboxStores(toolName, toolInput) {
     const target = classifyCrewStorePath(norm);
     if (!target) return null;
 
+    // Strict Single-Owner Isolation: unconditionally hard-block ALL 12 sibling .<peer>.json stores
+    if (target.kind === 'sibling-store') {
+      return {
+        kind: 'single-owner-sibling',
+        reason: `Single-owner store violation: HeadHoncho cannot directly modify sibling Crew store "${target.fileName}" via ${toolName}. Route cross-squad proposals via "${RAINMAKER_INBOX_FILE}" instead.`,
+      };
+    }
+
     const text = payload(toolName, inp);
     if (!EDIT_TOOLS.has(tool)) {
       const err = checkCrewStoreJson(text, target.fileName);
-      return err ? `${target.fileName}: ${err}` : null;
+      return err ? { kind: 'ledger-gatekeeper', reason: `${target.fileName}: ${err}` } : null;
     }
 
-    // Partial edits on inbox / sibling stores / sparks.yaml
+    // Partial edits on inbox / sparks.yaml
     const sensitive = findSensitiveMatch(text);
     if (sensitive) {
-      return `${target.fileName}: contains uncensored SENSITIVE_TEXT ("${sensitive.slice(0, 24)}...").`;
+      return {
+        kind: 'ledger-gatekeeper',
+        reason: `${target.fileName}: contains uncensored SENSITIVE_TEXT ("${sensitive.slice(0, 24)}...").`,
+      };
     }
     if (target.kind === 'inbox') {
       if (text.includes('\r')) {
-        return `${RAINMAKER_INBOX_FILE}: must use LF-only line endings (CR/CRLF forbidden).`;
+        return {
+          kind: 'ledger-gatekeeper',
+          reason: `${RAINMAKER_INBOX_FILE}: must use LF-only line endings (CR/CRLF forbidden).`,
+        };
       }
       const lines = text.split('\n');
       for (let i = 0; i < lines.length; i++) {
@@ -833,16 +873,25 @@ function checkSiblingAndInboxStores(toolName, toolInput) {
         if (!line.trim()) continue;
         const byteLen = Buffer.byteLength(line, 'utf8');
         if (byteLen >= MAX_JSONL_LINE_BYTES) {
-          return `${RAINMAKER_INBOX_FILE}: line ${i + 1} exceeds strict < ${MAX_JSONL_LINE_BYTES} UTF-8 byte limit (${byteLen} bytes).`;
+          return {
+            kind: 'ledger-gatekeeper',
+            reason: `${RAINMAKER_INBOX_FILE}: line ${i + 1} exceeds strict < ${MAX_JSONL_LINE_BYTES} UTF-8 byte limit (${byteLen} bytes).`,
+          };
         }
         if (line.trim().startsWith('{')) {
           try {
             const obj = JSON.parse(line);
             if (!obj || typeof obj !== 'object' || Array.isArray(obj)) {
-              return `${RAINMAKER_INBOX_FILE}: line ${i + 1} must be a JSON object.`;
+              return {
+                kind: 'ledger-gatekeeper',
+                reason: `${RAINMAKER_INBOX_FILE}: line ${i + 1} must be a JSON object.`,
+              };
             }
           } catch {
-            return `${RAINMAKER_INBOX_FILE}: invalid JSON on line ${i + 1}.`;
+            return {
+              kind: 'ledger-gatekeeper',
+              reason: `${RAINMAKER_INBOX_FILE}: invalid JSON on line ${i + 1}.`,
+            };
           }
         }
       }
@@ -856,12 +905,24 @@ function checkSiblingAndInboxStores(toolName, toolInput) {
     for (const t of targets) {
       const target = classifyCrewStorePath(t.norm);
       if (!target) continue;
+      if (target.kind === 'sibling-store') {
+        return {
+          kind: 'single-owner-sibling',
+          reason: `Single-owner store violation: HeadHoncho cannot directly mutate sibling Crew store "${target.fileName}" via shell (${t.op}). Route cross-squad proposals via "${RAINMAKER_INBOX_FILE}" instead.`,
+        };
+      }
       const sensitive = findSensitiveMatch(cmd);
       if (sensitive) {
-        return `${target.fileName}: shell mutation contains uncensored SENSITIVE_TEXT ("${sensitive.slice(0, 24)}...").`;
+        return {
+          kind: 'ledger-gatekeeper',
+          reason: `${target.fileName}: shell mutation contains uncensored SENSITIVE_TEXT ("${sensitive.slice(0, 24)}...").`,
+        };
       }
       if (target.kind === 'inbox' && cmd.includes('\r')) {
-        return `${RAINMAKER_INBOX_FILE}: CR/CRLF forbidden in shell write.`;
+        return {
+          kind: 'ledger-gatekeeper',
+          reason: `${RAINMAKER_INBOX_FILE}: CR/CRLF forbidden in shell write.`,
+        };
       }
     }
   }
@@ -869,21 +930,26 @@ function checkSiblingAndInboxStores(toolName, toolInput) {
   return null;
 }
 
-// 6. Hardcoded Secret Detection
+// 6. Hardcoded Secret Detection (Multi-View RT-GATE-01)
 function findSecret(text, level = 'full') {
   const s = String(text || '');
   if (!s) return null;
 
-  for (const rule of SECRET_RULES) {
-    if (rule.re.test(s)) {
-      return `Hardcoded ${rule.name} detected.`;
-    }
-  }
+  const views = buildInspectionViews(s);
+  const isParanoid = normalizeLevel(level) === 'paranoid';
 
-  if (normalizeLevel(level) === 'paranoid') {
-    const m = PARANOID_GENERIC_SECRET_RE.exec(s);
-    if (m && m[1] && !PLACEHOLDER_SECRET_RE.test(m[1])) {
-      return 'Hardcoded literal secret/password assignment detected (paranoid mode).';
+  for (const v of views) {
+    const viewTag = v.view === 'raw' ? '' : ` (${v.view})`;
+    for (const rule of SECRET_RULES) {
+      if (rule.re.test(v.text)) {
+        return `Hardcoded ${rule.name} detected${viewTag}.`;
+      }
+    }
+    if (isParanoid) {
+      const m = PARANOID_GENERIC_SECRET_RE.exec(v.text);
+      if (m && m[1] && !PLACEHOLDER_SECRET_RE.test(m[1])) {
+        return `Hardcoded literal secret/password assignment detected (paranoid mode${v.view === 'raw' ? '' : `, ${v.view}`}).`;
+      }
     }
   }
 
@@ -998,10 +1064,10 @@ function check(toolOrEvent, toolInputOrLevel, levelOrEnv, envArg, cwdArg) {
     return { blocked: true, kind: 'memory-poisoning', reason: memReason };
   }
 
-  // 5. Sibling Crew Stores, .rainmaker-inbox.jsonl & .crew/sparks.yaml Censorship
-  const siblingReason = checkSiblingAndInboxStores(toolName, toolInput);
-  if (siblingReason) {
-    return { blocked: true, kind: 'ledger-gatekeeper', reason: siblingReason };
+  // 5. Sibling Crew Stores (Strict Single-Owner Hard-Block), .rainmaker-inbox.jsonl & .crew/sparks.yaml Censorship
+  const siblingRes = checkSiblingAndInboxStores(toolName, toolInput);
+  if (siblingRes) {
+    return { blocked: true, kind: siblingRes.kind, reason: siblingRes.reason };
   }
 
   // 6. Hardcoded Secret Detection

@@ -38,6 +38,7 @@ const SYNC_ITEMS = [
   'gemini-extension.json',
   '.claude-plugin',
   '.codex-plugin',
+  '.crew',
   '.github',
   '.grok-plugin',
   '.opencode',

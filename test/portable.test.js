@@ -305,9 +305,28 @@ test('Vendored Dual Adaptive visual assets exist with valid PNG/SVG/ICO signatur
     assert.ok(buf.readUInt16LE(4) >= 3, `Expected multi-resolution ICO (>=3 images) in ${rel}`);
   }
 
-  // SYNC_ITEMS must include 'assets' and 'favicon.ico'
+  // SYNC_ITEMS must include 'assets', 'favicon.ico', and '.crew'
   assert.ok(installer.SYNC_ITEMS.includes('assets'), 'SYNC_ITEMS must include assets');
   assert.ok(installer.SYNC_ITEMS.includes('favicon.ico'), 'SYNC_ITEMS must include favicon.ico');
+  assert.ok(installer.SYNC_ITEMS.includes('.crew'), 'SYNC_ITEMS must include .crew');
+
+  // .crew/sparks.example.yaml exists, contains >= 2 Crew Spark recipes, and passes censorship hygiene
+  const sparksExamplePath = path.join(REPO_ROOT, '.crew', 'sparks.example.yaml');
+  assert.equal(fs.existsSync(sparksExamplePath), true, 'Missing .crew/sparks.example.yaml');
+  const sparksExampleText = fs.readFileSync(sparksExamplePath, 'utf8');
+  assert.equal(sparksExampleText.includes('\r'), false, '.crew/sparks.example.yaml must be LF-only');
+  assert.match(sparksExampleText, /\{\{SPARK_/);
+  const sparkNameMatches = sparksExampleText.match(/^\s*-\s+name:\s*\S+/gm) || [];
+  assert.ok(
+    sparkNameMatches.length >= 2 && sparkNameMatches.length <= 5,
+    `Expected 2-5 sample sparks in .crew/sparks.example.yaml, found ${sparkNameMatches.length}`
+  );
+  const { findSensitiveMatch } = require('../hooks/ledger');
+  assert.equal(
+    findSensitiveMatch(sparksExampleText),
+    null,
+    '.crew/sparks.example.yaml must not contain raw URLs, IPs, emails, secrets, or local paths'
+  );
 
   // Every local assets/... image referenced in README.md exists on disk
   const readme = fs.readFileSync(path.join(REPO_ROOT, 'README.md'), 'utf8');
