@@ -27,6 +27,7 @@ const {
   checkHeadhonchoJson,
   checkCrewStoreJson,
   readLedger,
+  isIsolatedGitWorktree,
 } = require('./ledger');
 const {
   UNTRUSTED_PAYLOAD_RE,
@@ -771,6 +772,9 @@ function checkHeadhonchoMutation(toolName, toolInput, level, env = process.env) 
       if (/"safeGateNonOverridable"\s*:\s*false\b/i.test(v.text)) {
         return 'Chairman Veto rail violation: cannot set vetoRails.safeGateNonOverridable to false.';
       }
+      if (/"worktreeOnlyAutopilot"\s*:\s*false\b/i.test(v.text)) {
+        return 'Chairman Veto rail violation (INV-LLM-06): cannot set vetoRails.worktreeOnlyAutopilot to false.';
+      }
       if (/"regulatedStageAndPropose"\s*:\s*false\b/i.test(v.text)) {
         return 'Chairman Veto rail violation: cannot set vetoRails.regulatedStageAndPropose to false.';
       }
@@ -813,12 +817,48 @@ function checkHeadhonchoMutation(toolName, toolInput, level, env = process.env) 
       if (/safeGateNonOverridable['"]?\s*:\s*false/i.test(cmd)) {
         return 'Chairman Veto rail violation: cannot set safeGateNonOverridable to false via shell.';
       }
+      if (/worktreeOnlyAutopilot['"]?\s*:\s*false/i.test(cmd)) {
+        return 'Chairman Veto rail violation (INV-LLM-06): cannot set worktreeOnlyAutopilot to false via shell.';
+      }
       if (/regulatedStageAndPropose['"]?\s*:\s*false/i.test(cmd)) {
         return 'Chairman Veto rail violation: cannot set regulatedStageAndPropose to false via shell.';
       }
       const sensitive = findSensitiveMatch(cmd);
       if (sensitive) {
         return `SENSITIVE_TEXT ("${sensitive.slice(0, 24)}...") cannot be written into "${t.norm}".`;
+      }
+    }
+  }
+
+  return null;
+}
+
+// 3b. Worktree-Only Autopilot Lock (INV-LLM-06):
+// Unattended Autopilot write/exec autonomy requires an isolated git worktree (never primary checkout).
+// Migrations, production deploys, destructive deletes, and spend caps always wait for human sign-off.
+const AUTOPILOT_HUMAN_SIGNOFF_SHELL_RE =
+  /(?:\b(?:prisma\s+migrate\s+deploy|alembic\s+upgrade|flyway\s+migrate|rails\s+db:migrate|knex\s+migrate:latest|drizzle-kit\s+migrate|sequelize\s+db:migrate|vercel\s+--prod|wrangler\s+deploy|fly(?:ctl)?\s+deploy|kubectl\s+apply|terraform\s+apply|helm\s+upgrade)\b|\b(?:DROP\s+(?:TABLE|DATABASE|SCHEMA)|TRUNCATE\s+TABLE)\b|(?:^|[;&|]\s*)(?:sudo\s+)?rm\s+(?:-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r|--recursive\s+--force|--force\s+--recursive)[^\n]*(?:\s+(?:\/(?:\*)?|~|"?\$HOME"?)(?:\s|$|[;&|])|--no-preserve-root))/i;
+
+function checkWorktreeAutopilotGuard(toolName, toolInput, env = process.env, cwd = process.cwd()) {
+  const safeEnv = env || process.env;
+  const unattended =
+    String(safeEnv.HEADHONCHO_AUTOPILOT_UNATTENDED || '').trim() === '1' ||
+    String(safeEnv.CREW_AUTOPILOT_UNATTENDED || '').trim() === '1';
+  if (!unattended) return null;
+
+  const tool = normalizeToolName(toolName);
+  if (!FILE_TOOLS.has(tool) && !SHELL_TOOLS.has(tool)) return null;
+
+  if (!isIsolatedGitWorktree(cwd, safeEnv)) {
+    return 'Worktree-Only Autopilot Lock (INV-LLM-06): unattended Autopilot write/exec is blocked on the primary checkout; run inside an isolated git worktree (new threads start Supervised).';
+  }
+
+  if (SHELL_TOOLS.has(tool)) {
+    const confirmed = String(safeEnv.HEADHONCHO_CONFIRM_DESTRUCTIVE || '').trim() === '1';
+    if (!confirmed) {
+      const cmd = payload(toolName, toolInput);
+      if (AUTOPILOT_HUMAN_SIGNOFF_SHELL_RE.test(cmd)) {
+        return 'Chairman Veto human sign-off required (INV-LLM-06): migrations, prod deploys, destructive deletes, and spend caps always wait for human sign-off.';
       }
     }
   }
@@ -1075,6 +1115,12 @@ function check(toolOrEvent, toolInputOrLevel, levelOrEnv, envArg, cwdArg) {
     return { blocked: true, kind: 'ledger-gatekeeper', reason: ledgerReason };
   }
 
+  // 3b. Worktree-Only Autopilot Lock (INV-LLM-06)
+  const worktreeReason = checkWorktreeAutopilotGuard(toolName, toolInput, safeEnv, cwd);
+  if (worktreeReason) {
+    return { blocked: true, kind: 'worktree-autopilot-lock', reason: worktreeReason };
+  }
+
   // 4. Unified $CREW_CONFIG_DIR Anti-Memory-Poisoning, Enclave Wall & JSONL Guard
   const memReason = findMemoryPoisoning(toolName, toolInput, safeEnv, cwd);
   if (memReason) {
@@ -1131,6 +1177,7 @@ module.exports = {
   extractShellMutatedPaths,
   findVibesTamper,
   findCrewPolicyTamper,
+  checkWorktreeAutopilotGuard,
   findMemoryPoisoning,
   findSecret,
   findUnsafeOp,

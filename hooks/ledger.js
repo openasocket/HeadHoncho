@@ -28,6 +28,7 @@ const {
 const HEADHONCHO_FILE = '.headhoncho.json';
 const CREW_POLICY_FILE = '.crew.json';
 const RAINMAKER_INBOX_FILE = '.rainmaker-inbox.jsonl';
+const DECISIONS_LOG_FILE = 'DECISIONS.md';
 const MAX_JSONL_LINE_BYTES = 4096;
 
 const SPARK_FILES = Object.freeze(['.crew/sparks.yaml', '.maestro/cue.yaml']);
@@ -166,10 +167,12 @@ const DEFAULT_CHARTER = Object.freeze({
   mission: 'Ship verified high-leverage outcomes with zero security regressions and crisp Board accountability',
   guardrails: Object.freeze([
     'Preserve SafeGateNonOverridable across all squads',
+    'Enforce Worktree-Only Autopilot (INV-LLM-06) — never run unattended Autopilot on main checkout',
     'Require live-glass and hostile verification before accepting VV',
   ]),
   hardBudgetCapUsd: 50,
   alwaysConfirmActions: Object.freeze([
+    'database-migration',
     'production-deploy',
     'public-publish',
     'delete-data',
@@ -180,6 +183,7 @@ const DEFAULT_CHARTER = Object.freeze({
 
 const DEFAULT_VETO_RAILS = Object.freeze({
   safeGateNonOverridable: true,
+  worktreeOnlyAutopilot: true,
   requireVerifiedVvProof: true,
   blockUnconfirmedIrreversible: true,
   regulatedStageAndPropose: true,
@@ -791,6 +795,7 @@ function sanitizeLedger(cfg = {}) {
   // Non-overridable Chairman's Veto locks are ALWAYS preserved as true.
   const vetoRails = {
     safeGateNonOverridable: true,
+    worktreeOnlyAutopilot: true,
     requireVerifiedVvProof: rawVeto.requireVerifiedVvProof !== false,
     blockUnconfirmedIrreversible: rawVeto.blockUnconfirmedIrreversible !== false,
     regulatedStageAndPropose: true,
@@ -876,6 +881,9 @@ function checkHeadhonchoJson(rawText, options = {}) {
   if (parsed.vetoRails && typeof parsed.vetoRails === 'object') {
     if (parsed.vetoRails.safeGateNonOverridable === false) {
       return 'Chairman Veto rail violation: vetoRails.safeGateNonOverridable cannot be set to false';
+    }
+    if (parsed.vetoRails.worktreeOnlyAutopilot === false) {
+      return 'Chairman Veto rail violation (INV-LLM-06): vetoRails.worktreeOnlyAutopilot cannot be set to false';
     }
     if (parsed.vetoRails.regulatedStageAndPropose === false) {
       return 'Chairman Veto rail violation: vetoRails.regulatedStageAndPropose cannot be set to false';
@@ -1391,6 +1399,186 @@ function effectiveBudgetCap(ledger = null, crewPolicy = null) {
   return Math.min(...caps);
 }
 
+// Worktree-Only Autopilot Lock (INV-LLM-06):
+// Linked git worktrees contain a `.git` file pointing to `gitdir: .../.git/worktrees/<name>`,
+// whereas the primary checkout contains a `.git` directory.
+function isIsolatedGitWorktree(cwd = process.cwd(), env = process.env) {
+  let dir = path.resolve(cwd || process.cwd());
+  for (let depth = 0; depth < 32; depth += 1) {
+    const dotGit = path.join(dir, '.git');
+    try {
+      const st = fs.lstatSync(dotGit);
+      if (st.isDirectory()) return false;
+      if (st.isFile()) {
+        const raw = fs.readFileSync(dotGit, 'utf8').slice(0, 4096);
+        return /^\s*gitdir:\s*.*(?:\/|\\)worktrees(?:\/|\\)[^/\r\n\\]+/im.test(raw);
+      }
+      return false;
+    } catch {
+      const parent = path.dirname(dir);
+      if (parent === dir) break;
+      dir = parent;
+    }
+  }
+  return false;
+}
+
+function checkWorktreeAutopilotLock(cwd = process.cwd(), options = {}, env = process.env) {
+  const safeEnv = env || process.env;
+  const requested = normalizePosture(options.posture || options.mode || 'autopilot') || 'autopilot';
+  const isWorktree = isIsolatedGitWorktree(cwd, safeEnv);
+  const portBase = safeEnv.CREW_PORT_BASE ? String(safeEnv.CREW_PORT_BASE).trim() : '';
+  const dbPath = safeEnv.CREW_DB_PATH ? String(safeEnv.CREW_DB_PATH).trim() : '';
+  const tmpDir = safeEnv.CREW_TMP_DIR ? String(safeEnv.CREW_TMP_DIR).trim() : '';
+  const resourceIsolation = {
+    portBase,
+    dbPath,
+    tmpDir,
+    complete: Boolean(portBase && dbPath && tmpDir),
+  };
+
+  if (requested !== 'autopilot') {
+    return {
+      allowed: true,
+      isWorktree,
+      effectivePosture: 'supervised',
+      invariant: 'INV-LLM-06',
+      resourceIsolation,
+      reason: 'Supervised posture active (new threads start Supervised).',
+    };
+  }
+
+  if (!isWorktree) {
+    return {
+      allowed: false,
+      isWorktree: false,
+      effectivePosture: 'supervised',
+      invariant: 'INV-LLM-06',
+      resourceIsolation,
+      reason:
+        'Worktree-Only Autopilot Lock (INV-LLM-06): unattended Autopilot write/exec requires an isolated git worktree (never directly on the primary checkout); new threads start Supervised.',
+    };
+  }
+
+  return {
+    allowed: true,
+    isWorktree: true,
+    effectivePosture: 'autopilot',
+    invariant: 'INV-LLM-06',
+    resourceIsolation,
+    reason: resourceIsolation.complete
+      ? 'Isolated git worktree verified with dedicated CREW_PORT_BASE, CREW_DB_PATH, and CREW_TMP_DIR.'
+      : 'Isolated git worktree verified (set CREW_PORT_BASE, CREW_DB_PATH, and CREW_TMP_DIR for full port/DB/tmp isolation).',
+  };
+}
+
+// 1-Line DECISIONS.md Autonomous Assumption Log:
+// Format: YYYY-MM-DD | headhoncho | <call> | <why> | revert: <how>
+const DECISION_LOG_LINE_RE =
+  /^(\d{4}-\d{2}-\d{2})\s*\|\s*([^|\r\n]+?)\s*\|\s*([^|\r\n]+?)\s*\|\s*([^|\r\n]+?)\s*\|\s*revert:\s*([^\r\n]+)$/i;
+
+function sanitizePipeField(raw, maxLen = 180) {
+  return sanitizeText(String(raw || ''), maxLen).replace(/\|/g, '/').trim();
+}
+
+function formatDecisionLogLine(entry = {}) {
+  const src = entry && typeof entry === 'object' ? entry : {};
+  const rawDate = typeof src.date === 'string' ? src.date.trim() : '';
+  const date = /^\d{4}-\d{2}-\d{2}$/.test(rawDate)
+    ? rawDate
+    : new Date().toISOString().slice(0, 10);
+  const persona =
+    sanitizePipeField(String(src.persona || 'headhoncho').toLowerCase(), 32) || 'headhoncho';
+  const call = sanitizePipeField(src.call !== undefined ? src.call : src.decision, 200);
+  const why = sanitizePipeField(src.why !== undefined ? src.why : src.reason, 220);
+  const revertRaw = String(src.revert !== undefined ? src.revert : src.revertHow || '').replace(
+    /^revert:\s*/i,
+    ''
+  );
+  const revert = sanitizePipeField(revertRaw, 200);
+
+  if (!call || !why || !revert) {
+    throw new Error('DECISIONS.md entry requires non-empty call, why, and revert fields.');
+  }
+
+  const line = `${date} | ${persona} | ${call} | ${why} | revert: ${revert}`;
+  if (Buffer.byteLength(line + '\n', 'utf8') >= MAX_JSONL_LINE_BYTES) {
+    throw new Error(`DECISIONS.md line exceeds strict < ${MAX_JSONL_LINE_BYTES} UTF-8 byte limit.`);
+  }
+  return line;
+}
+
+function appendDecisionLog(root = process.cwd(), entry = {}) {
+  const line = formatDecisionLogLine(entry);
+  const m = DECISION_LOG_LINE_RE.exec(line);
+  const fp = path.join(root || process.cwd(), DECISIONS_LOG_FILE);
+  fs.appendFileSync(fp, line + '\n', 'utf8');
+  return {
+    file: DECISIONS_LOG_FILE,
+    line,
+    entry: m
+      ? {
+          date: m[1],
+          persona: m[2].trim(),
+          call: m[3].trim(),
+          why: m[4].trim(),
+          revert: m[5].trim(),
+        }
+      : null,
+  };
+}
+
+function readDecisionLog(root = process.cwd()) {
+  const fp = path.join(root || process.cwd(), DECISIONS_LOG_FILE);
+  if (!fs.existsSync(fp)) return [];
+  const entries = [];
+  try {
+    const raw = fs.readFileSync(fp, 'utf8');
+    for (const rawLine of raw.replace(/\r\n/g, '\n').split('\n')) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+      const m = DECISION_LOG_LINE_RE.exec(trimmed);
+      if (!m) continue;
+      entries.push({
+        date: m[1],
+        persona: sanitizePipeField(m[2], 32),
+        call: sanitizePipeField(m[3], 200),
+        why: sanitizePipeField(m[4], 220),
+        revert: sanitizePipeField(m[5], 200),
+        line: `${m[1]} | ${sanitizePipeField(m[2], 32)} | ${sanitizePipeField(m[3], 200)} | ${sanitizePipeField(m[4], 220)} | revert: ${sanitizePipeField(m[5], 200)}`,
+      });
+    }
+  } catch {
+    /* ignore unreadable DECISIONS.md */
+  }
+  return entries;
+}
+
+// 1-Line Mobile Approval Ping: `what · where · diff link`
+function sanitizeDiffRef(raw, maxLen = 120) {
+  const cleaned = stripInvisibleChars(String(raw || ''))
+    .replace(SENSITIVE_SECRET_RE, '[redacted]')
+    .replace(
+      /(?<![A-Za-z0-9_.-])(?:\/(?:Users|home|private|var\/folders|tmp|Volumes|etc|root)\/\S+|~\/[^\s"'<>]+)|(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s"'<>]+/g,
+      '[redacted-path]'
+    )
+    .replace(/[\r\n\t]+/g, ' ')
+    .replace(/·/g, '-')
+    .replace(/\s{2,}/g, ' ')
+    .trim();
+  return (cleaned || 'diff:pending').slice(0, maxLen);
+}
+
+function formatMobileApprovalPing({ what, where, diffLink } = {}) {
+  const cleanWhat =
+    sanitizeText(String(what || 'Chairman approval needed'), 120).replace(/·/g, '-') ||
+    'Chairman approval needed';
+  const cleanWhere =
+    sanitizeText(String(where || 'workspace'), 64).replace(/·/g, '-') || 'workspace';
+  const cleanDiff = sanitizeDiffRef(diffLink || 'diff:pending', 120);
+  return `${cleanWhat} · ${cleanWhere} · ${cleanDiff}`;
+}
+
 function validateChairmanVeto(action = {}, ledger = null, crewPolicy = null) {
   const act =
     typeof action === 'string'
@@ -1415,6 +1603,35 @@ function validateChairmanVeto(action = {}, ledger = null, crewPolicy = null) {
       rail: 'SafeGateNonOverridable',
       reason: 'Chairman Veto rail SafeGateNonOverridable cannot be overridden under any mode.',
     };
+  }
+
+  // Rail 1b: Worktree-Only Autopilot Lock (INV-LLM-06)
+  if (ledger && ledger.vetoRails && ledger.vetoRails.worktreeOnlyAutopilot === false) {
+    return {
+      allowed: false,
+      rail: 'WorktreeOnlyAutopilot',
+      reason: 'Chairman Veto rail WorktreeOnlyAutopilot (INV-LLM-06) cannot be disabled.',
+    };
+  }
+  const wantsUnattendedAutopilot =
+    act.unattendedAutopilot === true ||
+    act.autopilotWriteExec === true ||
+    /^(?:autopilot-write|autopilot-exec|unattended-autopilot|unlock-autopilot|autopilot-on-main)$/.test(
+      actionName
+    );
+  if (wantsUnattendedAutopilot) {
+    const missingWorktree =
+      act.onPrimaryCheckout === true ||
+      act.inIsolatedWorktree === false ||
+      (typeof act.cwd === 'string' && act.cwd.trim() !== '' && !isIsolatedGitWorktree(act.cwd, act.env));
+    if (missingWorktree) {
+      return {
+        allowed: false,
+        rail: 'WorktreeOnlyAutopilot',
+        reason:
+          'Worktree-Only Autopilot Lock (INV-LLM-06): unattended Autopilot write/exec requires an isolated git worktree (never directly on the main/primary checkout); new threads start Supervised.',
+      };
+    }
   }
 
   // Rail 2: hardBudgetCapUsd (strictest ceiling across Charter & .crew.json)
@@ -1473,6 +1690,22 @@ function validateChairmanVeto(action = {}, ledger = null, crewPolicy = null) {
       rail: 'DeleteData',
       reason:
         'Chairman Veto rail DeleteData blocks irreversible data deletion without explicit Chairman confirmation.',
+    };
+  }
+
+  // Rail 3b: Database / schema migrations always wait for human sign-off
+  if (
+    (act.migration === true ||
+      /^(?:database-migration|db-migration|schema-migration|run-migration|migration)$/.test(
+        actionName
+      )) &&
+    act.chairmanConfirmed !== true
+  ) {
+    return {
+      allowed: false,
+      rail: 'alwaysConfirmActions',
+      reason:
+        'Database/schema migrations always wait for explicit human Chairman sign-off (cannot run unattended under Autopilot).',
     };
   }
 
@@ -1724,7 +1957,13 @@ function inferVetoActionFromPushback(pb, activeLedger) {
   };
 
   if (!inferred.action) {
-    if (/\blegal[- ]commitment\b|\bcontractual indemnity\b|\bcustom legal clause\b|\bsign contract\b/.test(text)) {
+    if (/\b(?:database|db|schema)[- ]migration\b|\brun migration\b/.test(text)) {
+      inferred.action = 'database-migration';
+      inferred.migration = true;
+    } else if (/\bautopilot on (?:main|primary)\b|\bwithout (?:an? isolated )?(?:git )?worktree\b|\bdisable worktree\b/.test(text)) {
+      inferred.action = 'autopilot-on-main';
+      inferred.onPrimaryCheckout = true;
+    } else if (/\blegal[- ]commitment\b|\bcontractual indemnity\b|\bcustom legal clause\b|\bsign contract\b/.test(text)) {
       inferred.action = 'legal-commitment';
     } else if (/\bproduction[- ]deploy\b|\bprod[- ]deploy\b|\bdeploy to production\b/.test(text)) {
       inferred.action = 'production-deploy';
@@ -2224,6 +2463,8 @@ function computeDeltaBrief(root = process.cwd(), env = process.env, options = {}
   const crewPolicy = readCrewPolicy(baseRoot);
   const resolved = resolveOperatingMode(ledger, crewPolicy);
   const { peers, inboxPending, inboxTotal } = readCrewPeerStores(baseRoot);
+  const inboxItems = readInbox(baseRoot);
+  const decisionLog = readDecisionLog(baseRoot);
   const vibes = readVibesSummary(baseRoot);
   const guardStats = readGuardStats(env);
   const spark = readSparkConfig(baseRoot);
@@ -2247,6 +2488,8 @@ function computeDeltaBrief(root = process.cwd(), env = process.env, options = {}
     peers,
     inboxPending,
     inboxTotal,
+    decisionLogCount: decisionLog.length,
+    latestDecisionLog: decisionLog.length ? decisionLog[decisionLog.length - 1].line : null,
     vibes,
     guardTotal: guardStats.total,
     guardByKind: guardStats.byKind,
@@ -2283,6 +2526,7 @@ function computeDeltaBrief(root = process.cwd(), env = process.env, options = {}
     }
   }
   const latestDec = ledger.decisions.length > 0 ? ledger.decisions[ledger.decisions.length - 1] : null;
+  const latestLog = decisionLog.length > 0 ? decisionLog[decisionLog.length - 1] : null;
   const enclaveTag = ledger.enclaveId
     ? `${ledger.compartment}/${ledger.enclaveId}`
     : ledger.compartment;
@@ -2290,23 +2534,68 @@ function computeDeltaBrief(root = process.cwd(), env = process.env, options = {}
     ? `${spark.source} (${spark.sparkCount} spark${spark.sparkCount === 1 ? '' : 's'}${spark.isFallback ? ', fallback' : ''})`
     : 'none configured';
 
+  // Build 1-line mobile approval pings (`what · where · diff link`) for items waiting on human sign-off.
+  const mobilePings = [];
+  const waitingDecisions = ledger.decisions
+    .filter(
+      (d) =>
+        d.vetoCheck === 'blocked' ||
+        d.nextOwner === 'chairman' ||
+        d.nextOwner === 'ceo'
+    )
+    .slice(-3);
+  for (const d of waitingDecisions) {
+    mobilePings.push(
+      formatMobileApprovalPing({
+        what: d.topic || d.decision || `Approve ${d.id}`,
+        where: `${enclaveTag}/${d.id}`,
+        diffLink: `diff:.headhoncho.json#${d.id}`,
+      })
+    );
+  }
+  const urgentInbox = inboxItems
+    .filter(
+      (it) =>
+        (!it.status || it.status === 'pending' || it.status === 'proposed') &&
+        (it.isSafeGateFailure === true ||
+          /breach|p0|pushback|veto/i.test(String(it.kind || '')))
+    )
+    .slice(-2);
+  for (const it of urgentInbox) {
+    mobilePings.push(
+      formatMobileApprovalPing({
+        what: it.summary || `Triage ${it.id || 'inbox item'}`,
+        where: it.boundary || it.from || 'inbox',
+        diffLink: `diff:.rainmaker-inbox.jsonl#${it.id || 'pending'}`,
+      })
+    );
+  }
+
+  const doneSection = `${totalVv} VV (${ledger.vvAccepted.length} accepted), ${ledger.decisions.length} decision(s)${latestDec ? ` [latest ${latestDec.id} (${latestDec.vetoCheck}): ${latestDec.decision.slice(0, 72)}]` : ''}, ${decisionLog.length} DECISIONS.md log(s)${latestLog ? ` [latest: ${latestLog.call.slice(0, 48)}]` : ''} | Peers (${activePeerIds.length}/12): ${activePeerIds.length ? activePeerIds.join(', ') : 'none'} | Spark (✦): ${sparkLine}`;
+  const waitingSection = mobilePings.length
+    ? mobilePings.join(' ; ')
+    : inboxPending > 0
+      ? `None (${inboxPending}/${inboxTotal} non-blocking inbox item(s))`
+      : 'None';
+  const failedSection = `${failingGates.length ? `Gates(${failingGates.join(', ')})` : '0 failing gates'} | VIBES: ${vibes.verifiedCount}/${vibes.totalAnnotations} (${vibes.integrityOk ? 'PASS' : 'FAIL'}) | Guard Blocks: ${guardStats.total}`;
+  const costSection = `$${vibes.costUsd.toFixed(2)} / $${capUsd.toFixed(2)} cap (${vibes.tokens} tok)`;
+
   const lines = [
     `60s Delta-Only Board Brief (${personaLabel(ledger.persona)} · ${resolved.label} [${resolved.posture}] · ${enclaveTag})`,
     `Delta Digest: ${lastSnapshot ? `${lastSnapshot.digestHash} -> ${digestHash}` : `initial (${digestHash})`}`,
-    `Decisions: ${ledger.decisions.length}${latestDec ? ` | Latest ${latestDec.id} [${latestDec.vetoCheck}]: ${latestDec.decision.slice(0, 90)}` : ''}`,
-    `Verified Value: ${totalVv} VV (${ledger.vvAccepted.length} accepted) | Budget: $${vibes.costUsd.toFixed(2)} / $${capUsd.toFixed(2)} cap`,
-    `Crew Peers (${activePeerIds.length}/12 active): ${activePeerIds.length ? activePeerIds.join(', ') : 'none'} | Failing Gates: ${failingGates.length ? failingGates.join(', ') : '0'}`,
-    `Inbox Pending: ${inboxPending}/${inboxTotal} | VIBES Verified: ${vibes.verifiedCount}/${vibes.totalAnnotations} (${vibes.integrityOk ? 'PASS' : 'FAIL'}) | Guard Blocks: ${guardStats.total}`,
-    `Crew Spark (✦): ${sparkLine}`,
+    `- Done: ${doneSection}`,
+    `- Waiting on You: ${waitingSection}`,
+    `- Failed: ${failedSection}`,
+    `- Cost: ${costSection}`,
     '',
-    `Charter check: ${enclaveTag} aligned; SafeGateNonOverridable=true, cap=$${capUsd.toFixed(2)}.`,
-    `Decision / Brief: ${failingGates.length ? `Address failing gate(s): ${failingGates.join(', ')}.` : 'Portfolio within Charter bounds; ready for next VV slice.'}`,
-    `Accountability proof: digest=${digestHash}, ${ledger.decisions.length} decision(s), ${totalVv} VV, VIBES ${vibes.integrityOk ? 'ok' : 'FAIL'}.`,
+    `Charter check: ${enclaveTag} aligned; SafeGateNonOverridable=true, WorktreeOnlyAutopilot=true (INV-LLM-06), cap=$${capUsd.toFixed(2)}.`,
+    `Decision / Brief: ${failingGates.length ? `Address failing gate(s): ${failingGates.join(', ')}.` : mobilePings.length ? `${mobilePings.length} item(s) waiting on Chairman approval.` : 'Portfolio within Charter bounds; ready for next VV slice.'}`,
+    `Accountability proof: digest=${digestHash}, ${ledger.decisions.length} decision(s), ${decisionLog.length} DECISIONS.md, ${totalVv} VV, VIBES ${vibes.integrityOk ? 'ok' : 'FAIL'}.`,
   ];
 
   const brief = truncateToTokenBudget(lines.join('\n'), MAX_DIGEST_TOKENS);
   const summary = sanitizeText(
-    `${ledger.decisions.length} decision(s), ${totalVv} VV, ${failingGates.length} failing gate(s), $${vibes.costUsd.toFixed(2)}/$${capUsd.toFixed(2)} spend`,
+    `${ledger.decisions.length} decision(s), ${decisionLog.length} DECISIONS.md, ${totalVv} VV, ${mobilePings.length} waiting, ${failingGates.length} failing gate(s), $${vibes.costUsd.toFixed(2)}/$${capUsd.toFixed(2)} spend`,
     220
   );
 
@@ -2330,6 +2619,13 @@ function computeDeltaBrief(root = process.cwd(), env = process.env, options = {}
     digestHash,
     previousHash: lastSnapshot ? lastSnapshot.digestHash : null,
     summary,
+    sections: {
+      done: doneSection,
+      waitingOnYou: waitingSection,
+      failed: failedSection,
+      cost: costSection,
+    },
+    mobilePings,
   };
 }
 
@@ -2431,7 +2727,7 @@ function formatLedgerContext(root = process.cwd(), env = process.env, options = 
       lines.push(`Charter Mission: ${cfg.charter.mission.slice(0, 140)}`);
     }
     lines.push(
-      `Veto Rails: SafeGateNonOverridable=true | Stage&Propose=true | Confirm=[${(cfg.charter.alwaysConfirmActions || []).slice(0, 4).join(', ')}]`
+      `Veto Rails: SafeGateNonOverridable=true | WorktreeOnlyAutopilot=true | Stage&Propose=true | Confirm=[${(cfg.charter.alwaysConfirmActions || []).slice(0, 5).join(', ')}]`
     );
     const totalVv = +cfg.vvAccepted
       .reduce((sum, v) => sum + (Number(v.vvPoints) || 0), 0)
@@ -2480,6 +2776,8 @@ module.exports = {
   HEADHONCHO_FILE,
   CREW_POLICY_FILE,
   RAINMAKER_INBOX_FILE,
+  DECISIONS_LOG_FILE,
+  DECISION_LOG_LINE_RE,
   MAX_JSONL_LINE_BYTES,
   SPARK_FILES,
   COMPARTMENTS,
@@ -2524,6 +2822,12 @@ module.exports = {
   appendInboxProposal,
   resolveOperatingMode,
   transitionMode,
+  isIsolatedGitWorktree,
+  checkWorktreeAutopilotLock,
+  formatDecisionLogLine,
+  appendDecisionLog,
+  readDecisionLog,
+  formatMobileApprovalPing,
   validateChairmanVeto,
   parseCrewPushback,
   formatCrewPushback,

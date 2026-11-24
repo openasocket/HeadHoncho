@@ -79,16 +79,16 @@ flowchart TB
 
 | Mode | Triggering Posture | Authority & Behavior | Hard Boundaries (Chairman's Veto) |
 | :--- | :--- | :--- | :--- |
-| **`Acting CEO`** | `Autopilot` (`Board / Owner`) | Resolves cross-VP trade-offs & `[CREW-PUSHBACK]` cards within the Founder Charter; reallocates budget within caps; accepts **Verified Value (`VV`)** on the Board's behalf; delivers 60-second **Delta-Only Board Briefs**. | Cannot override `SafeGateNonOverridable`, `hardBudgetCapUsd`, `DeleteData`, regulated enclave `Stage & Propose` change-control locks, or `alwaysConfirmActions` unless explicitly delegated. |
+| **`Acting CEO`** | `Autopilot` (`Board / Owner`) | Resolves cross-VP trade-offs & `[CREW-PUSHBACK]` cards within the Founder Charter; logs thin-brief assumptions in 1 reversible line to `DECISIONS.md`; reallocates budget within caps; accepts **Verified Value (`VV`)** on the Board's behalf; delivers 4-part 60-second **Morning / Delta-Only Board Briefs** (`Done · Waiting on You · Failed · Cost`) with 1-line mobile pings (`what · where · diff link`). | **Worktree-Only Autopilot (`INV-LLM-06`):** new threads start Supervised; unattended write/exec unlocks only inside an isolated git worktree (never directly on main checkout). Cannot override `SafeGateNonOverridable`, `hardBudgetCapUsd`, `DeleteData`, migrations, prod deploys, regulated enclave `Stage & Propose` change-control locks, or `alwaysConfirmActions` unless explicitly delegated. |
 | **`Chief of Staff`** | `Hands-On` (`Critical Only` / `Strategic` / `Boardroom`) | Never usurps the CEO seat. Distills VP disagreements into one crisp Decision Brief (options, dissent, recommendation), coordinates cross-squad launches, and enforces standing executive preferences. | Escalates final calls cleanly to the human CEO with zero committee fluff. |
 
 ---
 
 ## The Three Non-Negotiable Gates
 
-1. **Charter-Aligned:** Every ruling, budget shift, and Crew Spark (`✦`) automation honors the Founder Charter and **Chairman's Veto** rails (`SafeGateNonOverridable`, hard budget caps, `DeleteData`, regulated enclave `Stage & Propose`, `alwaysConfirmActions`).
-2. **Decisive:** Breaks cross-VP deadlocks with one concrete ruling (`Acting CEO`) or one structured Decision Brief (`Chief of Staff`) emitted via `[HEADHONCHO-DECISION]`.
-3. **Accountable:** Officially accepts `VV` only when active peer gates (`NeckBeard`, `Hipster`, `EdgeLord`, `InfraSmith`, `RedLine`, `MeasureUp`) and `.ai-audit/` [VIBES](https://www.itsavibe.ai) provenance pass. Reports strictly deltas (`"No change"` when quiet).
+1. **Charter-Aligned:** Every ruling, budget shift, and Crew Spark (`✦`) automation honors the Founder Charter, **Worktree-Only Autopilot (`INV-LLM-06`)**, and **Chairman's Veto** rails (`SafeGateNonOverridable`, hard budget caps, `DeleteData`, migrations, prod deploys, regulated enclave `Stage & Propose`, `alwaysConfirmActions`).
+2. **Decisive:** Breaks cross-VP deadlocks with one concrete ruling (`Acting CEO`) or one structured Decision Brief (`Chief of Staff`) emitted via `[HEADHONCHO-DECISION]`, and logs thin-brief autonomous assumptions in 1 reversible line to `DECISIONS.md` (`YYYY-MM-DD | headhoncho | <call> | <why> | revert: <how>`).
+3. **Accountable:** Officially accepts `VV` only when active peer gates (`NeckBeard`, `Hipster`, `EdgeLord`, `InfraSmith`, `RedLine`, `MeasureUp`) and `.ai-audit/` [VIBES](https://www.itsavibe.ai) provenance pass. Reports strictly 4-part deltas (`Done · Waiting on You · Failed · Cost` + 1-line pings `what · where · diff link`; `"No change"` when quiet).
 
 ---
 
@@ -117,8 +117,8 @@ Also natively parses and emits `[CREW-PUSHBACK id=<id> from=<persona> severity=<
 ### Skills
 | Skill | Role |
 | :--- | :--- |
-| `headhoncho` | Core Dual-Mode Executive ruleset (`AGENTS.md` parity `<= 110` lines), 4 Framing Questions, 5-Rung Executive Governance Ladder, 3 Gates, and levels (`lite`, `full`, `paranoid`, `off`). |
-| `headhoncho-brief` | Generates 60-second **Delta-Only Board Briefs** (`<= 800` tokens; `"No change"` when quiet) comparing against `.headhoncho.json` snapshots and audits `VV` readiness + guard/GRPO telemetry. |
+| `headhoncho` | Core Dual-Mode Executive ruleset (`AGENTS.md` parity `<= 110` lines), 4 Framing Questions, Executive Governance Ladder, 1-line `DECISIONS.md` log, `INV-LLM-06` worktree-only Autopilot, 3 Gates, and levels (`lite`, `full`, `paranoid`, `off`). |
+| `headhoncho-brief` | Generates 4-part 60-second **Morning / Delta-Only Board Briefs** (`Done · Waiting on You · Failed · Cost`, `<= 800` tokens; `"No change"` when quiet) with 1-line mobile pings (`what · where · diff link`), `DECISIONS.md` sweep, and `VV` readiness + guard/GRPO telemetry. |
 | `headhoncho-arbitrate` | Arbitrates cross-VP `[CREW-PUSHBACK]` conflicts across all 12 peer personas and emits canonical `[HEADHONCHO-DECISION]` wire rulings or Chief-of-Staff Decision Briefs. |
 | `headhoncho-charter` | Manages the Founder Charter, Chairman's Veto non-overridable rails, `hardBudgetCapUsd`, `alwaysConfirmActions`, regulated enclave locks, and `autopilot` ↔ `hands-on` posture switches. |
 | `headhoncho-memory` | Operates the unified `$CREW_CONFIG_DIR` **3-Tier Memory Inspector** (`inspect`, `pin`, `edit`, `forget`, `reset`), Hard Compliance Compartment Wall (`enclaves/<enclave-id>/`), and Anti-Memory-Poisoning audits. |

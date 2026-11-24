@@ -22,7 +22,9 @@ pipeline_name: headhoncho-executive-governance
 
 policy:
   delta_only: true
+  worktreeOnlyAutopilot: true
   alwaysConfirmActions:
+    - database-migration
     - production-deploy
     - public-publish
     - delete-data
@@ -49,14 +51,16 @@ sparks:
       rule: INV-15
       max_identical_failures: 2
     prompt: |
-      Run `/headhoncho-brief` in 60-second Delta-Only mode for workspace `{{SPARK_WORKSPACE}}`
-      at `{{SPARK_TIMESTAMP_ISO}}` (since `{{SPARK_LAST_RUN_ISO}}`).
-      1. Read `.headhoncho.json` plus strictly read-only `.crew.json`, active sibling peer stores,
-         `.rainmaker-inbox.jsonl`, and `.ai-audit/` VIBES provenance.
+      Run `/headhoncho-brief` in 4-part 60-second Morning / Delta-Only mode for workspace
+      `{{SPARK_WORKSPACE}}` at `{{SPARK_TIMESTAMP_ISO}}` (since `{{SPARK_LAST_RUN_ISO}}`).
+      1. Read `.headhoncho.json`, `DECISIONS.md`, plus strictly read-only `.crew.json`, active
+         sibling peer stores, `.rainmaker-inbox.jsonl`, and `.ai-audit/` VIBES provenance.
       2. If zero material changes occurred since the last snapshot hash, emit `No change` and exit.
-      3. Otherwise emit a `<= 800`-token Delta-Only Board Brief grounded in real decisions, `VV`
-         totals, budget vs. cap, failing peer gates, and VIBES integrity, and persist the snapshot
-         in `.headhoncho.json`. Never echo raw secrets, URLs, IPs, emails, or local paths.
+      3. Otherwise emit a `<= 800`-token 4-part Delta Brief (`Done · Waiting on You · Failed · Cost`)
+         with 1-line mobile approval pings (`what · where · diff link`) for any pending sign-off
+         (migrations, prod deploys, destructive deletes, spend caps, Chairman's Veto) and persist
+         the sanitized snapshot in `.headhoncho.json`. Never echo raw secrets, URLs, IPs, emails,
+         or local paths.
 
   # 2. Cross-VP [CREW-PUSHBACK] Arbitration & Chairman's Veto Router
   - name: headhoncho-pushback-arbitrator

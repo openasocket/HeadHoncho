@@ -171,6 +171,19 @@ test('AGENTS.md ruleset parity, Shared Pitch verbatim match, and zero local path
     'AGENTS.md must be byte-for-byte identical to skills/headhoncho/SKILL.md after frontmatter'
   );
 
+  // Operational Upgrade canon coverage across AGENTS.md, skills/headhoncho, and skills/headhoncho-brief
+  assert.match(agentsMd, /DECISIONS\.md/);
+  assert.match(agentsMd, /YYYY-MM-DD \| headhoncho \| <call> \| <why> \| revert: <how>/);
+  assert.match(agentsMd, /INV-LLM-06/);
+  assert.match(agentsMd, /Done · Waiting on You · Failed · Cost/);
+  assert.match(agentsMd, /what · where · diff link/);
+
+  const briefSkill = fs.readFileSync(path.join(REPO_ROOT, 'skills', 'headhoncho-brief', 'SKILL.md'), 'utf8');
+  assert.match(briefSkill, /DECISIONS\.md/);
+  assert.match(briefSkill, /Done · Waiting on You · Failed · Cost/);
+  assert.match(briefSkill, /what · where · diff link/);
+  assert.match(briefSkill, /INV-LLM-06/);
+
   // Zero harness-specific CLAUDE_PLUGIN_ROOT or hookSpecificOutput terms across AGENTS.md and all skills/*/SKILL.md
   const skillDirs = fs
     .readdirSync(path.join(REPO_ROOT, 'skills'), { withFileTypes: true })
