@@ -1,0 +1,37 @@
+{
+  "shared": true,
+  "persona": "mike",
+  "mode": "chief-of-staff",
+  "posture": "hands-on",
+  "teamSlug": "default",
+  "enclaveId": null,
+  "compartment": "commercial",
+  "charter": {
+    "mission": "Ship verified high-leverage outcomes with zero security regressions and crisp Board accountability",
+    "guardrails": [
+      "Preserve SafeGateNonOverridable across all squads",
+      "Require live-glass and hostile verification before accepting VV"
+    ],
+    "hardBudgetCapUsd": 50,
+    "alwaysConfirmActions": [
+      "production-deploy",
+      "public-publish",
+      "delete-data",
+      "legal-commitment"
+    ],
+    "delegations": []
+  },
+  "vetoRails": {
+    "safeGateNonOverridable": true,
+    "requireVerifiedVvProof": true,
+    "blockUnconfirmedIrreversible": true,
+    "regulatedStageAndPropose": true
+  },
+  "decisions": [],
+  "vvAccepted": [],
+  "briefSnapshots": [],
+  "memoryConfig": {
+    "maxDigestTokens": 800,
+    "maxInjectionTokens": 2500
+  }
+}
