@@ -1,0 +1,21 @@
+{
+  "name": "headhoncho",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Dual-mode executive governance for the Crew Universe: Acting CEO on Autopilot or Chief of Staff hands-on, enforcing Founder Charter rails, Chairman's Veto, and 60-second Delta-Only Board Briefs.",
+  "license": "AGPL-3.0-only",
+  "repository": "https://github.com/openasocket/HeadHoncho",
+  "engines": {
+    "node": ">=18"
+  },
+  "pi": "./pi-extension/index.js",
+  "bin": {
+    "headhoncho-sync": "./scripts/install-all.js"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js",
+    "sync": "node scripts/install-all.js",
+    "install:all": "node scripts/install-all.js",
+    "assets:build": "node scripts/build-assets.js"
+  }
+}
