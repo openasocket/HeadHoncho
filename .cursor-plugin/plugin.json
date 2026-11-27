@@ -1,0 +1,22 @@
+{
+  "name": "headhoncho",
+  "displayName": "HeadHoncho",
+  "version": "0.1.1",
+  "description": "Dual-mode executive governance for the Crew Universe: Acting CEO on Autopilot or Chief of Staff hands-on, enforcing Founder Charter rails, Chairman's Veto, and 60-second Delta-Only Board Briefs.",
+  "author": {
+    "name": "headhoncho contributors"
+  },
+  "license": "AGPL-3.0-only",
+  "keywords": [
+    "governance",
+    "executive",
+    "chief-of-staff",
+    "acting-ceo",
+    "crew-universe",
+    "vibes"
+  ],
+  "rules": "./rules",
+  "skills": "./skills",
+  "agents": "./agents",
+  "hooks": "./hooks/cursor-hooks.json"
+}
