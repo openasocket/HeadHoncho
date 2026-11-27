@@ -13,6 +13,7 @@ description: >
   /headhoncho-arbitrate, "arbitrate pushback", "break deadlock", or "resolve VP
   conflict".
 argument-hint: "[pushback-id|escalate|decide]"
+disable-model-invocation: true
 ---
 
 # HeadHoncho Cross-VP Arbitration & Pushback Resolution (`/headhoncho-arbitrate`)

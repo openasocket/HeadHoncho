@@ -1,4 +1,5 @@
 'use strict';
+const _act = require('./activation');
 // SessionStart: load active HeadHoncho (Mandate Mike / Michele) level, persona,
 // and dual operating mode (Acting CEO <-> Chief of Staff), adapt rules for
 // Singleton vs. 13-Persona Ensemble mode, and append a compact <= 800-token
@@ -15,6 +16,8 @@ const {
   rules,
   detectCrewEnsemble,
   formatEnsembleRules,
+  defaultLevel,
+  stateDir,
 } = require('./lib');
 const {
   MAX_DIGEST_TOKENS,
@@ -84,10 +87,38 @@ async function main() {
 
 module.exports = { buildSessionStartContext, main };
 
+
+async function _runActivatedSessionStart() {
+  const input = await readInput();
+  const sessionId = input.session_id || input.sessionId || '';
+  const cwd = input.cwd || process.cwd();
+  const sDir = typeof stateDir === 'function' ? stateDir(process.env) : null;
+  const act = _act.resolveActivation('headhoncho', sessionId, process.env, {
+    personaStateDir: sDir,
+    defaultLevelFn: typeof defaultLevel === 'function' ? defaultLevel : null,
+  });
+  if (!act.active) return;
+  try { writeLevel(sessionId, act.level, process.env); } catch { /* best-effort */ }
+  const ensembleInfo = detectCrewEnsemble('headhoncho', cwd, process.env);
+  if (act.mode === 'crew') {
+    if (ensembleInfo.isEnsembleLeader || (ensembleInfo.installedPeers && ensembleInfo.installedPeers.length <= 1)) {
+      const roster = _act.formatCrewRosterBanner(ensembleInfo, act.level);
+      if (roster) emitContext('SessionStart', roster);
+    }
+    return;
+  }
+  const text = buildSessionStartContext(input, { ...process.env, HEADHONCHO_LEVEL: act.level });
+  _act.markHydrated('headhoncho', sessionId, sDir);
+  if (text) emitContext('SessionStart', text);
+}
+
 if (require.main === module) {
-  main()
-    .catch(() => {
-      /* never crash harness hook */
-    })
+  _runActivatedSessionStart()
+    .catch(() => {})
     .finally(() => setTimeout(() => process.exit(0), 0));
 }
+
+module.exports.buildFullContext = function buildFullContext(input = {}, env = process.env, _ens = null, levelOverride = null) {
+  const e = levelOverride ? { ...(env || process.env), HEADHONCHO_LEVEL: levelOverride } : (env || process.env);
+  return buildSessionStartContext(input, e);
+};

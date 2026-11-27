@@ -119,9 +119,11 @@ function makeSandbox(prefix = 'hh-hooks-') {
 
 function runHookProcess(scriptName, stdinPayload, env, cwd) {
   const scriptPath = path.join(HOOKS_DIR, scriptName);
+  const effEnv = { ...(env || {}) };
+  if (!effEnv.CREW_ACTIVE_PERSONA && !effEnv.CREW_SOLO_PERSONA && !effEnv.CREW_ENABLED && !effEnv.HEADHONCHO_LEVEL) effEnv.CREW_ACTIVE_PERSONA = 'headhoncho';
   const res = spawnSync(process.execPath, [scriptPath], {
     cwd,
-    env,
+    env: effEnv,
     input: typeof stdinPayload === 'string' ? stdinPayload : JSON.stringify(stdinPayload),
     encoding: 'utf8',
     timeout: 10000,

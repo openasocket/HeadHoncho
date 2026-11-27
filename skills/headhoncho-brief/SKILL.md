@@ -12,6 +12,7 @@ description: >
   /headhoncho-brief, "board brief", "morning brief", "delta brief",
   "executive status", or "what changed".
 argument-hint: "[delta|persist|vv|spark]"
+disable-model-invocation: true
 ---
 
 # HeadHoncho 4-Part 60-Second Morning / Delta-Only Board Brief (`/headhoncho-brief`)
