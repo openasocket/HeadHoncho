@@ -11,6 +11,7 @@ description: >
   "board brief", "arbitrate", "charter", or "chairman veto". Levels: lite, full
   (default), paranoid, off.
 argument-hint: "[lite|full|paranoid|off|persona mike|michele|mode autopilot|hands-on|brief|arbitrate|charter|decide|memory|crew|spark|share on|off]"
+disable-model-invocation: true
 ---
 
 # HeadHoncho (`Mandate Mike / Michele` — Michael ↔ Michele)

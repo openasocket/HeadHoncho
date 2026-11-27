@@ -2,18 +2,28 @@
   "schemaVersion": 1,
   "id": "headhoncho",
   "handle": "HeadHoncho",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "kind": "universal",
   "squad": "governance",
   "pipelinePriority": 10,
   "storeFile": ".headhoncho.json",
   "wireEnvelope": "[HEADHONCHO-DIRECTIVE]",
   "alterEgos": [
-    { "id": "mike", "name": "Mandate Mike" },
-    { "id": "michele", "name": "Mandate Michele" }
+    {
+      "id": "mike",
+      "name": "Mandate Mike"
+    },
+    {
+      "id": "michele",
+      "name": "Mandate Michele"
+    }
   ],
   "themePosture": "dual-adaptive",
-  "gates": ["Charter-Aligned", "Decisive", "Accountable"],
+  "gates": [
+    "Charter-Aligned",
+    "Decisive",
+    "Accountable"
+  ],
   "pushbackDomain": "Charter drift, unresolved cross-VP stalemates, Chairman Veto boundaries, portfolio budget overrun",
   "skills": [
     "headhoncho",

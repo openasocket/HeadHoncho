@@ -1,4 +1,5 @@
 'use strict';
+const _act = require('./activation');
 // HeadHoncho PreToolUse Security, Chairman's Veto, .ai-audit/ VIBES, .crew.json,
 // Sibling Crew Store, and Unified $CREW_CONFIG_DIR Anti-Memory-Poisoning Guard (`hooks/guard.js`).
 // Zero external dependencies, fail-closed security semantics, Node >= 18.
@@ -12,6 +13,8 @@ const {
   readInput,
   emitDeny,
   getSiblingStoreFiles,
+  stateDir,
+  defaultLevel,
 } = require('./lib');
 const {
   HEADHONCHO_FILE,
@@ -1152,11 +1155,18 @@ function check(toolOrEvent, toolInputOrLevel, levelOrEnv, envArg, cwdArg) {
 if (require.main === module) {
   (async () => {
     const input = await readInput();
+    const _sid = input.session_id || input.sessionId || '';
+    const _sDir = typeof stateDir === 'function' ? stateDir(process.env) : null;
+    const _actRes = _act.resolveActivation('headhoncho', _sid, process.env, {
+      personaStateDir: _sDir,
+      defaultLevelFn: typeof defaultLevel === 'function' ? defaultLevel : null,
+    });
+    if (!_actRes.active) return;
     const sessionId = input.session_id || input.sessionId || '';
     const cwd = input.cwd || process.cwd();
     const toolName = input.tool_name || input.toolName || '';
     const toolInput = input.tool_input || input.toolInput || {};
-    const level = readLevel(sessionId, process.env);
+    const level = _actRes.level;
     const result = check(toolName, toolInput, level, process.env, cwd);
     if (result && result.blocked) {
       recordGuardBlock(sessionId, result.kind, cwd, process.env);

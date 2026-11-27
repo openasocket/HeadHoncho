@@ -10,6 +10,7 @@ description: >
   SafeGateNonOverridable lock status. Use for /headhoncho-charter, "edit charter",
   "set budget cap", "configure enclave", "switch autopilot", or "check chairman veto".
 argument-hint: "[show|mission <text>|budget <usd>|enclave <commercial|cmmc|finsec|hipaa>|mode autopilot|hands-on|delegate <action>]"
+disable-model-invocation: true
 ---
 
 # HeadHoncho Founder Charter & Chairman's Veto Rails (`/headhoncho-charter`)
