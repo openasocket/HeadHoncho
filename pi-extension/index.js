@@ -21,6 +21,7 @@ const {
   rules,
   detectCrewEnsemble,
   formatEnsembleRules,
+  formatRuntimeToolingDirective,
 } = require('../hooks/lib.js');
 const {
   MAX_DIGEST_TOKENS,
@@ -263,6 +264,13 @@ export default function registerHeadhonchoPi(host) {
       if (memDigest) parts.push(memDigest);
     } catch {
       /* best-effort compact memory digest */
+    }
+
+    try {
+      const toolingDirective = formatRuntimeToolingDirective(cwd, process.env);
+      if (toolingDirective) parts.push(toolingDirective);
+    } catch {
+      /* best-effort runtime tooling directive */
     }
 
     const bundle = parts.join('\n\n');

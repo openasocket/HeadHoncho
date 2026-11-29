@@ -1,0 +1,461 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+
+const REPO_ROOT = path.resolve(__dirname, '..');
+const INSTALLER_SCRIPT = path.join(REPO_ROOT, 'scripts', 'install-all.js');
+
+const installer = require('../scripts/install-all');
+const tooling = require('../hooks/tooling');
+const sessionStart = require('../hooks/session-start');
+const subagentStart = require('../hooks/subagent-start');
+
+function makeTempSandbox(prefix = 'hh-tooling-') {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const home = path.join(root, 'home');
+  const crewDir = path.join(root, 'crew-cfg');
+  const repo = path.join(root, 'repo');
+  const binDir = path.join(root, 'bin');
+  const promptsDir = path.join(root, 'crew-prompts');
+
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(repo, { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+  fs.mkdirSync(promptsDir, { recursive: true });
+
+  const sloptimizePrompt = path.join(promptsDir, 'sloptimize.md');
+  const graphNavPrompt = path.join(promptsDir, 'graph-navigation.md');
+  fs.writeFileSync(sloptimizePrompt, '# SlopTimize Guide\n', 'utf8');
+  fs.writeFileSync(graphNavPrompt, '# Graph Navigation Guide\n', 'utf8');
+
+  const env = {
+    HOME: home,
+    USERPROFILE: home,
+    XDG_CONFIG_HOME: path.join(home, '.config'),
+    CREW_CONFIG_DIR: crewDir,
+    HEADHONCHO_STATE_DIR: path.join(root, 'state'),
+    HEADHONCHO_LEVEL: 'full',
+    PATH: binDir,
+  };
+
+  function installFakeBin(name) {
+    const ext = process.platform === 'win32' ? '.cmd' : '';
+    const file = path.join(binDir, `${name}${ext}`);
+    const body = process.platform === 'win32' ? '@echo off\r\nexit /b 0\r\n' : '#!/bin/sh\nexit 0\n';
+    fs.writeFileSync(file, body, { encoding: 'utf8', mode: 0o755 });
+    return file;
+  }
+
+  function cleanup() {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+
+  return {
+    root,
+    home,
+    crewDir,
+    repo,
+    binDir,
+    sloptimizePrompt,
+    graphNavPrompt,
+    env,
+    installFakeBin,
+    cleanup,
+  };
+}
+
+// ============================================================================
+// (a) CLI Flag Parsing & Invalid-Value Rejection
+// ============================================================================
+
+test('tooling CLI flags parse tri-state --sloptimize / --no-sloptimize / --graph-nav / --no-graph-nav and reject invalid values', () => {
+  assert.deepEqual(installer.parseInstallerCliArgs([]), {
+    dryRun: false,
+    asJson: false,
+    noPull: false,
+    help: false,
+    sloptimizeMode: undefined,
+    graphNavigationMode: undefined,
+  });
+
+  assert.equal(installer.parseInstallerCliArgs(['--sloptimize']).sloptimizeMode, 'enabled');
+  assert.equal(installer.parseInstallerCliArgs(['--no-sloptimize']).sloptimizeMode, 'disabled');
+  assert.equal(installer.parseInstallerCliArgs(['--sloptimize=auto']).sloptimizeMode, 'auto');
+  assert.equal(installer.parseInstallerCliArgs(['--sloptimize=enabled']).sloptimizeMode, 'enabled');
+  assert.equal(installer.parseInstallerCliArgs(['--sloptimize=disabled']).sloptimizeMode, 'disabled');
+  assert.equal(installer.parseInstallerCliArgs(['--sloptimize=on']).sloptimizeMode, 'enabled');
+  assert.equal(installer.parseInstallerCliArgs(['--sloptimize=off']).sloptimizeMode, 'disabled');
+
+  assert.equal(installer.parseInstallerCliArgs(['--graph-nav']).graphNavigationMode, 'enabled');
+  assert.equal(installer.parseInstallerCliArgs(['--no-graph-nav']).graphNavigationMode, 'disabled');
+  assert.equal(installer.parseInstallerCliArgs(['--graph-nav=auto']).graphNavigationMode, 'auto');
+  assert.equal(installer.parseInstallerCliArgs(['--graph-nav=enabled']).graphNavigationMode, 'enabled');
+  assert.equal(installer.parseInstallerCliArgs(['--graph-nav=disabled']).graphNavigationMode, 'disabled');
+
+  // Invalid values & unknown flags must throw fail-closed
+  assert.throws(() => installer.parseInstallerCliArgs(['--sloptimize=bogus']), /Invalid --sloptimize/);
+  assert.throws(() => installer.parseInstallerCliArgs(['--sloptimize=']), /Invalid --sloptimize/);
+  assert.throws(() => installer.parseInstallerCliArgs(['--graph-nav=turbo']), /Invalid --graph-nav/);
+  assert.throws(() => installer.parseInstallerCliArgs(['--graph-nav=']), /Invalid --graph-nav/);
+  assert.throws(() => installer.parseInstallerCliArgs(['--not-a-real-flag']), /Unknown HeadHoncho installer option/);
+
+  // Subprocess CLI checks: invalid flag exits non-zero without touching CREW_CONFIG_DIR
+  const sb = makeTempSandbox('hh-cli-invalid-');
+  try {
+    const badSlop = spawnSync(process.execPath, [INSTALLER_SCRIPT, '--sloptimize=maybe', '--dry-run'], {
+      env: sb.env,
+      encoding: 'utf8',
+      timeout: 15000,
+    });
+    assert.notEqual(badSlop.status, 0, 'Invalid --sloptimize value must exit non-zero');
+    assert.match(badSlop.stderr, /Invalid --sloptimize/i);
+    assert.equal(fs.existsSync(sb.crewDir), false);
+
+    const badGraph = spawnSync(process.execPath, [INSTALLER_SCRIPT, '--graph-nav=always', '--dry-run'], {
+      env: sb.env,
+      encoding: 'utf8',
+      timeout: 15000,
+    });
+    assert.notEqual(badGraph.status, 0, 'Invalid --graph-nav value must exit non-zero');
+    assert.match(badGraph.stderr, /Invalid --graph-nav/i);
+    assert.equal(fs.existsSync(sb.crewDir), false);
+
+    const helpRes = spawnSync(process.execPath, [INSTALLER_SCRIPT, '--help'], {
+      env: sb.env,
+      encoding: 'utf8',
+      timeout: 15000,
+    });
+    assert.equal(helpRes.status, 0);
+    assert.match(helpRes.stdout, /--sloptimize\[=auto\|enabled\|disabled\]/);
+    assert.match(helpRes.stdout, /--no-sloptimize/);
+    assert.match(helpRes.stdout, /--graph-nav\[=auto\|enabled\|disabled\]/);
+    assert.match(helpRes.stdout, /--no-graph-nav/);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+// ============================================================================
+// (b) CREW_SLOPTIMIZE_MODE / CREW_GRAPH_NAVIGATION_MODE Env Inheritance & Persistence
+// ============================================================================
+
+test('installer inherits CREW_SLOPTIMIZE_MODE / CREW_GRAPH_NAVIGATION_MODE from Crew, respects CLI overrides, and persists atomically', () => {
+  const sb = makeTempSandbox('hh-env-inherit-');
+  try {
+    const crewEnv = {
+      ...sb.env,
+      CREW_SLOPTIMIZE_MODE: 'disabled',
+      CREW_GRAPH_NAVIGATION_MODE: 'enabled',
+      CREW_SLOPTIMIZE_PROMPT: sb.sloptimizePrompt,
+      CREW_GRAPH_NAVIGATION_PROMPT: sb.graphNavPrompt,
+    };
+
+    // 1. --dry-run inherits Crew env cleanly and creates zero files under CREW_CONFIG_DIR
+    const dryRes = spawnSync(
+      process.execPath,
+      [INSTALLER_SCRIPT, '--dry-run', '--no-pull', '--json'],
+      { env: crewEnv, encoding: 'utf8', timeout: 15000 }
+    );
+    assert.equal(dryRes.status, 0, `CLI dry-run failed: ${dryRes.stderr}`);
+    const dryReport = JSON.parse(dryRes.stdout);
+    assert.equal(dryReport.toolingIntegration.sloptimize, 'disabled');
+    assert.equal(dryReport.toolingIntegration.graphNavigation, 'enabled');
+    assert.equal(dryReport.toolingIntegration.sloptimizePromptPath, sb.sloptimizePrompt);
+    assert.equal(dryReport.toolingIntegration.graphNavigationPromptPath, sb.graphNavPrompt);
+    assert.equal(dryReport.tooling.persisted, false);
+    assert.equal(fs.existsSync(sb.crewDir), false, '--dry-run must write zero files');
+
+    // 2. Live sync persists toolingIntegration to $CREW_CONFIG_DIR/agents/headhoncho/config.json
+    //    while preserving unrelated pre-existing keys (defaultLevel, persona, mode)
+    const agentCfgPath = tooling.resolveAgentConfigPath(crewEnv);
+    fs.mkdirSync(path.dirname(agentCfgPath), { recursive: true });
+    fs.writeFileSync(
+      agentCfgPath,
+      JSON.stringify({ defaultLevel: 'paranoid', persona: 'michele', mode: 'acting-ceo' }, null, 2) + '\n',
+      'utf8'
+    );
+
+    const liveReport = installer.syncAllHarnesses({
+      env: crewEnv,
+      dryRun: false,
+      autoPull: false,
+      skipCli: true,
+    });
+    assert.equal(liveReport.tooling.persisted, true);
+    assert.equal(liveReport.tooling.configPath, agentCfgPath);
+
+    const saved = JSON.parse(fs.readFileSync(agentCfgPath, 'utf8'));
+    assert.equal(saved.defaultLevel, 'paranoid', 'existing agent config keys must be preserved');
+    assert.equal(saved.persona, 'michele');
+    assert.equal(saved.mode, 'acting-ceo');
+    assert.equal(saved.toolingIntegration.sloptimize, 'disabled');
+    assert.equal(saved.toolingIntegration.graphNavigation, 'enabled');
+    assert.equal(saved.toolingIntegration.sloptimizePromptPath, sb.sloptimizePrompt);
+    assert.equal(saved.toolingIntegration.graphNavigationPromptPath, sb.graphNavPrompt);
+
+    // 3. Explicit CLI flags override inherited Crew env vars
+    const overrideRes = spawnSync(
+      process.execPath,
+      [INSTALLER_SCRIPT, '--sloptimize=enabled', '--no-graph-nav', '--dry-run', '--no-pull', '--json'],
+      { env: crewEnv, encoding: 'utf8', timeout: 15000 }
+    );
+    assert.equal(overrideRes.status, 0, `CLI override failed: ${overrideRes.stderr}`);
+    const overrideReport = JSON.parse(overrideRes.stdout);
+    assert.equal(overrideReport.toolingIntegration.sloptimize, 'enabled');
+    assert.equal(overrideReport.toolingIntegration.graphNavigation, 'disabled');
+
+    // 4. Invalid env var fails closed during installer run
+    const badEnvRes = spawnSync(
+      process.execPath,
+      [INSTALLER_SCRIPT, '--dry-run', '--no-pull'],
+      { env: { ...sb.env, CREW_SLOPTIMIZE_MODE: 'invalid-mode' }, encoding: 'utf8', timeout: 15000 }
+    );
+    assert.notEqual(badEnvRes.status, 0, 'Invalid CREW_SLOPTIMIZE_MODE must fail closed in installer');
+    assert.match(badEnvRes.stderr, /Invalid CREW_SLOPTIMIZE_MODE/i);
+
+    // 5. Fallback to read-only $CREW_CONFIG_DIR/registry.json when neither env nor agent config is set
+    const freshSb = makeTempSandbox('hh-reg-fallback-');
+    try {
+      fs.mkdirSync(freshSb.crewDir, { recursive: true });
+      fs.writeFileSync(
+        path.join(freshSb.crewDir, 'registry.json'),
+        JSON.stringify({
+          executiveModel: {
+            sloptimizePromptPath: freshSb.sloptimizePrompt,
+            graphNavigationPromptPath: freshSb.graphNavPrompt,
+            toolingIntegration: {
+              sloptimize: 'enabled',
+              graphNavigation: 'disabled',
+            },
+          },
+        }),
+        'utf8'
+      );
+      const fromReg = tooling.resolveToolingIntegrationOptions({ env: freshSb.env });
+      assert.equal(fromReg.sloptimize, 'enabled');
+      assert.equal(fromReg.graphNavigation, 'disabled');
+      assert.equal(fromReg.sloptimizePromptPath, freshSb.sloptimizePrompt);
+      assert.equal(fromReg.graphNavigationPromptPath, freshSb.graphNavPrompt);
+    } finally {
+      freshSb.cleanup();
+    }
+  } finally {
+    sb.cleanup();
+  }
+});
+
+// ============================================================================
+// (c) Environment-Validated Lazy-Load for Both SlopTimize and Graph Navigation
+// ============================================================================
+
+test('environment-validated lazy-load activates sloptimize and graph-navigation strictly on verified binaries & repo artifacts', () => {
+  const sb = makeTempSandbox('hh-env-probe-');
+  try {
+    const baseEnv = {
+      ...sb.env,
+      CREW_SLOPTIMIZE_PROMPT: sb.sloptimizePrompt,
+      CREW_GRAPH_NAVIGATION_PROMPT: sb.graphNavPrompt,
+    };
+
+    // Case 1: Empty binDir (st & rustygraphify absent), auto mode -> both inactive, zero prompt paths, empty directive
+    const emptyState = tooling.evaluateRuntimeTooling(sb.repo, baseEnv);
+    assert.equal(emptyState.sloptimizeMode, 'auto');
+    assert.equal(emptyState.graphNavigationMode, 'auto');
+    assert.equal(emptyState.sloptimizeActive, false);
+    assert.equal(emptyState.graphNavigationActive, false);
+    assert.equal(emptyState.sloptimizePromptPath, null);
+    assert.equal(emptyState.graphNavigationPromptPath, null);
+    assert.equal(tooling.formatRuntimeToolingDirective(sb.repo, baseEnv), '');
+
+    // Even when persisted as `enabled`, missing `st` binary MUST NOT activate `st` prefixing
+    tooling.persistAgentToolingConfig(
+      { sloptimize: 'enabled', graphNavigation: 'enabled' },
+      { env: baseEnv, dryRun: false }
+    );
+    const enabledNoBin = tooling.evaluateRuntimeTooling(sb.repo, baseEnv);
+    assert.equal(enabledNoBin.sloptimizeActive, false, 'Absent st binary must keep sloptimize inactive');
+    assert.equal(enabledNoBin.graphNavigationActive, false, 'Absent graph binary/artifacts must keep graph nav inactive');
+
+    // Case 2: Install fake `st` binary on PATH, unconfigured repo -> SlopTimize active, Graph Nav still inactive
+    sb.installFakeBin('st');
+    const stOnlyState = tooling.evaluateRuntimeTooling(sb.repo, baseEnv);
+    assert.equal(stOnlyState.sloptimizeActive, true);
+    assert.equal(stOnlyState.sloptimizePromptPath, sb.sloptimizePrompt);
+    assert.equal(stOnlyState.graphNavigationActive, false);
+    assert.equal(stOnlyState.graphNavigationPromptPath, null);
+
+    const stOnlyCtx = sessionStart.buildSessionStartContext({ session_id: 's-st', cwd: sb.repo }, baseEnv);
+    assert.match(stOnlyCtx, /Tooling: SlopTimize \(st\) active \(lazy-load \$CREW_SLOPTIMIZE_PROMPT\)/);
+    assert.doesNotMatch(stOnlyCtx, /Graph nav active/);
+
+    // Case 3: Add `rustygraphify` + `rustygraphify-out/graph.json` -> BOTH SlopTimize & Graph Nav active
+    sb.installFakeBin('rustygraphify');
+    fs.mkdirSync(path.join(sb.repo, 'rustygraphify-out'), { recursive: true });
+    fs.writeFileSync(path.join(sb.repo, 'rustygraphify-out', 'graph.json'), '{"nodes":[]}\n', 'utf8');
+
+    const bothActive = tooling.evaluateRuntimeTooling(sb.repo, baseEnv);
+    assert.equal(bothActive.sloptimizeActive, true);
+    assert.equal(bothActive.graphNavigationActive, true);
+    assert.equal(bothActive.sloptimizePromptPath, sb.sloptimizePrompt);
+    assert.equal(bothActive.graphNavigationPromptPath, sb.graphNavPrompt);
+
+    const bothCtx = sessionStart.buildSessionStartContext({ session_id: 's-both', cwd: sb.repo }, baseEnv);
+    assert.match(bothCtx, /SlopTimize \(st\) active \(lazy-load \$CREW_SLOPTIMIZE_PROMPT\)/);
+    assert.match(bothCtx, /Graph nav active \(lazy-load \$CREW_GRAPH_NAVIGATION_PROMPT\)/);
+
+    const subCtx = subagentStart.buildSubagentStartContext({ session_id: 's-both', cwd: sb.repo }, baseEnv);
+    assert.match(subCtx, /SlopTimize \(st\) active/);
+    assert.match(subCtx, /Graph nav active/);
+
+    // Case 4: Symlink prompt path is rejected fail-closed (O_NOFOLLOW semantics)
+    if (process.platform !== 'win32') {
+      const symPrompt = path.join(sb.root, 'symlink-slop.md');
+      fs.symlinkSync(sb.sloptimizePrompt, symPrompt);
+      assert.equal(tooling.resolveSafePromptPath(symPrompt), null, 'Symlink prompt path must be rejected');
+    }
+  } finally {
+    sb.cleanup();
+  }
+});
+
+// ============================================================================
+// (d) Clean Opt-Out (`disabled` / `ST_DISABLED=1` / `CREW_*_ENABLED=0`)
+// ============================================================================
+
+test('clean opt-out via disabled mode, ST_DISABLED=1, and CREW_*_ENABLED=0 suppresses st and graph tooling', () => {
+  const sb = makeTempSandbox('hh-optout-');
+  try {
+    sb.installFakeBin('st');
+    sb.installFakeBin('rustygraphify');
+    fs.mkdirSync(path.join(sb.repo, 'rustygraphify-out'), { recursive: true });
+    fs.writeFileSync(path.join(sb.repo, 'rustygraphify-out', 'graph.json'), '{"nodes":[]}\n', 'utf8');
+
+    // 1. Persisted --no-sloptimize + --no-graph-nav disables both even when binaries & graph exist
+    installer.syncAllHarnesses({
+      env: {
+        ...sb.env,
+        CREW_SLOPTIMIZE_PROMPT: sb.sloptimizePrompt,
+        CREW_GRAPH_NAVIGATION_PROMPT: sb.graphNavPrompt,
+      },
+      sloptimizeMode: 'disabled',
+      graphNavigationMode: 'disabled',
+      dryRun: false,
+      autoPull: false,
+      skipCli: true,
+    });
+
+    const persistedDisabled = tooling.evaluateRuntimeTooling(sb.repo, sb.env);
+    assert.equal(persistedDisabled.sloptimizeMode, 'disabled');
+    assert.equal(persistedDisabled.graphNavigationMode, 'disabled');
+    assert.equal(persistedDisabled.sloptimizeActive, false);
+    assert.equal(persistedDisabled.graphNavigationActive, false);
+    assert.equal(persistedDisabled.sloptimizePromptPath, null);
+    assert.equal(persistedDisabled.graphNavigationPromptPath, null);
+
+    const disabledCtx = sessionStart.buildSessionStartContext({ session_id: 's-off', cwd: sb.repo }, sb.env);
+    assert.match(disabledCtx, /SlopTimize disabled \(ordinary cmds, zero st\)/);
+    assert.match(disabledCtx, /Graph nav disabled/);
+    assert.doesNotMatch(disabledCtx, /SlopTimize \(st\) active/);
+    assert.doesNotMatch(disabledCtx, /Graph nav active/);
+
+    // 2. ST_DISABLED=1 hard-overrides even explicit CREW_SLOPTIMIZE_MODE=enabled
+    const stDisabledEnv = {
+      ...sb.env,
+      CREW_SLOPTIMIZE_MODE: 'enabled',
+      CREW_GRAPH_NAVIGATION_MODE: 'auto',
+      CREW_SLOPTIMIZE_PROMPT: sb.sloptimizePrompt,
+      ST_DISABLED: '1',
+    };
+    const stKilled = tooling.evaluateRuntimeTooling(sb.repo, stDisabledEnv);
+    assert.equal(stKilled.stDisabledByEnv, true);
+    assert.equal(stKilled.sloptimizeMode, 'disabled');
+    assert.equal(stKilled.sloptimizeActive, false);
+    assert.equal(stKilled.sloptimizePromptPath, null);
+    assert.equal(stKilled.graphNavigationActive, true);
+
+    const stKilledDirective = tooling.formatRuntimeToolingDirective(sb.repo, stDisabledEnv);
+    assert.match(stKilledDirective, /SlopTimize disabled \(ordinary cmds, zero st\)/);
+    assert.doesNotMatch(stKilledDirective, /SlopTimize \(st\) active/);
+
+    // 3. Crew Core explicit child overrides (CREW_SLOPTIMIZE_ENABLED=0, CREW_GRAPH_NAVIGATION_ENABLED=0)
+    const explicitZeroEnv = {
+      ...sb.env,
+      CREW_SLOPTIMIZE_MODE: 'enabled',
+      CREW_GRAPH_NAVIGATION_MODE: 'enabled',
+      CREW_SLOPTIMIZE_ENABLED: '0',
+      CREW_GRAPH_NAVIGATION_ENABLED: '0',
+    };
+    const zeroState = tooling.evaluateRuntimeTooling(sb.repo, explicitZeroEnv);
+    assert.equal(zeroState.sloptimizeActive, false);
+    assert.equal(zeroState.graphNavigationActive, false);
+    assert.equal(zeroState.sloptimizePromptPath, null);
+    assert.equal(zeroState.graphNavigationPromptPath, null);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+// ============================================================================
+// (e) Zero Hardcoded Local Home Paths Across Repo & Runtime Directives
+// ============================================================================
+
+test('zero hardcoded local home paths across HeadHoncho source, tests, and runtime tooling directives', () => {
+  const localHomePathRe = new RegExp(
+    '(?:/' + 'Users/[A-Za-z0-9._-]+|/' + 'home/[A-Za-z0-9._-]+|[A-Za-z]:\\\\' + 'Users\\\\[A-Za-z0-9._-]+)'
+  );
+
+  const scanDirs = ['hooks', 'scripts', 'test', 'rules', 'agents'];
+  const filesToScan = [
+    'AGENTS.md',
+    'README.md',
+    'SPEC.md',
+    'CREW_PROTOCOL.md',
+    'crew-persona.json',
+    path.join('pi-extension', 'index.js'),
+    path.join('.opencode', 'plugins', 'headhoncho.mjs'),
+    ...fs
+      .readdirSync(path.join(REPO_ROOT, 'skills'), { withFileTypes: true })
+      .filter((d) => d.isDirectory())
+      .map((d) => path.join('skills', d.name, 'SKILL.md')),
+  ];
+
+  for (const dir of scanDirs) {
+    const abs = path.join(REPO_ROOT, dir);
+    if (!fs.existsSync(abs)) continue;
+    for (const f of fs.readdirSync(abs)) {
+      if (/\.(?:js|mjs|json|md|mdc)$/i.test(f)) {
+        filesToScan.push(path.join(dir, f));
+      }
+    }
+  }
+
+  for (const rel of filesToScan) {
+    const content = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
+    assert.equal(localHomePathRe.test(content), false, `Hardcoded local home path leaked into ${rel}`);
+  }
+
+  // Runtime directive must never leak raw local prompt paths into emitted prompt context
+  const sb = makeTempSandbox('hh-noleak-');
+  try {
+    sb.installFakeBin('st');
+    sb.installFakeBin('rustygraphify');
+    fs.mkdirSync(path.join(sb.repo, 'rustygraphify-out'), { recursive: true });
+    fs.writeFileSync(path.join(sb.repo, 'rustygraphify-out', 'graph.json'), '{"nodes":[]}\n', 'utf8');
+
+    const directive = tooling.formatRuntimeToolingDirective(sb.repo, {
+      ...sb.env,
+      CREW_SLOPTIMIZE_PROMPT: sb.sloptimizePrompt,
+      CREW_GRAPH_NAVIGATION_PROMPT: sb.graphNavPrompt,
+    });
+    assert.equal(directive.includes(sb.sloptimizePrompt), false, 'Directive must not leak raw local sloptimize path');
+    assert.equal(directive.includes(sb.graphNavPrompt), false, 'Directive must not leak raw local graph-nav path');
+    assert.equal(localHomePathRe.test(directive), false, 'Directive must not contain local home paths');
+  } finally {
+    sb.cleanup();
+  }
+});

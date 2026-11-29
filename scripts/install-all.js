@@ -1,5 +1,7 @@
 #!/usr/bin/env node
 'use strict';
+
+const { migrateCodexConfig } = require('./codex-config');
 // Cross-platform (macOS, Linux, Windows) hardened, hermetic auto-discovery installer & updater
 // for HeadHoncho (Mandate Mike / Michele — Michael <-> Michele).
 //
@@ -21,6 +23,13 @@ const os = require('os');
 const path = require('path');
 const { spawnSync } = require('child_process');
 const { syncCursorHarness, mergeCursorHooksJson } = require('./cursor-sync');
+const {
+  VALID_TOOLING_MODES,
+  normalizeToolingMode,
+  parseInstallerCliArgs,
+  resolveToolingIntegrationOptions,
+  persistAgentToolingConfig,
+} = require('../hooks/tooling');
 
 const ROOT = path.resolve(__dirname, '..');
 const PLUGIN_ID = 'headhoncho';
@@ -1018,6 +1027,7 @@ function syncClaudeCode(binPath, home, version, commitSha, opts) {
 }
 
 function syncCodex(binPath, home, version, opts) {
+  migrateCodexConfig({ home, env: opts.env, binary: binPath, dryRun: opts.dryRun });
   const codexRoot = (opts.env && opts.env.CODEX_HOME) || path.join(home, '.codex');
   const hasDir = fs.existsSync(codexRoot);
   if (!binPath && !hasDir) {
@@ -1391,7 +1401,17 @@ function syncAllHarnesses(options = {}) {
     syncCursorHarness({ rootDir: ROOT, pluginId: 'headhoncho', version, env, home, dryRun, syncItems: SYNC_ITEMS }),
   ];
 
+  const toolingIntegration = resolveToolingIntegrationOptions({
+    env,
+    sloptimizeMode: options.sloptimizeMode,
+    graphNavigationMode: options.graphNavigationMode,
+    sloptimizePromptPath: options.sloptimizePromptPath,
+    graphNavigationPromptPath: options.graphNavigationPromptPath,
+    strictEnv: true,
+  });
+
   const registry = registerCrewPresence({ env, dryRun });
+  const tooling = persistAgentToolingConfig(toolingIntegration, { env, dryRun });
 
   return {
     version,
@@ -1399,6 +1419,8 @@ function syncAllHarnesses(options = {}) {
     dryRun,
     results,
     registry,
+    toolingIntegration,
+    tooling,
   };
 }
 
@@ -1420,17 +1442,58 @@ function formatSyncReport(report) {
   if (report.registry) {
     lines.push(`  Crew Registry     : ${report.registry.action}`);
   }
+  if (report.tooling) {
+    lines.push(`  Tooling Policy    : ${report.tooling.action}`);
+  }
   return lines.join('\n');
 }
 
-if (require.main === module) {
-  const args = process.argv.slice(2);
-  const dryRun = args.includes('--dry-run');
-  const asJson = args.includes('--json');
-  const noPull = args.includes('--no-pull');
+function formatCliHelp() {
+  return [
+    'Usage: node scripts/install-all.js [options]',
+    '',
+    'Options:',
+    '  --dry-run                             Show actions without writing files',
+    '  --json                                Print machine-readable JSON report',
+    '  --no-pull                             Skip git pull before syncing harnesses',
+    '  --sloptimize[=auto|enabled|disabled]  Configure SlopTimize (st) token-savings mode (default: CREW_SLOPTIMIZE_MODE or auto)',
+    '  --no-sloptimize                       Disable SlopTimize (equivalent to --sloptimize=disabled)',
+    '  --graph-nav[=auto|enabled|disabled]   Configure RustyGraphify graph-navigation mode (default: CREW_GRAPH_NAVIGATION_MODE or auto)',
+    '  --no-graph-nav                        Disable graph navigation (equivalent to --graph-nav=disabled)',
+    '  -h, --help                            Show this help message',
+  ].join('\n');
+}
 
-  const report = syncAllHarnesses({ dryRun, autoPull: !noPull });
-  if (asJson) {
+if (require.main === module) {
+  let cli;
+  try {
+    cli = parseInstallerCliArgs(process.argv.slice(2));
+  } catch (err) {
+    process.stderr.write(`Error: ${err && err.message ? err.message : String(err)}\n`);
+    process.exitCode = 1;
+    return;
+  }
+
+  if (cli.help) {
+    process.stdout.write(formatCliHelp() + '\n');
+    return;
+  }
+
+  let report;
+  try {
+    report = syncAllHarnesses({
+      dryRun: cli.dryRun,
+      autoPull: !cli.noPull,
+      sloptimizeMode: cli.sloptimizeMode,
+      graphNavigationMode: cli.graphNavigationMode,
+    });
+  } catch (err) {
+    process.stderr.write(`Error: ${err && err.message ? err.message : String(err)}\n`);
+    process.exitCode = 1;
+    return;
+  }
+
+  if (cli.asJson) {
     process.stdout.write(JSON.stringify(report, null, 2) + '\n');
   } else {
     process.stdout.write(formatSyncReport(report) + '\n');
@@ -1446,6 +1509,11 @@ module.exports = {
   SYNC_ITEMS,
   SAFE_PLUGIN_ID_RE,
   VALID_PERSONA_ID_RE,
+  VALID_TOOLING_MODES,
+  normalizeToolingMode,
+  parseInstallerCliArgs,
+  resolveToolingIntegrationOptions,
+  persistAgentToolingConfig,
   resolveCrewConfigDir,
   loadAndValidatePersonaManifest,
   registerCrewPresence,
@@ -1466,4 +1534,5 @@ module.exports = {
   syncPiAndOpenCode,
   syncAllHarnesses,
   formatSyncReport,
+  formatCliHelp,
 };

@@ -19,6 +19,7 @@ const {
   rules,
   detectCrewEnsemble,
   formatEnsembleRules,
+  formatRuntimeToolingDirective,
 } = require('../../hooks/lib.js');
 const {
   MAX_DIGEST_TOKENS,
@@ -70,6 +71,13 @@ export function assembleContextPayload(workspaceRoot = process.cwd(), env = proc
     if (memDigest) blocks.push(memDigest);
   } catch {
     /* best-effort compact memory digest */
+  }
+
+  try {
+    const toolingDirective = formatRuntimeToolingDirective(workspaceRoot, env);
+    if (toolingDirective) blocks.push(toolingDirective);
+  } catch {
+    /* best-effort runtime tooling directive */
   }
 
   return blocks.join('\n\n');
