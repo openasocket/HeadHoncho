@@ -15,6 +15,7 @@ const {
   rules,
   detectCrewEnsemble,
   formatEnsembleRules,
+  formatRuntimeToolingDirective,
   stateDir,
   defaultLevel,
 } = require('./lib');
@@ -122,6 +123,13 @@ function buildSubagentStartContext(input = {}, env = process.env) {
     }
   } catch {
     /* best-effort deviation-driven memory injection */
+  }
+
+  try {
+    const toolingDirective = formatRuntimeToolingDirective(cwd, safeEnv);
+    if (toolingDirective) blocks.push(toolingDirective);
+  } catch {
+    /* best-effort runtime tooling directive */
   }
 
   return blocks.join('\n\n');

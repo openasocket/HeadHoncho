@@ -16,6 +16,7 @@ const {
   rules,
   detectCrewEnsemble,
   formatEnsembleRules,
+  formatRuntimeToolingDirective,
   defaultLevel,
   stateDir,
 } = require('./lib');
@@ -74,6 +75,13 @@ function buildSessionStartContext(input = {}, env = process.env) {
     if (memoryDigest) blocks.push(memoryDigest);
   } catch {
     /* best-effort compact memory digest */
+  }
+
+  try {
+    const toolingDirective = formatRuntimeToolingDirective(cwd, safeEnv);
+    if (toolingDirective) blocks.push(toolingDirective);
+  } catch {
+    /* best-effort runtime tooling directive */
   }
 
   return blocks.join('\n\n');

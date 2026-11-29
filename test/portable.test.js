@@ -264,6 +264,128 @@ test('AGENTS.md ruleset parity, Shared Pitch verbatim match, and zero local path
   }
 });
 
+test('Graph navigation & SlopTimize standalone lazy-load contract: validate-env-first, clean opt-out, skip-when-unconfigured, zero prompt bloat/local paths, and .gitignore protection', () => {
+  // (a) Standalone instructions include compact (<= 5 lines) validate-environment-first lazy-load contract for BOTH SlopTimize & Graph Nav
+  const standaloneFiles = ['AGENTS.md', path.join('skills', 'headhoncho', 'SKILL.md')];
+  for (const rel of standaloneFiles) {
+    const raw = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
+    const secMatch = raw.match(/## Tooling & Graph Navigation\r?\n([\s\S]*?)(?=\r?\n## |\s*$)/);
+    assert.ok(secMatch, `${rel} missing ## Tooling & Graph Navigation section`);
+
+    const sectionBlock = `## Tooling & Graph Navigation\n${secMatch[1].trimEnd()}`;
+    const sectionLines = sectionBlock.split(/\r?\n/);
+    assert.ok(
+      sectionLines.length <= 5,
+      `${rel} ## Tooling & Graph Navigation section must be <= 5 lines (zero prompt bloat), got ${sectionLines.length}`
+    );
+
+    const body = secMatch[1].trim();
+    assert.ok(body.length <= 650, `${rel} ## Tooling & Graph Navigation body too verbose (${body.length} chars)`);
+
+    // SlopTimize opt-out + validate-env-first + lazy-load contract
+    assert.ok(body.includes('CREW_SLOPTIMIZE_MODE=disabled'), `${rel} must honor CREW_SLOPTIMIZE_MODE=disabled`);
+    assert.ok(body.includes('ST_DISABLED=1'), `${rel} must honor ST_DISABLED=1`);
+    assert.ok(body.includes('command -v st'), `${rel} must validate st binary via command -v st`);
+    assert.ok(body.includes('sloptimize.md'), `${rel} must reference sloptimize.md`);
+    assert.ok(body.includes('$CREW_SLOPTIMIZE_PROMPT'), `${rel} must support $CREW_SLOPTIMIZE_PROMPT`);
+    assert.ok(
+      body.includes('executiveModel.sloptimizePromptPath'),
+      `${rel} must support executiveModel.sloptimizePromptPath`
+    );
+    assert.match(body, /zero `st`/i, `${rel} must state zero st prefixing when disabled/absent`);
+    assert.ok(
+      body.indexOf('command -v st') < body.indexOf('sloptimize.md'),
+      `${rel} must validate st BEFORE referencing lazy-load of sloptimize.md`
+    );
+
+    // Explicit skip-on-non-code / single-file / unconfigured-repo wording
+    assert.match(body, /skip\b[^.\n]*non-code/i, `${rel} must explicitly skip non-code governance/brief turns`);
+    assert.match(body, /unconfigured/i, `${rel} must explicitly skip unconfigured repos`);
+    assert.match(body, /skip cleanly/i, `${rel} must skip cleanly when graph tooling is inactive`);
+
+    // Validate-environment-first before lazy-loading graph-navigation.md
+    assert.ok(body.includes('CREW_GRAPH_NAVIGATION_MODE!=disabled'), `${rel} must honor CREW_GRAPH_NAVIGATION_MODE`);
+    assert.ok(body.includes('command -v st rustygraphify'), `${rel} must validate binaries via command -v st rustygraphify`);
+    assert.ok(body.includes('test -f rustygraphify-out/graph.json'), `${rel} must validate local graph via test -f rustygraphify-out/graph.json`);
+    assert.ok(body.includes('st graph stats'), `${rel} must validate server graph via st graph stats`);
+    assert.ok(body.includes('graph-navigation.md'), `${rel} must reference graph-navigation.md`);
+    assert.ok(body.includes('$CREW_GRAPH_NAVIGATION_PROMPT'), `${rel} must support $CREW_GRAPH_NAVIGATION_PROMPT`);
+    assert.ok(
+      body.includes('executiveModel.graphNavigationPromptPath'),
+      `${rel} must support executiveModel.graphNavigationPromptPath`
+    );
+    assert.ok(body.includes('$CREW_CONFIG_DIR/registry.json'), `${rel} must reference $CREW_CONFIG_DIR/registry.json`);
+    assert.match(body, /ONLY when active/i, `${rel} must gate lazy-load strictly on active validated tooling`);
+
+    // Ordering: environment validation MUST precede lazy-load pointer
+    assert.ok(
+      body.indexOf('command -v st rustygraphify') < body.indexOf('graph-navigation.md'),
+      `${rel} must validate environment BEFORE referencing lazy-load of graph-navigation.md`
+    );
+  }
+
+  // (b) Zero eager full-guide prompt bloat and zero hardcoded local home paths across committed files
+  const eagerFullGuidePatterns = [
+    /Crew Graph Navigation \(On-Demand Tool Guide\)/i,
+    /SlopTimize \(`st`\) — On-Demand Token-Savings Tool Guide/i,
+    /\bst\s+rustygraphify\s+(?:query|explain|path|stats|scan)\b/,
+    /\bst\s+graph\s+(?:query|path)\b/,
+    /\bst\s+search\s+--no-graph\b/,
+    /\bst\s+tee\s+--key\b/,
+    /\bst\s+gain\s+--history\b/,
+    /--budget\s+600\b/,
+    /--update\s+--no-llm\b/,
+  ];
+  const promptSurfaceFiles = [
+    'AGENTS.md',
+    '.github/copilot-instructions.md',
+    ...fs.readdirSync(path.join(REPO_ROOT, 'rules')).filter((f) => f.endsWith('.mdc')).map((f) => path.join('rules', f)),
+    ...fs.readdirSync(path.join(REPO_ROOT, 'agents')).filter((f) => f.endsWith('.md')).map((f) => path.join('agents', f)),
+    ...fs
+      .readdirSync(path.join(REPO_ROOT, 'skills'), { withFileTypes: true })
+      .filter((d) => d.isDirectory())
+      .map((d) => path.join('skills', d.name, 'SKILL.md')),
+  ];
+  for (const rel of promptSurfaceFiles) {
+    const content = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
+    for (const pat of eagerFullGuidePatterns) {
+      assert.equal(pat.test(content), false, `Eager full-guide graph prompt bloat (${pat}) found in ${rel}`);
+    }
+  }
+
+  const allCommittedTextFiles = [
+    ...promptSurfaceFiles,
+    'README.md',
+    'SPEC.md',
+    'CREW_PROTOCOL.md',
+    '.gitignore',
+    ...fs.readdirSync(path.join(REPO_ROOT, 'hooks')).filter((f) => f.endsWith('.js') || f.endsWith('.json')).map((f) => path.join('hooks', f)),
+    ...fs.readdirSync(path.join(REPO_ROOT, 'scripts')).filter((f) => f.endsWith('.js')).map((f) => path.join('scripts', f)),
+    path.join('pi-extension', 'index.js'),
+    path.join('.opencode', 'plugins', 'headhoncho.mjs'),
+  ];
+  const localHomePathRe = new RegExp(
+    '(?:/' + 'Users/[A-Za-z0-9._-]+|/' + 'home/[A-Za-z0-9._-]+|[A-Za-z]:\\\\' + 'Users\\\\[A-Za-z0-9._-]+)'
+  );
+  for (const rel of allCommittedTextFiles) {
+    const content = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
+    assert.equal(localHomePathRe.test(content), false, `Hardcoded local home path leaked into ${rel}`);
+  }
+
+  // (c) .gitignore protects /rustygraphify-out/ (and .sloptimize/) with no negation override
+  const gitignoreLines = fs
+    .readFileSync(path.join(REPO_ROOT, '.gitignore'), 'utf8')
+    .split(/\r?\n/)
+    .map((l) => l.trim());
+  assert.ok(gitignoreLines.includes('/rustygraphify-out/'), '.gitignore must include /rustygraphify-out/');
+  assert.ok(gitignoreLines.includes('.sloptimize/'), '.gitignore must include .sloptimize/');
+  assert.equal(
+    gitignoreLines.some((l) => l.startsWith('!') && l.includes('rustygraphify-out')),
+    false,
+    '.gitignore must not negate /rustygraphify-out/'
+  );
+});
+
 // ============================================================================
 // 3. Vendored Visual Assets Verification
 // ============================================================================
@@ -547,20 +669,20 @@ test('syncAllHarnesses prunes superseded Claude/Codex/Grok caches in isolated te
     // 2. Real sync against isolated temp HOME prunes superseded caches & keeps only current version
     const liveReport = installer.syncAllHarnesses({ env: tempEnv, dryRun: false, autoPull: false, skipCli: true });
     assert.equal(liveReport.dryRun, false);
-    assert.equal(liveReport.version, '0.1.2');
+    assert.equal(liveReport.version, '0.1.3');
     assert.equal(liveReport.results.filter((r) => r.detected).length, 8);
 
-    // Claude Code: ONLY 0.1.1 remains under cache/headhoncho/headhoncho/
+    // Claude Code: ONLY 0.1.3 remains under cache/headhoncho/headhoncho/
     const claudeVersions = fs.readdirSync(path.join(tmpHome, '.claude', 'plugins', 'cache', 'headhoncho', 'headhoncho'));
-    assert.deepEqual(claudeVersions, ['0.1.2']);
+    assert.deepEqual(claudeVersions, ['0.1.3']);
     assert.equal(
-      fs.existsSync(path.join(tmpHome, '.claude', 'plugins', 'cache', 'headhoncho', 'headhoncho', '0.1.2', 'assets', 'logo.svg')),
+      fs.existsSync(path.join(tmpHome, '.claude', 'plugins', 'cache', 'headhoncho', 'headhoncho', '0.1.3', 'assets', 'logo.svg')),
       true
     );
 
-    // OpenAI Codex: ONLY 0.1.1 remains AND plugin-install-stale is pruned
+    // OpenAI Codex: ONLY 0.1.3 remains AND plugin-install-stale is pruned
     const codexVersions = fs.readdirSync(path.join(tmpHome, '.codex', 'plugins', 'cache', 'headhoncho', 'headhoncho'));
-    assert.deepEqual(codexVersions, ['0.1.2']);
+    assert.deepEqual(codexVersions, ['0.1.3']);
     assert.equal(fs.existsSync(codexTemp), false, 'Leftover plugin-install-stale must be pruned');
 
     // Grok CLI: headhoncho-old pruned, ONLY canonical headhoncho-local remains, neckbeard preserved in config.toml & registry.json
@@ -698,7 +820,7 @@ test('scripts/install-all.js atomically writes $CREW_CONFIG_DIR/registry/persona
     assert.equal(ev.event, 'installed');
     assert.equal(ev.id, 'headhoncho');
     assert.equal(ev.handle, 'HeadHoncho');
-    assert.equal(ev.version, '0.1.2');
+    assert.equal(ev.version, '0.1.3');
     assert.equal(ev.pipelinePriority, 10);
     assert.equal(ev.storeFile, '.headhoncho.json');
     assert.ok(!Number.isNaN(Date.parse(ev.tsIso)), 'presence event tsIso must be valid ISO timestamp');
