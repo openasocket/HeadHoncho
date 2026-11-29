@@ -728,7 +728,7 @@ test('crew-persona.json matches locked Canon §4.5 schema, package.json version,
   assert.equal(manifest.squad, 'governance');
   assert.equal(manifest.pipelinePriority, 10);
   assert.equal(manifest.storeFile, '.headhoncho.json');
-  assert.equal(manifest.wireEnvelope, '[HEADHONCHO-DIRECTIVE]');
+  assert.equal(manifest.wireEnvelope, '[HEADHONCHO-DECISION]');
   assert.deepEqual(manifest.alterEgos, [
     { id: 'mike', name: 'Mandate Mike' },
     { id: 'michele', name: 'Mandate Michele' },
@@ -807,7 +807,7 @@ test('scripts/install-all.js atomically writes $CREW_CONFIG_DIR/registry/persona
     assert.equal(writtenDesc.id, 'headhoncho');
     assert.equal(writtenDesc.pipelinePriority, 10);
     assert.equal(writtenDesc.storeFile, '.headhoncho.json');
-    assert.equal(writtenDesc.wireEnvelope, '[HEADHONCHO-DIRECTIVE]');
+    assert.equal(writtenDesc.wireEnvelope, '[HEADHONCHO-DECISION]');
 
     // Presence JSONL event strictly < 4096B, LF-only, required fields present
     const presenceRaw = fs.readFileSync(expectedPresence, 'utf8');

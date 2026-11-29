@@ -7,7 +7,7 @@
   "squad": "governance",
   "pipelinePriority": 10,
   "storeFile": ".headhoncho.json",
-  "wireEnvelope": "[HEADHONCHO-DIRECTIVE]",
+  "wireEnvelope": "[HEADHONCHO-DECISION]",
   "alterEgos": [
     {
       "id": "mike",
