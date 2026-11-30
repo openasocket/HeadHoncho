@@ -669,20 +669,20 @@ test('syncAllHarnesses prunes superseded Claude/Codex/Grok caches in isolated te
     // 2. Real sync against isolated temp HOME prunes superseded caches & keeps only current version
     const liveReport = installer.syncAllHarnesses({ env: tempEnv, dryRun: false, autoPull: false, skipCli: true });
     assert.equal(liveReport.dryRun, false);
-    assert.equal(liveReport.version, '0.1.3');
+    assert.equal(liveReport.version, '0.1.4');
     assert.equal(liveReport.results.filter((r) => r.detected).length, 8);
 
-    // Claude Code: ONLY 0.1.3 remains under cache/headhoncho/headhoncho/
+    // Claude Code: ONLY 0.1.4 remains under cache/headhoncho/headhoncho/
     const claudeVersions = fs.readdirSync(path.join(tmpHome, '.claude', 'plugins', 'cache', 'headhoncho', 'headhoncho'));
-    assert.deepEqual(claudeVersions, ['0.1.3']);
+    assert.deepEqual(claudeVersions, ['0.1.4']);
     assert.equal(
-      fs.existsSync(path.join(tmpHome, '.claude', 'plugins', 'cache', 'headhoncho', 'headhoncho', '0.1.3', 'assets', 'logo.svg')),
+      fs.existsSync(path.join(tmpHome, '.claude', 'plugins', 'cache', 'headhoncho', 'headhoncho', '0.1.4', 'assets', 'logo.svg')),
       true
     );
 
-    // OpenAI Codex: ONLY 0.1.3 remains AND plugin-install-stale is pruned
+    // OpenAI Codex: ONLY 0.1.4 remains AND plugin-install-stale is pruned
     const codexVersions = fs.readdirSync(path.join(tmpHome, '.codex', 'plugins', 'cache', 'headhoncho', 'headhoncho'));
-    assert.deepEqual(codexVersions, ['0.1.3']);
+    assert.deepEqual(codexVersions, ['0.1.4']);
     assert.equal(fs.existsSync(codexTemp), false, 'Leftover plugin-install-stale must be pruned');
 
     // Grok CLI: headhoncho-old pruned, ONLY canonical headhoncho-local remains, neckbeard preserved in config.toml & registry.json
@@ -820,7 +820,7 @@ test('scripts/install-all.js atomically writes $CREW_CONFIG_DIR/registry/persona
     assert.equal(ev.event, 'installed');
     assert.equal(ev.id, 'headhoncho');
     assert.equal(ev.handle, 'HeadHoncho');
-    assert.equal(ev.version, '0.1.3');
+    assert.equal(ev.version, '0.1.4');
     assert.equal(ev.pipelinePriority, 10);
     assert.equal(ev.storeFile, '.headhoncho.json');
     assert.ok(!Number.isNaN(Date.parse(ev.tsIso)), 'presence event tsIso must be valid ISO timestamp');

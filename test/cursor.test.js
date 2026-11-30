@@ -139,13 +139,13 @@ test('Cursor sync installs plugin/skills/agents/rules, preserves sibling hooks i
   delete env.CREW_SOLO_PERSONA;
 
   // Dry run leaves disk untouched
-  const dry = syncCursorHarness({ rootDir: ROOT, pluginId: 'headhoncho', version: '0.1.3', env, home: tmpHome, dryRun: true });
+  const dry = syncCursorHarness({ rootDir: ROOT, pluginId: 'headhoncho', version: '0.1.4', env, home: tmpHome, dryRun: true });
   assert.strictEqual(dry.detected, true);
   assert.strictEqual(dry.status, 'would-sync');
   assert.strictEqual(fs.existsSync(path.join(cursorDir, 'plugins', 'headhoncho')), false);
 
   // Live sync writes plugin, rule, skills, agents, and merges hooks.json without clobbering user hooks
-  const live = syncCursorHarness({ rootDir: ROOT, pluginId: 'headhoncho', version: '0.1.3', env, home: tmpHome, dryRun: false });
+  const live = syncCursorHarness({ rootDir: ROOT, pluginId: 'headhoncho', version: '0.1.4', env, home: tmpHome, dryRun: false });
   assert.strictEqual(live.detected, true);
   assert.strictEqual(live.status, 'synced');
   assert.strictEqual(fs.existsSync(path.join(cursorDir, 'plugins', 'headhoncho', '.cursor-plugin', 'plugin.json')), true);

@@ -24,9 +24,15 @@ const path = require('path');
 const { spawnSync } = require('child_process');
 const { syncCursorHarness, mergeCursorHooksJson } = require('./cursor-sync');
 const {
+  normalizeAntigravityMode,
+  resolveAntigravityMode,
+  applyAntigravityPluginMode,
+  syncAntigravityGlobalRule,
+} = require('./antigravity-mode');
+const {
   VALID_TOOLING_MODES,
   normalizeToolingMode,
-  parseInstallerCliArgs,
+  parseInstallerCliArgs: parseToolingCliArgs,
   resolveToolingIntegrationOptions,
   persistAgentToolingConfig,
 } = require('../hooks/tooling');
@@ -1185,19 +1191,21 @@ function syncGrok(binPath, home, version, commitSha, opts) {
   };
 }
 
-function syncAntigravity(binPath, home, version, opts) {
+function syncAntigravity(binPath, home, version, opts = {}) {
   const agyPluginsRoot = path.join(home, '.gemini', 'config', 'plugins');
   const agyPluginDir = path.join(agyPluginsRoot, PLUGIN_ID);
   const hasDir = fs.existsSync(agyPluginsRoot);
   if (!binPath && !hasDir) {
     return { harness: 'Antigravity CLI', detected: false, action: 'skipped (not installed)' };
   }
+  const antigravityMode = resolveAntigravityMode(opts, opts.env);
   if (opts.dryRun) {
     return {
       harness: 'Antigravity CLI',
       detected: true,
       binary: binPath || agyPluginDir,
-      action: `would update to v${version}`,
+      antigravityMode,
+      action: `would update to v${version} (mode=${antigravityMode})`,
     };
   }
 
@@ -1205,13 +1213,24 @@ function syncAntigravity(binPath, home, version, opts) {
     runCliSafe(binPath, ['plugin', 'install', REPO_URL], opts.env);
   }
   if (hasDir || fs.existsSync(agyPluginDir)) {
+    assertNotSymlinkIfExists(agyPluginDir, 'Antigravity plugin directory');
+    assertNotSymlinkIfExists(path.join(agyPluginDir, 'agents'), 'Antigravity agents directory');
+    assertNotSymlinkIfExists(
+      path.join(agyPluginDir, 'agents.disabled'),
+      'Antigravity agents.disabled directory'
+    );
     copyTreeFiltered(ROOT, agyPluginDir);
+  }
+  if (fs.existsSync(agyPluginDir)) {
+    applyAntigravityPluginMode(agyPluginDir, antigravityMode);
+    syncAntigravityGlobalRule(home, antigravityMode);
   }
   return {
     harness: 'Antigravity CLI',
     detected: true,
     binary: binPath || agyPluginDir,
-    action: `synced ~/.gemini/config/plugins/${PLUGIN_ID} -> v${version}`,
+    antigravityMode,
+    action: `synced ~/.gemini/config/plugins/${PLUGIN_ID} -> v${version} (mode=${antigravityMode})`,
   };
 }
 
@@ -1389,7 +1408,8 @@ function syncAllHarnesses(options = {}) {
     kilo: findBinaryOnPath('kilo', env),
   };
 
-  const opts = { env, dryRun, skipCli };
+  const antigravityMode = resolveAntigravityMode(options, env);
+  const opts = { env, dryRun, skipCli, antigravityMode };
   const results = [
     syncClaudeCode(bins.claude, home, version, commitSha, opts),
     syncCodex(bins.codex, home, version, opts),
@@ -1417,6 +1437,7 @@ function syncAllHarnesses(options = {}) {
     version,
     platform: `${process.platform} (${os.arch()})`,
     dryRun,
+    antigravityMode,
     results,
     registry,
     toolingIntegration,
@@ -1439,6 +1460,9 @@ function formatSyncReport(report) {
   lines.push(
     `  Harnesses updated : ${updatedCount} / ${report.results.length} compatible agent harnesses detected`
   );
+  if (report.antigravityMode) {
+    lines.push(`  Antigravity Mode  : ${report.antigravityMode}`);
+  }
   if (report.registry) {
     lines.push(`  Crew Registry     : ${report.registry.action}`);
   }
@@ -1446,6 +1470,36 @@ function formatSyncReport(report) {
     lines.push(`  Tooling Policy    : ${report.tooling.action}`);
   }
   return lines.join('\n');
+}
+
+function parseInstallerCliArgs(argv = []) {
+  const remaining = [];
+  let antigravityMode;
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = String(argv[i]);
+    if (arg === '--antigravity-skills') {
+      antigravityMode = 'skills';
+    } else if (arg === '--antigravity-agents') {
+      antigravityMode = 'agents';
+    } else if (arg.startsWith('--antigravity-mode=')) {
+      antigravityMode = normalizeAntigravityMode(
+        arg.slice('--antigravity-mode='.length),
+        '--antigravity-mode',
+        { requireValue: true }
+      );
+    } else if (arg === '--antigravity-mode') {
+      throw new Error('Invalid --antigravity-mode: expected skills or agents');
+    } else {
+      remaining.push(arg);
+    }
+  }
+
+  const parsed = parseToolingCliArgs(remaining);
+  if (antigravityMode !== undefined) {
+    parsed.antigravityMode = antigravityMode;
+  }
+  return parsed;
 }
 
 function formatCliHelp() {
@@ -1456,6 +1510,9 @@ function formatCliHelp() {
     '  --dry-run                             Show actions without writing files',
     '  --json                                Print machine-readable JSON report',
     '  --no-pull                             Skip git pull before syncing harnesses',
+    '  --antigravity-mode=<skills|agents>    Set Antigravity mode: skills (1x default) or agents (4x custom)',
+    '  --antigravity-skills                  Use Antigravity 1x skills mode (same as --antigravity-mode=skills)',
+    '  --antigravity-agents                  Use Antigravity 4x custom agents mode (same as --antigravity-mode=agents)',
     '  --sloptimize[=auto|enabled|disabled]  Configure SlopTimize (st) token-savings mode (default: CREW_SLOPTIMIZE_MODE or auto)',
     '  --no-sloptimize                       Disable SlopTimize (equivalent to --sloptimize=disabled)',
     '  --graph-nav[=auto|enabled|disabled]   Configure RustyGraphify graph-navigation mode (default: CREW_GRAPH_NAVIGATION_MODE or auto)',
@@ -1484,6 +1541,7 @@ if (require.main === module) {
     report = syncAllHarnesses({
       dryRun: cli.dryRun,
       autoPull: !cli.noPull,
+      antigravityMode: cli.antigravityMode,
       sloptimizeMode: cli.sloptimizeMode,
       graphNavigationMode: cli.graphNavigationMode,
     });
@@ -1503,6 +1561,10 @@ if (require.main === module) {
 module.exports = {
   syncCursorHarness,
   mergeCursorHooksJson,
+  normalizeAntigravityMode,
+  resolveAntigravityMode,
+  applyAntigravityPluginMode,
+  syncAntigravityGlobalRule,
   REPO_SLUG,
   REPO_URL,
   REPO_GIT_URL,
