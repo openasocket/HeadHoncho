@@ -1,16 +1,6 @@
 ---
 name: headhoncho-brief
-description: >
-  Branch 1 of HeadHoncho (Mandate Mike / Michele): Generates 4-part 60-second
-  Morning / Delta-Only Board Briefs (Done · Waiting on You · Failed · Cost,
-  <= 800 tokens, or "No change" when quiet) with 1-line mobile approval pings
-  (what · where · diff link) and 1-line DECISIONS.md autonomous assumption log
-  digests across .headhoncho.json, read-only .crew.json, all 12 sibling peer
-  stores, .rainmaker-inbox.jsonl, read-only .ai-audit/ VIBES provenance,
-  .crew/sparks.yaml (or .maestro/cue.yaml read-fallback), guard-block telemetry,
-  and GRPO score summary, and audits VV acceptance readiness. Use for
-  /headhoncho-brief, "board brief", "morning brief", "delta brief",
-  "executive status", or "what changed".
+description: "Generate 60s 4-part Delta Board Briefs (Done, Waiting on You, Failed, Cost), 1-line mobile pings, and audit VV readiness."
 argument-hint: "[delta|persist|vv|spark]"
 disable-model-invocation: true
 ---

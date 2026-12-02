@@ -8,6 +8,8 @@ description: >
   cross-VP [CREW-PUSHBACK] arbitration across all 12 sibling personas, Verified
   Value (VV) acceptance gating, unified $CREW_CONFIG_DIR 3-Tier Memory, and
   60-second Delta-Only Board Briefs.
+disallowedTools: Agent, Task, TeamCreate
+maxTurns: 30
 ---
 
 # HeadHoncho Subagent (`Mandate Mike / Michele` — Michael ↔ Michele)

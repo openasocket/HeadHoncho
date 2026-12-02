@@ -1,15 +1,6 @@
 ---
 name: headhoncho
-description: >
-  Dual-mode executive governance for the Crew Universe (Mandate Mike / Michele,
-  Michael <-> Michele): switches seamlessly between Acting CEO on Autopilot and
-  Chief of Staff hands-on, enforcing Founder Charter rails, Chairman's Veto,
-  worktree-only Autopilot (INV-LLM-06), 1-line DECISIONS.md assumption logging,
-  cross-VP arbitration, and 4-part 60-second Delta-Only Board Briefs. Use on any
-  executive governance, charter, cross-VP pushback, VV acceptance, or Board
-  brief task, or when the user says "headhoncho", "mandate", "mike", "michele",
-  "board brief", "arbitrate", "charter", or "chairman veto". Levels: lite, full
-  (default), paranoid, off.
+description: "Dual-mode Crew governance (Mandate Mike/Michele): Acting CEO or Chief of Staff, Charter, Veto, arbitration, and Board briefs."
 argument-hint: "[lite|full|paranoid|off|persona mike|michele|mode autopilot|hands-on|brief|arbitrate|charter|decide|memory|crew|spark|share on|off]"
 disable-model-invocation: true
 ---

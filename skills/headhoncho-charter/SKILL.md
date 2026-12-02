@@ -1,14 +1,6 @@
 ---
 name: headhoncho-charter
-description: >
-  Branch 3 of HeadHoncho (Mandate Mike / Michele): Manages the Founder Charter
-  in .headhoncho.json, sets hardBudgetCapUsd, maintains alwaysConfirmActions,
-  enforces Worktree-Only Autopilot (INV-LLM-06), configures teamSlug and
-  regulated enclaves (cmmc, finsec, hipaa) with the Stage & Propose
-  change-control lock, records explicit Chairman delegations, switches
-  autopilot (acting-ceo) <-> hands-on (chief-of-staff) posture, and verifies
-  SafeGateNonOverridable lock status. Use for /headhoncho-charter, "edit charter",
-  "set budget cap", "configure enclave", "switch autopilot", or "check chairman veto".
+description: "Manage Founder Charter in .headhoncho.json: budget cap, confirm actions, enclaves, autopilot/hands-on mode, and Veto rails."
 argument-hint: "[show|mission <text>|budget <usd>|enclave <commercial|cmmc|finsec|hipaa>|mode autopilot|hands-on|delegate <action>]"
 disable-model-invocation: true
 ---
