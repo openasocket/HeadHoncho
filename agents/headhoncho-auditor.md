@@ -6,6 +6,11 @@ description: >
   Verified Value (VV) claims across all 12 sibling Crew personas, regulated
   enclave compartment isolation, Anti-Memory-Poisoning integrity, and 60-second
   Delta-Only Board Brief accuracy without modifying product source code.
+disallowedTools: Agent, Task, TeamCreate, Write, Edit, MultiEdit, NotebookEdit
+permissionMode: plan
+maxTurns: 20
+model: sonnet
+effort: low
 ---
 
 # HeadHoncho Auditor Subagent (Read-Only Governance & Enclave Verifier)

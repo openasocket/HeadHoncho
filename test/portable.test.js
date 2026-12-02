@@ -56,19 +56,24 @@ test('8-harness plugin manifests, hooks layout, and ESM host adapters satisfy co
     assert.ok(Array.isArray(claudeHooks.hooks[eventName]), `Missing hook event ${eventName} in claude-hooks.json`);
   }
 
-  // plugin.json, skills/plugin.json, and .github/plugin/plugin.json must have NO hooks key
+  // plugin.json and .github/plugin/plugin.json must have NO hooks key; stray skills/plugin.json must NOT exist
   const rootPlugin = readJson('plugin.json');
-  const skillsPlugin = readJson('skills/plugin.json');
+  const pkgJson = readJson('package.json');
   const githubPlugin = readJson('.github/plugin/plugin.json');
 
+  assert.equal(
+    fs.existsSync(path.join(REPO_ROOT, 'skills', 'plugin.json')),
+    false,
+    'stray skills/plugin.json must be deleted (use root plugin.json)'
+  );
   assert.equal(Object.prototype.hasOwnProperty.call(rootPlugin, 'hooks'), false, 'plugin.json must not define hooks');
-  assert.equal(Object.prototype.hasOwnProperty.call(skillsPlugin, 'hooks'), false, 'skills/plugin.json must not define hooks');
   assert.equal(Object.prototype.hasOwnProperty.call(githubPlugin, 'hooks'), false, '.github/plugin/plugin.json must not define hooks');
+  assert.equal(rootPlugin.version, pkgJson.version, 'root plugin.json version must match package.json');
   assert.equal(rootPlugin.skills, './skills');
-  assert.equal(skillsPlugin.skills, '.');
+  assert.equal(rootPlugin.agents, './agents');
   assert.equal(githubPlugin.skills, 'skills/');
 
-  // .claude-plugin/plugin.json & .codex-plugin/plugin.json reference hooks/claude-hooks.json
+  // .claude-plugin/plugin.json references hooks/claude-hooks.json; .codex-plugin/plugin.json omits removed hooks field
   const claudePlugin = readJson('.claude-plugin/plugin.json');
   const claudeMarketplace = readJson('.claude-plugin/marketplace.json');
   const codexPlugin = readJson('.codex-plugin/plugin.json');
@@ -78,15 +83,16 @@ test('8-harness plugin manifests, hooks layout, and ESM host adapters satisfy co
     '.claude-plugin/plugin.json must reference hooks/claude-hooks.json'
   );
   assert.ok(Array.isArray(claudeMarketplace.plugins) && claudeMarketplace.plugins.length >= 1);
-  assert.ok(
-    typeof codexPlugin.hooks === 'string' && codexPlugin.hooks.includes('hooks/claude-hooks.json'),
-    '.codex-plugin/plugin.json must reference hooks/claude-hooks.json'
+  assert.equal(
+    Object.prototype.hasOwnProperty.call(codexPlugin, 'hooks'),
+    false,
+    '.codex-plugin/plugin.json must not declare dead hooks field (Codex plugin_hooks removed)'
   );
 
-  // .grok-plugin/marketplace.json points to ./skills
+  // .grok-plugin/marketplace.json points to ./ (root plugin.json)
   const grokMarketplace = readJson('.grok-plugin/marketplace.json');
   assert.ok(Array.isArray(grokMarketplace.plugins) && grokMarketplace.plugins.length >= 1);
-  assert.equal(grokMarketplace.plugins[0].source, './skills');
+  assert.equal(grokMarketplace.plugins[0].source, './');
 
   // gemini-extension.json sets contextFileName: 'AGENTS.md'
   const geminiExt = readJson('gemini-extension.json');
@@ -221,7 +227,6 @@ test('AGENTS.md ruleset parity, Shared Pitch verbatim match, and zero local path
 
   const manifestDescriptions = [
     ['plugin.json', readJson('plugin.json').description],
-    ['skills/plugin.json', readJson('skills/plugin.json').description],
     ['.claude-plugin/plugin.json', readJson('.claude-plugin/plugin.json').description],
     ['.claude-plugin/marketplace.json (root)', readJson('.claude-plugin/marketplace.json').description],
     ['.claude-plugin/marketplace.json (plugin[0])', readJson('.claude-plugin/marketplace.json').plugins[0].description],
@@ -669,20 +674,20 @@ test('syncAllHarnesses prunes superseded Claude/Codex/Grok caches in isolated te
     // 2. Real sync against isolated temp HOME prunes superseded caches & keeps only current version
     const liveReport = installer.syncAllHarnesses({ env: tempEnv, dryRun: false, autoPull: false, skipCli: true });
     assert.equal(liveReport.dryRun, false);
-    assert.equal(liveReport.version, '0.1.4');
+    assert.equal(liveReport.version, '0.1.5');
     assert.equal(liveReport.results.filter((r) => r.detected).length, 8);
 
-    // Claude Code: ONLY 0.1.4 remains under cache/headhoncho/headhoncho/
+    // Claude Code: ONLY 0.1.5 remains under cache/headhoncho/headhoncho/
     const claudeVersions = fs.readdirSync(path.join(tmpHome, '.claude', 'plugins', 'cache', 'headhoncho', 'headhoncho'));
-    assert.deepEqual(claudeVersions, ['0.1.4']);
+    assert.deepEqual(claudeVersions, ['0.1.5']);
     assert.equal(
-      fs.existsSync(path.join(tmpHome, '.claude', 'plugins', 'cache', 'headhoncho', 'headhoncho', '0.1.4', 'assets', 'logo.svg')),
+      fs.existsSync(path.join(tmpHome, '.claude', 'plugins', 'cache', 'headhoncho', 'headhoncho', '0.1.5', 'assets', 'logo.svg')),
       true
     );
 
-    // OpenAI Codex: ONLY 0.1.4 remains AND plugin-install-stale is pruned
+    // OpenAI Codex: ONLY 0.1.5 remains AND plugin-install-stale is pruned
     const codexVersions = fs.readdirSync(path.join(tmpHome, '.codex', 'plugins', 'cache', 'headhoncho', 'headhoncho'));
-    assert.deepEqual(codexVersions, ['0.1.4']);
+    assert.deepEqual(codexVersions, ['0.1.5']);
     assert.equal(fs.existsSync(codexTemp), false, 'Leftover plugin-install-stale must be pruned');
 
     // Grok CLI: headhoncho-old pruned, ONLY canonical headhoncho-local remains, neckbeard preserved in config.toml & registry.json
@@ -820,7 +825,7 @@ test('scripts/install-all.js atomically writes $CREW_CONFIG_DIR/registry/persona
     assert.equal(ev.event, 'installed');
     assert.equal(ev.id, 'headhoncho');
     assert.equal(ev.handle, 'HeadHoncho');
-    assert.equal(ev.version, '0.1.4');
+    assert.equal(ev.version, '0.1.5');
     assert.equal(ev.pipelinePriority, 10);
     assert.equal(ev.storeFile, '.headhoncho.json');
     assert.ok(!Number.isNaN(Date.parse(ev.tsIso)), 'presence event tsIso must be valid ISO timestamp');

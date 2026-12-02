@@ -1,17 +1,6 @@
 ---
 name: headhoncho-arbitrate
-description: >
-  Branch 2 of HeadHoncho (Mandate Mike / Michele): Arbitrates cross-VP
-  [CREW-PUSHBACK id=<id> from=<persona> severity=<critical|strategic|hard-block>]
-  conflicts across all 12 sibling Crew personas against Founder Charter, active
-  compliance enclave, Worktree-Only Autopilot (INV-LLM-06), and Chairman's Veto
-  rails. Issues binding [HEADHONCHO-DECISION] rulings under Autopilot (Acting
-  CEO), 1-page options/dissent/recommendation Decision Briefs under Hands-On
-  (Chief of Staff), 1-line reversible DECISIONS.md logs for thin briefs below
-  the escalation bar, or hard-stop 1-line mobile pings + 3-line Chairman
-  Escalation Briefs on any Chairman's Veto rail trip. Use for
-  /headhoncho-arbitrate, "arbitrate pushback", "break deadlock", or "resolve VP
-  conflict".
+description: "Arbitrate cross-VP [CREW-PUSHBACK] deadlocks against Founder Charter, enclave, and Chairman's Veto; issue [HEADHONCHO-DECISION]."
 argument-hint: "[pushback-id|escalate|decide]"
 disable-model-invocation: true
 ---
