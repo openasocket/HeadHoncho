@@ -9,6 +9,12 @@ const path = require('path');
 const { createHash } = require('crypto');
 const { execFileSync } = require('child_process');
 const {
+  readRegularFileBounded,
+  writeAtomicNoFollow,
+  appendFileNoFollow,
+  isPlainObject,
+} = require('../lib/fs-safe');
+const {
   DEFAULT_PERSONA,
   DEFAULT_MODE,
   normalizePersona,
@@ -30,6 +36,8 @@ const CREW_POLICY_FILE = '.crew.json';
 const RAINMAKER_INBOX_FILE = '.rainmaker-inbox.jsonl';
 const DECISIONS_LOG_FILE = 'DECISIONS.md';
 const MAX_JSONL_LINE_BYTES = 4096;
+const MAX_STORE_BYTES = 4 * 1024 * 1024;
+const MAX_CONFIG_BYTES = 1024 * 1024;
 
 const SPARK_FILES = Object.freeze(['.crew/sparks.yaml', '.maestro/cue.yaml']);
 
@@ -1018,7 +1026,7 @@ function setGitExclude(root, excluded) {
     if (!fs.existsSync(path.dirname(excludeFile))) return;
     let current = '';
     try {
-      current = fs.readFileSync(excludeFile, 'utf8');
+      current = readRegularFileBounded(excludeFile, MAX_CONFIG_BYTES, '.git/info/exclude');
     } catch {
       /* empty */
     }
@@ -1027,10 +1035,11 @@ function setGitExclude(root, excluded) {
       .split('\n')
       .filter((l) => l.trim() !== HEADHONCHO_FILE);
     if (excluded) lines.push(HEADHONCHO_FILE);
-    fs.writeFileSync(
+    writeAtomicNoFollow(
       excludeFile,
       lines.join('\n').replace(/\n{3,}/g, '\n\n').trimEnd() + '\n',
-      'utf8'
+      '.git/info/exclude',
+      0o644
     );
   } catch {
     /* best-effort */
@@ -1042,15 +1051,25 @@ function readLedger(root = process.cwd(), env = process.env) {
   const sharedFile = sharedLedgerFile(root);
   try {
     if (fs.existsSync(localFile)) {
-      const localCfg = sanitizeLedger(JSON.parse(fs.readFileSync(localFile, 'utf8')));
-      if (localCfg.shared === false) return localCfg;
+      const parsed = JSON.parse(
+        readRegularFileBounded(localFile, MAX_STORE_BYTES, 'local headhoncho ledger')
+      );
+      if (isPlainObject(parsed)) {
+        const localCfg = sanitizeLedger(parsed);
+        if (localCfg.shared === false) return localCfg;
+      }
     }
   } catch {
     /* fall through */
   }
   try {
     if (fs.existsSync(sharedFile)) {
-      return sanitizeLedger(JSON.parse(fs.readFileSync(sharedFile, 'utf8')));
+      const parsed = JSON.parse(
+        readRegularFileBounded(sharedFile, MAX_STORE_BYTES, '.headhoncho.json')
+      );
+      if (isPlainObject(parsed)) {
+        return sanitizeLedger(parsed);
+      }
     }
   } catch {
     /* fall through */
@@ -1138,8 +1157,8 @@ function readCrewPolicy(root = process.cwd()) {
   const fp = path.join(root || process.cwd(), CREW_POLICY_FILE);
   if (!fs.existsSync(fp)) return null;
   try {
-    const raw = JSON.parse(fs.readFileSync(fp, 'utf8'));
-    if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+    const raw = JSON.parse(readRegularFileBounded(fp, MAX_CONFIG_BYTES, '.crew.json'));
+    if (!isPlainObject(raw)) return null;
 
     const escalationThreshold = raw.escalationThreshold
       ? sanitizeText(String(raw.escalationThreshold), 48).toLowerCase()
@@ -1197,7 +1216,7 @@ function readSparkConfig(root = process.cwd()) {
     const fp = path.join(baseRoot, rel);
     if (!fs.existsSync(fp)) continue;
     try {
-      const raw = fs.readFileSync(fp, 'utf8');
+      const raw = readRegularFileBounded(fp, MAX_CONFIG_BYTES, rel);
       const names = [];
       for (const rawLine of raw.replace(/\r\n/g, '\n').split('\n')) {
         const line = rawLine.replace(/#.*$/, '').trim();
@@ -1240,7 +1259,7 @@ function readInbox(root = process.cwd()) {
   if (!fs.existsSync(fp)) return [];
   const items = [];
   try {
-    const raw = fs.readFileSync(fp, 'utf8');
+    const raw = readRegularFileBounded(fp, MAX_STORE_BYTES, '.rainmaker-inbox.jsonl');
     for (const line of raw.split('\n')) {
       const t = line.trim();
       if (!t.startsWith('{')) continue;
@@ -1305,7 +1324,7 @@ function appendInboxProposal(root = process.cwd(), proposal = {}) {
   }
 
   const fp = path.join(root || process.cwd(), RAINMAKER_INBOX_FILE);
-  fs.appendFileSync(fp, serialized, 'utf8');
+  appendFileNoFollow(fp, serialized, '.rainmaker-inbox.jsonl', 0o644);
   return record;
 }
 
@@ -1410,7 +1429,7 @@ function isIsolatedGitWorktree(cwd = process.cwd(), env = process.env) {
       const st = fs.lstatSync(dotGit);
       if (st.isDirectory()) return false;
       if (st.isFile()) {
-        const raw = fs.readFileSync(dotGit, 'utf8').slice(0, 4096);
+        const raw = readRegularFileBounded(dotGit, 65536, '.git').slice(0, 4096);
         return /^\s*gitdir:\s*.*(?:\/|\\)worktrees(?:\/|\\)[^/\r\n\\]+/im.test(raw);
       }
       return false;
@@ -1512,7 +1531,7 @@ function appendDecisionLog(root = process.cwd(), entry = {}) {
   const line = formatDecisionLogLine(entry);
   const m = DECISION_LOG_LINE_RE.exec(line);
   const fp = path.join(root || process.cwd(), DECISIONS_LOG_FILE);
-  fs.appendFileSync(fp, line + '\n', 'utf8');
+  appendFileNoFollow(fp, line + '\n', 'DECISIONS.md', 0o644);
   return {
     file: DECISIONS_LOG_FILE,
     line,
@@ -1533,7 +1552,7 @@ function readDecisionLog(root = process.cwd()) {
   if (!fs.existsSync(fp)) return [];
   const entries = [];
   try {
-    const raw = fs.readFileSync(fp, 'utf8');
+    const raw = readRegularFileBounded(fp, MAX_STORE_BYTES, 'DECISIONS.md');
     for (const rawLine of raw.replace(/\r\n/g, '\n').split('\n')) {
       const trimmed = rawLine.trim();
       if (!trimmed) continue;
@@ -2235,11 +2254,9 @@ function readVibesSummary(root = process.cwd()) {
   const manifestFile = path.join(auditDir, 'manifest.json');
   if (fs.existsSync(manifestFile)) {
     try {
-      const m = JSON.parse(fs.readFileSync(manifestFile, 'utf8'));
+      const m = JSON.parse(readRegularFileBounded(manifestFile, MAX_CONFIG_BYTES, '.ai-audit/manifest.json'));
       if (
-        !m ||
-        typeof m !== 'object' ||
-        Array.isArray(m) ||
+        !isPlainObject(m) ||
         String(m.integrity || '').toUpperCase() === 'FAIL' ||
         m.tampered === true ||
         String(m.status || '').toLowerCase() === 'tampered'
@@ -2256,7 +2273,7 @@ function readVibesSummary(root = process.cwd()) {
   const annFile = path.join(auditDir, 'annotations.jsonl');
   if (fs.existsSync(annFile)) {
     try {
-      const lines = fs.readFileSync(annFile, 'utf8').split('\n');
+      const lines = readRegularFileBounded(annFile, MAX_STORE_BYTES, '.ai-audit/annotations.jsonl').split('\n');
       for (const line of lines) {
         const t = line.trim();
         if (!t) continue;
@@ -2310,8 +2327,8 @@ function readCrewPeerStores(root = process.cwd()) {
     const fp = path.join(baseRoot, relFile);
     if (!fs.existsSync(fp)) continue;
     try {
-      const parsed = JSON.parse(fs.readFileSync(fp, 'utf8'));
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const parsed = JSON.parse(readRegularFileBounded(fp, MAX_STORE_BYTES, relFile));
+      if (isPlainObject(parsed)) {
         peers[peerId] = parsed;
       }
     } catch {

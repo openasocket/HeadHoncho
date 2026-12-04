@@ -1,6 +1,6 @@
 # HeadHoncho Technical Specification (`Mandate Mike / Michele`)
 
-This document specifies the architecture, governance contracts, security rails, unified 3-Tier memory layout, Crew Spark (`✦`) automation interface, 8-harness packaging layout, and Dual Adaptive visual assets for **HeadHoncho** (`Mandate Mike / Michele`, `Michael ↔ Michele`), the zero-dependency (Node.js `>= 18`) executive governance layer of the 13-persona **Crew Universe**.
+This document specifies the architecture, governance contracts, security rails, unified 3-Tier memory layout, Crew Spark (`✦`) automation interface, 9-harness packaging layout, and Dual Adaptive visual assets for **HeadHoncho** (`Mandate Mike / Michele`, `Michael ↔ Michele`), the zero-dependency (Node.js `>= 18`) executive governance layer of the 13-persona **Crew Universe**.
 
 - **Package / Handle:** `headhoncho` (`/headhoncho`, `/mandate`)
 - **Repository:** `https://github.com/openasocket/HeadHoncho`
@@ -169,7 +169,7 @@ All persistent memory, non-shared project ledgers, agent config, and telemetry l
 
 ---
 
-## 6. Crew Spark (`✦`), 8-Harness Parity, Hermetic Installer & Visual Assets
+## 6. Crew Spark (`✦`), 9-Harness Parity, Hermetic Installer & Visual Assets
 
 ### 6.1 Crew Spark (`✦`) Automation, `DECISIONS.md` Log & 4-Part Delta-Only Board Briefs
 
@@ -177,22 +177,23 @@ Standing executive schedules and event triggers live in **`.crew/sparks.yaml`** 
 - If unchanged from the latest `briefSnapshots` entry: emit `"No change"` (`~2` tokens).
 - If changed: emit a 4-part 60-second **Morning / Delta-Only Board Brief** (`Done · Waiting on You · Failed · Cost`, `<= 800` tokens) with 1-line mobile approval pings (`what · where · diff link`) for any pending sign-off, and persist the snapshot when requested.
 
-### 6.2 Exact 8-Harness Layout & Hermetic Installer (`scripts/install-all.js`)
+### 6.2 Exact 9-Harness Layout & Hermetic Installer (`scripts/install-all.js`)
 
 | # | Harness | Manifest / Adapter Files |
 | :-: | :--- | :--- |
 | 1 | Claude Code | `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `hooks/claude-hooks.json` |
-| 2 | OpenAI Codex | `.codex-plugin/plugin.json` (`hooks: "./hooks/claude-hooks.json"`) |
+| 2 | OpenAI Codex | `.codex-plugin/plugin.json` (no `hooks` field — Codex `plugin_hooks` removed) |
 | 3 | GitHub Copilot CLI & Editor | `.github/plugin/plugin.json` (no `hooks` key), `.github/copilot-instructions.md` |
-| 4 | Grok CLI | `.grok-plugin/marketplace.json` (`source: "./skills"`) |
-| 5 | Antigravity CLI | `plugin.json`, `skills/plugin.json` (no `hooks` key) |
+| 4 | Grok CLI | `.grok-plugin/marketplace.json` (`"source": "./"`) |
+| 5 | Antigravity CLI | Root `plugin.json` (no `hooks` key; never `skills/plugin.json`), `scripts/antigravity-mode.js` |
 | 6 | Gemini CLI | `gemini-extension.json` (`contextFileName: "AGENTS.md"`) |
 | 7 | Pi / Oh My Pi | `pi-extension/package.json`, `pi-extension/index.js` |
 | 8 | OpenCode / Kilo Code | `.opencode/plugins/headhoncho.mjs` |
+| 9 | Cursor | `.cursor-plugin/plugin.json`, `.cursor-plugin/marketplace.json`, `hooks/cursor-hooks.json`, `hooks/cursor-adapter.js`, `rules/headhoncho.mdc` |
 
-> **Critical Portability Invariant:** `hooks/hooks.json` MUST NOT exist; Claude Code and Codex consume `hooks/claude-hooks.json` explicitly.
+> **Critical Portability Invariant:** `hooks/hooks.json` MUST NOT exist; Claude Code consumes `hooks/claude-hooks.json` explicitly and Cursor consumes `hooks/cursor-hooks.json` explicitly.
 
-`scripts/install-all.js` provides hermetic cross-platform sync (`--dry-run`, `--no-pull`, `--json`):
+`scripts/install-all.js` provides hermetic cross-platform sync (`--dry-run`, `--json`, `--pull` opt-in / `--no-pull`, `--harness <id[,id...]>`, `--antigravity-mode=<skills|agents>`, `--sloptimize`, `--graph-nav`):
 - **Zero Shell Interpolation (`shell: false`):** Scrubs dangerous child env vars, rejects NUL/CR/LF and shell metacharacters, resolves Windows `.cmd` npm shims strictly to realpath-contained `.js`/`.cjs`/`.mjs` Node entrypoints, and fails closed on unresolvable shims.
 - **Hardened Grok TOML Merge:** Enforces `^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$` on plugin IDs, strips `#` comments outside quotes, merges single-line and multi-line `enabled = [...]` arrays without clobbering sibling Crew plugins, and deduplicates cleanly.
 - **Superseded Cache-Version Pruning:** Removes obsolete version directories under Claude Code and Codex plugin caches (plus stray `plugin-install-*` temp folders) and stale duplicate `headhoncho-*` Grok entries.

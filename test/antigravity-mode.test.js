@@ -169,6 +169,36 @@ test('syncAllHarnesses end-to-end toggles Antigravity skills (1x) <-> agents (4x
     );
     assert.equal(fs.existsSync(path.join(skillsDir, 'headhoncho', 'SKILL.md')), true, 'skills/ must remain intact');
 
+    // Both plugin.json and .cursor-plugin/plugin.json must drop dangling "agents" pointer in skills mode
+    const rootPluginSkills = JSON.parse(fs.readFileSync(path.join(pluginDir, 'plugin.json'), 'utf8'));
+    const cursorPluginSkills = JSON.parse(
+      fs.readFileSync(path.join(pluginDir, '.cursor-plugin', 'plugin.json'), 'utf8')
+    );
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(rootPluginSkills, 'agents'),
+      false,
+      'plugin.json must omit "agents" in skills mode'
+    );
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(cursorPluginSkills, 'agents'),
+      false,
+      '.cursor-plugin/plugin.json must omit "agents" in skills mode'
+    );
+
+    // Self-heal check: if plugin.json still had "agents" while agents/ was already moved, skills mode removes it idempotently
+    rootPluginSkills.agents = './agents';
+    fs.writeFileSync(path.join(pluginDir, 'plugin.json'), JSON.stringify(rootPluginSkills, null, 2) + '\n', 'utf8');
+    const healRes = agyMode.applyAntigravityPluginMode(pluginDir, 'skills');
+    assert.equal(healRes.changed, true);
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(
+        JSON.parse(fs.readFileSync(path.join(pluginDir, 'plugin.json'), 'utf8')),
+        'agents'
+      ),
+      false,
+      'skills mode must self-heal dangling "agents" in plugin.json even when agents/ was already relocated'
+    );
+
     const mdAfterSkills = fs.readFileSync(geminiMd, 'utf8');
     assert.ok(mdAfterSkills.includes('# User Global Gemini Rules'), 'Existing GEMINI.md heading preserved');
     assert.ok(mdAfterSkills.includes('Always keep diffs minimal.'), 'Existing GEMINI.md rule preserved');
@@ -194,6 +224,16 @@ test('syncAllHarnesses end-to-end toggles Antigravity skills (1x) <-> agents (4x
     assert.ok(
       fs.readdirSync(agentsDir).some((f) => f.endsWith('.md')),
       'restored agents/ must contain agent markdown files'
+    );
+    assert.equal(
+      JSON.parse(fs.readFileSync(path.join(pluginDir, 'plugin.json'), 'utf8')).agents,
+      './agents',
+      'plugin.json must restore "agents": "./agents" in agents mode'
+    );
+    assert.equal(
+      JSON.parse(fs.readFileSync(path.join(pluginDir, '.cursor-plugin', 'plugin.json'), 'utf8')).agents,
+      './agents',
+      '.cursor-plugin/plugin.json must restore "agents": "./agents" in agents mode'
     );
 
     const mdAfterAgents = fs.readFileSync(geminiMd, 'utf8');
@@ -248,6 +288,18 @@ test('symlink rejection fails closed on both agents and GEMINI.md', () => {
     assert.throws(
       () => agyMode.applyAntigravityPluginMode(pluginDir2, 'agents'),
       /Refused symlink Antigravity agents\.disabled directory/
+    );
+
+    // 2b. Nested symlink inside agents.disabled/ fails closed
+    const pluginDirNested = path.join(sb.root, 'plugin-nested');
+    fs.mkdirSync(path.join(pluginDirNested, 'agents.disabled'), { recursive: true });
+    fs.symlinkSync(
+      path.join(outsideTarget, 'secret.txt'),
+      path.join(pluginDirNested, 'agents.disabled', 'sneaky.md')
+    );
+    assert.throws(
+      () => agyMode.applyAntigravityPluginMode(pluginDirNested, 'agents'),
+      /Refused nested symlink/
     );
 
     // 3. Direct symlink rejection on GEMINI.md

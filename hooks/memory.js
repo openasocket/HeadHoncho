@@ -11,7 +11,12 @@
 
 const fs = require('fs');
 const path = require('path');
-const { createHash } = require('crypto');
+const { createHash, randomBytes } = require('crypto');
+const {
+  readRegularFileBounded,
+  appendFileNoFollow,
+  isPlainObject,
+} = require('../lib/fs-safe');
 const {
   crewConfigDir,
   atomicWriteFile,
@@ -52,6 +57,8 @@ const HARDCODED_SECRET_RE =
   /(?:-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|npm_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{35}|rk_live_[0-9A-Za-z]{20,}|pk_live_[0-9A-Za-z]{20,})\b)/;
 
 const MAX_RECORD_BYTES = 4096;
+const MAX_MEMORY_FILE_BYTES = 4 * 1024 * 1024;
+const MAX_SKILL_FILE_BYTES = 1024 * 1024;
 const MAX_PREFERENCES = 24;
 const MAX_INSIGHTS = 40;
 const MAX_LEARNED_SKILLS = 20;
@@ -649,7 +656,7 @@ function enforceCommercialMarkingGuard(paths, payload) {
 
 function generateRecordId(prefix) {
   const rand = createHash('sha256')
-    .update(`${prefix}:${Date.now()}:${process.pid}:${Math.random()}`)
+    .update(`${prefix}:${Date.now()}:${process.pid}:${randomBytes(8).toString('hex')}`)
     .digest('hex')
     .slice(0, 10);
   return `${prefix}-${rand}`;
@@ -824,19 +831,12 @@ function serializeBoundedJsonlLine(record) {
 }
 
 function appendBoundedJsonl(filePath, record) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
   const { line, record: cleanRecord } = serializeBoundedJsonlLine(record);
-  fs.appendFileSync(filePath, line, { encoding: 'utf8', mode: 0o600 });
-  try {
-    fs.chmodSync(filePath, 0o600);
-  } catch {
-    /* best-effort chmod */
-  }
+  appendFileNoFollow(filePath, line, 'memory jsonl', 0o600);
   return cleanRecord;
 }
 
 function writeBoundedJsonl(filePath, records = []) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
   const cleanRecords = [];
   const lines = [];
   for (const rec of records) {
@@ -852,13 +852,13 @@ function readJsonlRecords(filePath) {
   if (!fs.existsSync(filePath)) return [];
   const out = [];
   try {
-    const raw = fs.readFileSync(filePath, 'utf8');
+    const raw = readRegularFileBounded(filePath, MAX_MEMORY_FILE_BYTES, 'memory jsonl');
     for (const line of raw.split('\n')) {
       const t = line.trim();
       if (!t || !t.startsWith('{')) continue;
       try {
         const parsed = JSON.parse(t);
-        if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
+        if (isPlainObject(parsed)) {
           out.push(parsed);
         }
       } catch {
@@ -1253,7 +1253,11 @@ function readLearnedSkills(paths) {
     if (!SAFE_SLUG_RE.test(slug)) continue;
     const fp = assertContainedPath(paths.learnedSkillsDir, path.join(paths.learnedSkillsDir, file), 'learnedSkillRead');
     try {
-      const parsed = parseSkillMarkdown(fs.readFileSync(fp, 'utf8'), slug, fp);
+      const parsed = parseSkillMarkdown(
+        readRegularFileBounded(fp, MAX_SKILL_FILE_BYTES, 'learned skill'),
+        slug,
+        fp
+      );
       const wall = assertCompartmentIsolation(
         paths.compartment,
         parsed.classification,
@@ -1359,7 +1363,6 @@ function saveLearnedSkill(root = process.cwd(), skill = {}, meta = {}, env = pro
         : [];
   const markdown = serializeSkillMarkdown(record, sk.body || '', steps);
 
-  fs.mkdirSync(paths.learnedSkillsDir, { recursive: true, mode: 0o700 });
   atomicWriteFile(targetFile, markdown, 0o600);
 
   return {
@@ -1490,8 +1493,10 @@ function readTeamCanonTruth(root = process.cwd(), opts = {}, env = process.env) 
   }
 
   try {
-    const parsed = JSON.parse(fs.readFileSync(paths.canonTruthFile, 'utf8'));
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    const parsed = JSON.parse(
+      readRegularFileBounded(paths.canonTruthFile, MAX_MEMORY_FILE_BYTES, 'canon-truth.json')
+    );
+    if (!isPlainObject(parsed)) {
       return {
         schemaVersion: 1,
         compartment: paths.compartment,
@@ -1576,7 +1581,6 @@ function writeTeamCanonTruth(root = process.cwd(), patch = {}, meta = {}, env = 
     throw new Error('Team canon-truth.json contains uncensored SENSITIVE_TEXT');
   }
 
-  fs.mkdirSync(paths.teamDir, { recursive: true, mode: 0o700 });
   atomicWriteFile(paths.canonTruthFile, serialized, 0o600);
   return next;
 }

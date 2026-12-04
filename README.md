@@ -32,7 +32,7 @@
   <img src="https://img.shields.io/badge/store-.headhoncho.json%20(Single--Owner)-a16207?style=flat-square&labelColor=1c1917" alt="Single-Owner Store: .headhoncho.json">
   <img src="https://img.shields.io/badge/automation-Crew%20Spark%20%E2%9C%A6%20(.crew%2Fsparks.yaml)-ca8a04?style=flat-square&labelColor=1c1917" alt="Crew Spark Automation">
   <img src="https://img.shields.io/badge/memory-Unified%203--Tier%20%2B%20Enclave%20Wall-92400e?style=flat-square&labelColor=1c1917" alt="Unified 3-Tier Memory with Enclave Wall">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/version-v0.1.0%20%C2%B7%20MIT-44403c?style=flat-square&labelColor=1c1917" alt="v0.1.0 MIT"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/version-v0.1.6%20%C2%B7%20MIT-44403c?style=flat-square&labelColor=1c1917" alt="v0.1.6 MIT"></a>
 </p>
 
 <p align="center">
@@ -112,7 +112,7 @@ Also natively parses and emits `[CREW-PUSHBACK id=<id> from=<persona> severity=<
 
 ## Skills, Subagents & Architecture
 
-> **Build Status:** Complete (`v0.1.0`) — full zero-dependency governance runtime (`hooks/`), exact 13-persona `CREW_PIPELINE_ORDER`, unified `$CREW_CONFIG_DIR` 3-Tier Memory & Hard Compliance Compartment Wall, 8-harness manifests & native OpenCode/Pi adapters, hermetic `scripts/install-all.js`, vendored Dual Adaptive visual `assets/`, and 20-suite `node:test` verification (`test/*.test.js`).
+> **Build Status:** Complete (`v0.1.6`) — full zero-dependency governance runtime (`hooks/`), exact 13-persona `CREW_PIPELINE_ORDER`, unified `$CREW_CONFIG_DIR` 3-Tier Memory & Hard Compliance Compartment Wall, 9-harness manifests & native OpenCode/Pi/Cursor adapters, hermetic `scripts/install-all.js`, vendored Dual Adaptive visual `assets/`, and `node:test` verification (`test/*.test.js`).
 
 ### Skills
 | Skill | Role |
@@ -133,23 +133,30 @@ Standing Board Briefs and governance triggers integrate cleanly with **Crew Spar
 
 ---
 
-## Multi-Harness Installation (Exact 8 Harnesses)
+## Multi-Harness Installation (9 Harnesses + Crew Registry)
 
-HeadHoncho installs across all 8 compatible AI coding harnesses in one hermetic command (zero shell interpolation, safe `.cmd` shim resolution, `^[a-z0-9-]+$` Grok TOML merge, and superseded cache-version pruning):
+HeadHoncho installs across all 9 compatible AI coding harnesses (plus the `$CREW_CONFIG_DIR` Crew Registry) in one hermetic command (zero shell interpolation, safe `.cmd` shim resolution, `^[a-z0-9-]+$` Grok TOML merge, and superseded cache-version pruning). See [`INSTALL.md`](INSTALL.md) for the full CLI flag reference, per-harness destination paths, and Antigravity `1x`/`4x` mode details.
 
 ```bash
 node scripts/install-all.js
-# preview detected harnesses: node scripts/install-all.js --dry-run
+# preview detected harnesses without writing files:
+node scripts/install-all.js --dry-run
+# target specific harness(es) only:
+node scripts/install-all.js --harness claude,cursor
+# opt-in git pull before syncing (off by default):
+node scripts/install-all.js --pull
 ```
 
 Individual harness install commands:
-- **Claude Code:** `claude plugin marketplace add openasocket/HeadHoncho && claude plugin install headhoncho@headhoncho`
-- **Codex:** `codex plugin marketplace add openasocket/HeadHoncho && codex plugin add headhoncho@headhoncho`
-- **GitHub Copilot CLI:** `copilot plugin marketplace add openasocket/HeadHoncho && copilot plugin install headhoncho@headhoncho`
-- **Grok CLI:** `grok plugin install openasocket/HeadHoncho --trust`
-- **Antigravity CLI:** `agy plugin install https://github.com/openasocket/HeadHoncho`
-- **Gemini CLI:** `gemini extensions install https://github.com/openasocket/HeadHoncho`
-- **Pi / Oh My Pi & OpenCode / Kilo Code:** Auto-synced via `node scripts/install-all.js`
+- **Claude Code (`claude`):** `claude plugin marketplace add openasocket/HeadHoncho && claude plugin install headhoncho@headhoncho`
+- **OpenAI Codex (`codex`):** `codex plugin marketplace add openasocket/HeadHoncho && codex plugin add headhoncho@headhoncho`
+- **GitHub Copilot CLI (`copilot`):** `copilot plugin marketplace add openasocket/HeadHoncho && copilot plugin install headhoncho@headhoncho`
+- **Grok CLI (`grok`):** `grok plugin install openasocket/HeadHoncho --trust`
+- **Antigravity CLI (`antigravity`):** `agy plugin install https://github.com/openasocket/HeadHoncho` (defaults to `1x` skills-only mode via `--antigravity-mode=skills`)
+- **Gemini CLI (`gemini`):** `gemini extensions install https://github.com/openasocket/HeadHoncho`
+- **Pi / Oh My Pi (`pi`):** Auto-synced via `node scripts/install-all.js`
+- **OpenCode / Kilo Code (`opencode`):** Auto-synced via `node scripts/install-all.js`
+- **Cursor (`cursor`):** Auto-synced via `node scripts/install-all.js --harness cursor` (plugin bundle + `~/.cursor/{skills,agents,rules,hooks.json}`)
 
 ---
 

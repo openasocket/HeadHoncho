@@ -15,6 +15,7 @@
  * Harmonized with the Crew Universe Didot `C✦` / `Crew✦` North Star house system.
  */
 
+const crypto = require('node:crypto');
 const fs = require('node:fs');
 const path = require('node:path');
 const zlib = require('node:zlib');
@@ -834,8 +835,43 @@ function encodeIco(frames) {
 }
 
 // ---------------------------------------------------------------------------
-// 5. Crisp Vector SVG Builders (Every SVG starts cleanly with `<svg`)
+// 5. XML Escaping, Cross-OS Font Stacks & Crisp Vector SVG Builders
 // ---------------------------------------------------------------------------
+
+const FONT_SERIF = "'Didot', 'Bodoni MT', 'Playfair Display', Georgia, 'Times New Roman', serif";
+const FONT_SANS =
+  "Inter, 'SF Pro Text', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Liberation Sans', 'DejaVu Sans', sans-serif";
+const FONT_MONO = "'SFMono-Regular', Menlo, Consolas, 'Liberation Mono', 'DejaVu Sans Mono', monospace";
+
+function escapeXmlText(value) {
+  return String(value == null ? '' : value)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;');
+}
+
+function escapeXmlAttr(value) {
+  return escapeXmlText(value)
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&apos;');
+}
+
+function assertSafeXmlComment(value) {
+  const str = String(value == null ? '' : value);
+  if (str.includes('--') || str.endsWith('-') || str.trimEnd().endsWith('-')) {
+    throw new Error('Invalid XML comment content: "--" and trailing "-" are forbidden in XML comments');
+  }
+  return str;
+}
+
+function escapeXmlComment(value) {
+  return assertSafeXmlComment(value);
+}
+
+function formatXmlComment(value) {
+  const safe = assertSafeXmlComment(value);
+  return `<!-- ${safe} -->`;
+}
 
 const NORTH_STAR_24 =
   'M12 1 C13.5 8.5 15.5 10.5 21.5 12 C15.5 13.5 13.5 15.5 12 23 C10.5 15.5 8.5 13.5 2.5 12 C8.5 10.5 10.5 8.5 12 1 Z';
@@ -843,28 +879,32 @@ const NORTH_STAR_24 =
 function buildLogoSvg(palette, cPathD, crestPathD, starPathD, subtitleOverride) {
   const subtitle = subtitleOverride || palette.pairSubtitle;
   const gradId = `hh-bg-${palette.id}`;
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 540 132" width="540" height="132" role="img" aria-label="HeadHoncho — ${subtitle}">
-  <title>HeadHoncho (${palette.displayName} · ${palette.theme})</title>
+  const safeGradId = escapeXmlAttr(gradId);
+  const safeAriaLabel = escapeXmlAttr(`HeadHoncho — ${subtitle}`);
+  const safeTitle = escapeXmlText(`HeadHoncho (${palette.displayName} · ${palette.theme})`);
+  const safeSubtitle = escapeXmlText(subtitle);
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 540 132" width="540" height="132" role="img" aria-label="${safeAriaLabel}">
+  <title>${safeTitle}</title>
   <defs>
-    <linearGradient id="${gradId}" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="${palette.bg0}" />
-      <stop offset="100%" stop-color="${palette.bg1}" />
+    <linearGradient id="${safeGradId}" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="${escapeXmlAttr(palette.bg0)}" />
+      <stop offset="100%" stop-color="${escapeXmlAttr(palette.bg1)}" />
     </linearGradient>
   </defs>
-  <rect x="2" y="2" width="536" height="128" rx="18" fill="url(#${gradId})" stroke="${palette.border}" stroke-width="2" />
-  <rect x="20" y="20" width="92" height="92" rx="22" fill="${palette.panel}" stroke="${palette.border}" stroke-width="1.5" />
+  <rect x="2" y="2" width="536" height="128" rx="18" fill="url(#${safeGradId})" stroke="${escapeXmlAttr(palette.border)}" stroke-width="2" />
+  <rect x="20" y="20" width="92" height="92" rx="22" fill="${escapeXmlAttr(palette.panel)}" stroke="${escapeXmlAttr(palette.border)}" stroke-width="1.5" />
   <g transform="translate(20, 20) scale(0.0898)">
-    <path d="${crestPathD}" fill="${palette.accent}" opacity="0.92" />
-    <path d="${cPathD}" fill="${palette.ink}" />
-    <path d="${starPathD}" fill="${palette.gold}" />
+    <path d="${escapeXmlAttr(crestPathD)}" fill="${escapeXmlAttr(palette.accent)}" opacity="0.92" />
+    <path d="${escapeXmlAttr(cPathD)}" fill="${escapeXmlAttr(palette.ink)}" />
+    <path d="${escapeXmlAttr(starPathD)}" fill="${escapeXmlAttr(palette.gold)}" />
   </g>
-  <text x="132" y="64" fill="${palette.ink}" font-family="'Didot', 'Bodoni MT', 'Playfair Display', Georgia, 'Times New Roman', serif" font-size="44" font-weight="700" letter-spacing="-0.6">HeadHoncho</text>
+  <text x="132" y="64" fill="${escapeXmlAttr(palette.ink)}" font-family="${FONT_SERIF}" font-size="44" font-weight="700" letter-spacing="-0.6">HeadHoncho</text>
   <g transform="translate(394, 34) scale(1.1)">
-    <path d="${NORTH_STAR_24}" fill="${palette.gold}" />
+    <path d="${NORTH_STAR_24}" fill="${escapeXmlAttr(palette.gold)}" />
   </g>
-  <line x1="132" y1="78" x2="512" y2="78" stroke="${palette.accent}" stroke-width="1.5" stroke-opacity="0.75" />
-  <text x="132" y="100" fill="${palette.inkMuted}" font-family="Inter, 'SF Pro Text', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="11" font-weight="600" letter-spacing="1.4">${subtitle}</text>
-  <text x="512" y="100" text-anchor="end" fill="${palette.accent}" font-family="'Didot', Georgia, serif" font-size="12" font-weight="700" letter-spacing="0.8">Crew✦</text>
+  <line x1="132" y1="78" x2="512" y2="78" stroke="${escapeXmlAttr(palette.accent)}" stroke-width="1.5" stroke-opacity="0.75" />
+  <text x="132" y="100" fill="${escapeXmlAttr(palette.inkMuted)}" font-family="${FONT_SANS}" font-size="11" font-weight="600" letter-spacing="1.4">${safeSubtitle}</text>
+  <text x="512" y="100" text-anchor="end" fill="${escapeXmlAttr(palette.accent)}" font-family="${FONT_SERIF}" font-size="12" font-weight="700" letter-spacing="0.8">Crew✦</text>
 </svg>
 `;
 }
@@ -873,15 +913,18 @@ function buildBadgeSvg(palette, labelOverride) {
   const capLabel =
     labelOverride ||
     (palette.alterEgo === 'michele' ? 'HEADHONCHO · MICHELE' : 'HEADHONCHO · MIKE');
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 44" width="600" height="44" role="img" aria-label="${capLabel} — CHARTER-ALIGNED · DECISIVE · ACCOUNTABLE">
-  <title>${capLabel} · Governance Gates Badge (${palette.theme})</title>
-  <rect x="1" y="1" width="598" height="42" rx="8" fill="${palette.panel}" stroke="${palette.border}" stroke-width="1.5" />
-  <path d="M9 1 H212 V43 H9 Q1 43 1 35 V9 Q1 1 9 1 Z" fill="${palette.capBg}" />
+  const safeAriaLabel = escapeXmlAttr(`${capLabel} — CHARTER-ALIGNED · DECISIVE · ACCOUNTABLE`);
+  const safeTitle = escapeXmlText(`${capLabel} · Governance Gates Badge (${palette.theme})`);
+  const safeCapLabel = escapeXmlText(capLabel);
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 44" width="600" height="44" role="img" aria-label="${safeAriaLabel}">
+  <title>${safeTitle}</title>
+  <rect x="1" y="1" width="598" height="42" rx="8" fill="${escapeXmlAttr(palette.panel)}" stroke="${escapeXmlAttr(palette.border)}" stroke-width="1.5" />
+  <path d="M9 1 H212 V43 H9 Q1 43 1 35 V9 Q1 1 9 1 Z" fill="${escapeXmlAttr(palette.capBg)}" />
   <g transform="translate(13, 12) scale(0.82)">
-    <path d="${NORTH_STAR_24}" fill="${palette.gold}" />
+    <path d="${NORTH_STAR_24}" fill="${escapeXmlAttr(palette.gold)}" />
   </g>
-  <text x="38" y="26" fill="${palette.capFg}" font-family="Inter, 'SF Pro Text', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.8" font-weight="700" letter-spacing="1.0">${capLabel}</text>
-  <text x="406" y="26" text-anchor="middle" fill="${palette.ink}" font-family="Inter, 'SF Pro Text', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" font-size="10.8" font-weight="700" letter-spacing="1.0">CHARTER-ALIGNED · DECISIVE · ACCOUNTABLE</text>
+  <text x="38" y="26" fill="${escapeXmlAttr(palette.capFg)}" font-family="${FONT_SANS}" font-size="10.8" font-weight="700" letter-spacing="1.0">${safeCapLabel}</text>
+  <text x="406" y="26" text-anchor="middle" fill="${escapeXmlAttr(palette.ink)}" font-family="${FONT_SANS}" font-size="10.8" font-weight="700" letter-spacing="1.0">CHARTER-ALIGNED · DECISIVE · ACCOUNTABLE</text>
 </svg>
 `;
 }
@@ -889,56 +932,76 @@ function buildBadgeSvg(palette, labelOverride) {
 function buildSealSvg(palette, cPathD, crestPathD, starPathD, personaTagOverride) {
   const personaTag = personaTagOverride || palette.displayName;
   const gradId = `hh-seal-${palette.id}`;
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240" width="240" height="240" role="img" aria-label="HeadHoncho Executive Seal — ${personaTag}">
-  <title>HeadHoncho Governance Seal (${personaTag} · ${palette.theme})</title>
+  const safeGradId = escapeXmlAttr(gradId);
+  const safeAriaLabel = escapeXmlAttr(`HeadHoncho Executive Seal — ${personaTag}`);
+  const safeTitle = escapeXmlText(`HeadHoncho Governance Seal (${personaTag} · ${palette.theme})`);
+  const safePersonaTag = escapeXmlText(personaTag);
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240" width="240" height="240" role="img" aria-label="${safeAriaLabel}">
+  <title>${safeTitle}</title>
   <defs>
-    <linearGradient id="${gradId}" x1="12%" y1="8%" x2="88%" y2="92%">
-      <stop offset="0%" stop-color="${palette.bg0}" />
-      <stop offset="100%" stop-color="${palette.bg1}" />
+    <linearGradient id="${safeGradId}" x1="12%" y1="8%" x2="88%" y2="92%">
+      <stop offset="0%" stop-color="${escapeXmlAttr(palette.bg0)}" />
+      <stop offset="100%" stop-color="${escapeXmlAttr(palette.bg1)}" />
     </linearGradient>
   </defs>
-  <circle cx="120" cy="120" r="114" fill="url(#${gradId})" stroke="${palette.accent}" stroke-width="3" />
-  <circle cx="120" cy="120" r="102" fill="none" stroke="${palette.gold}" stroke-width="1.5" stroke-dasharray="4 3" />
-  <circle cx="120" cy="120" r="92" fill="none" stroke="${palette.border}" stroke-width="1.2" />
-  <text x="120" y="50" text-anchor="middle" fill="${palette.inkMuted}" font-family="Inter, 'SF Pro Text', -apple-system, sans-serif" font-size="9.5" font-weight="700" letter-spacing="2.2">CREW✦ MANDATE</text>
+  <circle cx="120" cy="120" r="114" fill="url(#${safeGradId})" stroke="${escapeXmlAttr(palette.accent)}" stroke-width="3" />
+  <circle cx="120" cy="120" r="102" fill="none" stroke="${escapeXmlAttr(palette.gold)}" stroke-width="1.5" stroke-dasharray="4 3" />
+  <circle cx="120" cy="120" r="92" fill="none" stroke="${escapeXmlAttr(palette.border)}" stroke-width="1.2" />
+  <text x="120" y="50" text-anchor="middle" fill="${escapeXmlAttr(palette.inkMuted)}" font-family="${FONT_SANS}" font-size="9.5" font-weight="700" letter-spacing="2.2">CREW✦ MANDATE</text>
   <g transform="translate(64, 56) scale(0.109)">
-    <path d="${crestPathD}" fill="${palette.accent}" opacity="0.92" />
-    <path d="${cPathD}" fill="${palette.ink}" />
-    <path d="${starPathD}" fill="${palette.gold}" />
+    <path d="${escapeXmlAttr(crestPathD)}" fill="${escapeXmlAttr(palette.accent)}" opacity="0.92" />
+    <path d="${escapeXmlAttr(cPathD)}" fill="${escapeXmlAttr(palette.ink)}" />
+    <path d="${escapeXmlAttr(starPathD)}" fill="${escapeXmlAttr(palette.gold)}" />
   </g>
-  <rect x="34" y="162" width="172" height="24" rx="12" fill="${palette.capBg}" />
-  <text x="120" y="178" text-anchor="middle" fill="${palette.capFg}" font-family="Inter, 'SF Pro Text', -apple-system, sans-serif" font-size="9.5" font-weight="700" letter-spacing="1.4">${personaTag}</text>
-  <text x="120" y="203" text-anchor="middle" fill="${palette.inkMuted}" font-family="Inter, 'SF Pro Text', -apple-system, sans-serif" font-size="8.0" font-weight="700" letter-spacing="1.0">ACTING CEO ↔ CHIEF OF STAFF</text>
+  <rect x="34" y="162" width="172" height="24" rx="12" fill="${escapeXmlAttr(palette.capBg)}" />
+  <text x="120" y="178" text-anchor="middle" fill="${escapeXmlAttr(palette.capFg)}" font-family="${FONT_SANS}" font-size="9.5" font-weight="700" letter-spacing="1.4">${safePersonaTag}</text>
+  <text x="120" y="203" text-anchor="middle" fill="${escapeXmlAttr(palette.inkMuted)}" font-family="${FONT_SANS}" font-size="8.0" font-weight="700" letter-spacing="1.0">ACTING CEO ↔ CHIEF OF STAFF</text>
 </svg>
 `;
 }
 
 function buildAlterEgoEmblemSvg(palette, cPathD, crestPathD, starPathD) {
   const gradId = `hh-emblem-${palette.id}`;
+  const safeGradId = escapeXmlAttr(gradId);
   const subtitle = palette.alterEgo === 'michele' ? 'MICHELE · C✦' : 'MICHAEL · C✦';
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="HeadHoncho — ${palette.displayName} (${palette.theme})">
-  <title>HeadHoncho — ${palette.displayName} (${palette.theme})</title>
+  const safeAriaLabel = escapeXmlAttr(`HeadHoncho — ${palette.displayName} (${palette.theme})`);
+  const safeTitle = escapeXmlText(`HeadHoncho — ${palette.displayName} (${palette.theme})`);
+  const safeSubtitle = escapeXmlText(subtitle);
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 256 256" width="256" height="256" role="img" aria-label="${safeAriaLabel}">
+  <title>${safeTitle}</title>
   <defs>
-    <linearGradient id="${gradId}" x1="0%" y1="0%" x2="100%" y2="100%">
-      <stop offset="0%" stop-color="${palette.bg0}" />
-      <stop offset="100%" stop-color="${palette.bg1}" />
+    <linearGradient id="${safeGradId}" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="${escapeXmlAttr(palette.bg0)}" />
+      <stop offset="100%" stop-color="${escapeXmlAttr(palette.bg1)}" />
     </linearGradient>
   </defs>
-  <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#${gradId})" stroke="${palette.accent}" stroke-width="3" />
-  <rect x="18" y="18" width="220" height="220" rx="46" fill="none" stroke="${palette.border}" stroke-width="1.2" />
+  <rect x="8" y="8" width="240" height="240" rx="54" fill="url(#${safeGradId})" stroke="${escapeXmlAttr(palette.accent)}" stroke-width="3" />
+  <rect x="18" y="18" width="220" height="220" rx="46" fill="none" stroke="${escapeXmlAttr(palette.border)}" stroke-width="1.2" />
   <g transform="translate(22, 14) scale(0.207)">
-    <path d="${crestPathD}" fill="${palette.accent}" opacity="0.92" />
-    <path d="${cPathD}" fill="${palette.ink}" />
-    <path d="${starPathD}" fill="${palette.gold}" />
+    <path d="${escapeXmlAttr(crestPathD)}" fill="${escapeXmlAttr(palette.accent)}" opacity="0.92" />
+    <path d="${escapeXmlAttr(cPathD)}" fill="${escapeXmlAttr(palette.ink)}" />
+    <path d="${escapeXmlAttr(starPathD)}" fill="${escapeXmlAttr(palette.gold)}" />
   </g>
-  <text x="128" y="232" text-anchor="middle" fill="${palette.inkMuted}" font-family="'Didot', Georgia, serif" font-size="11.5" font-weight="700" letter-spacing="2.2">${subtitle}</text>
+  <text x="128" y="232" text-anchor="middle" fill="${escapeXmlAttr(palette.inkMuted)}" font-family="${FONT_SERIF}" font-size="11.5" font-weight="700" letter-spacing="2.2">${safeSubtitle}</text>
 </svg>
 `;
 }
 
 // ---------------------------------------------------------------------------
-// 6. Safe Output Guard & Main Asset Builder
+// 6. Safe Output Guard, Portrait Preservation & Main Asset Builders
 // ---------------------------------------------------------------------------
+
+const PROTECTED_RASTER_PATTERNS = [
+  /^assets\/mike(?:-[a-z0-9-]+)?\.png$/i,
+  /^assets\/michele(?:-[a-z0-9-]+)?\.png$/i,
+  /^assets\/hero-dual(?:-[a-z0-9-]+)?\.png$/i,
+  /^assets\/icons\/[^/]+\.png$/i,
+];
+
+function isProtectedRasterPath(relPath) {
+  const normalized = String(relPath == null ? '' : relPath).replace(/\\/g, '/');
+  return PROTECTED_RASTER_PATTERNS.some((re) => re.test(normalized));
+}
 
 function assertSafeTarget(filePath) {
   const resolved = path.resolve(filePath);
@@ -952,11 +1015,29 @@ function assertSafeTarget(filePath) {
   return resolved;
 }
 
-function buildAllAssets(rootDir = ROOT) {
-  const assetsDir = path.join(rootDir, 'assets');
-  const iconsDir = path.join(assetsDir, 'icons');
-  fs.mkdirSync(iconsDir, { recursive: true });
+function writeFileAtomic(filePath, content) {
+  const dest = assertSafeTarget(filePath);
+  const dir = path.dirname(dest);
+  fs.mkdirSync(dir, { recursive: true });
+  const tmpPath = path.join(
+    dir,
+    `.${path.basename(dest)}.${process.pid}.${crypto.randomBytes(6).toString('hex')}.tmp`
+  );
+  try {
+    fs.writeFileSync(tmpPath, content, { flag: 'wx' });
+    assertSafeTarget(dest);
+    fs.renameSync(tmpPath, dest);
+  } catch (err) {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+    } catch (_) {
+      // best-effort temp cleanup
+    }
+    throw err;
+  }
+}
 
+function buildGeometry() {
   const starCenter = [764, 738];
   const cPoly = buildDidotCPolygon(false);
   const cPolySmall = buildDidotCPolygon(true);
@@ -965,10 +1046,81 @@ function buildAllAssets(rootDir = ROOT) {
   const mikeCrest = buildExecutiveCrestPolygon('mike');
   const micheleCrest = buildExecutiveCrestPolygon('michele');
 
-  const cPathD = polygonToSvgPath(cPoly);
-  const starPathD = polygonToSvgPath(starPoly);
-  const mikeCrestPathD = polygonToSvgPath(mikeCrest);
-  const micheleCrestPathD = polygonToSvgPath(micheleCrest);
+  return {
+    starCenter,
+    cPoly,
+    cPolySmall,
+    starPoly,
+    starPolySmall,
+    mikeCrest,
+    micheleCrest,
+    cPathD: polygonToSvgPath(cPoly),
+    starPathD: polygonToSvgPath(starPoly),
+    mikeCrestPathD: polygonToSvgPath(mikeCrest),
+    micheleCrestPathD: polygonToSvgPath(micheleCrest),
+  };
+}
+
+function buildSvgOutputEntries(geom = buildGeometry()) {
+  const { cPathD, starPathD, mikeCrestPathD, micheleCrestPathD } = geom;
+  return [
+    // Logos (Light & Dark)
+    ['assets/logo.svg', Buffer.from(buildLogoSvg(PALETTES.mikeLight, cPathD, mikeCrestPathD, starPathD, 'MANDATE MIKE / MICHELE · ACTING CEO ↔ CHIEF OF STAFF'), 'utf8')],
+    ['assets/logo-dark.svg', Buffer.from(buildLogoSvg(PALETTES.mikeDark, cPathD, mikeCrestPathD, starPathD, 'MANDATE MIKE / MICHELE · WALNUT & BRASS'), 'utf8')],
+
+    // Badges (Default, Mike, Michele — Light & Dark)
+    ['assets/badge.svg', Buffer.from(buildBadgeSvg(PALETTES.mikeLight, 'HEADHONCHO · MIKE/MICHELE'), 'utf8')],
+    ['assets/badge-dark.svg', Buffer.from(buildBadgeSvg(PALETTES.mikeDark, 'HEADHONCHO · MIKE/MICHELE'), 'utf8')],
+    ['assets/badge-mike.svg', Buffer.from(buildBadgeSvg(PALETTES.mikeLight, 'HEADHONCHO · MIKE'), 'utf8')],
+    ['assets/badge-mike-dark.svg', Buffer.from(buildBadgeSvg(PALETTES.mikeDark, 'HEADHONCHO · MIKE'), 'utf8')],
+    ['assets/badge-michele.svg', Buffer.from(buildBadgeSvg(PALETTES.micheleLight, 'HEADHONCHO · MICHELE'), 'utf8')],
+    ['assets/badge-michele-dark.svg', Buffer.from(buildBadgeSvg(PALETTES.micheleDark, 'HEADHONCHO · MICHELE'), 'utf8')],
+
+    // Seals (Default, Mike, Michele — Light & Dark)
+    ['assets/seal.svg', Buffer.from(buildSealSvg(PALETTES.mikeLight, cPathD, mikeCrestPathD, starPathD, 'MIKE ↔ MICHELE'), 'utf8')],
+    ['assets/seal-dark.svg', Buffer.from(buildSealSvg(PALETTES.mikeDark, cPathD, mikeCrestPathD, starPathD, 'MIKE ↔ MICHELE'), 'utf8')],
+    ['assets/seal-mike.svg', Buffer.from(buildSealSvg(PALETTES.mikeLight, cPathD, mikeCrestPathD, starPathD, 'MANDATE MIKE'), 'utf8')],
+    ['assets/seal-mike-dark.svg', Buffer.from(buildSealSvg(PALETTES.mikeDark, cPathD, mikeCrestPathD, starPathD, 'MANDATE MIKE'), 'utf8')],
+    ['assets/seal-michele.svg', Buffer.from(buildSealSvg(PALETTES.micheleLight, cPathD, micheleCrestPathD, starPathD, 'MANDATE MICHELE'), 'utf8')],
+    ['assets/seal-michele-dark.svg', Buffer.from(buildSealSvg(PALETTES.micheleDark, cPathD, micheleCrestPathD, starPathD, 'MANDATE MICHELE'), 'utf8')],
+
+    // Alter-Ego Emblems (Mike & Michele — Light & Dark)
+    ['assets/mike.svg', Buffer.from(buildAlterEgoEmblemSvg(PALETTES.mikeLight, cPathD, mikeCrestPathD, starPathD), 'utf8')],
+    ['assets/mike-dark.svg', Buffer.from(buildAlterEgoEmblemSvg(PALETTES.mikeDark, cPathD, mikeCrestPathD, starPathD), 'utf8')],
+    ['assets/michele.svg', Buffer.from(buildAlterEgoEmblemSvg(PALETTES.micheleLight, cPathD, micheleCrestPathD, starPathD), 'utf8')],
+    ['assets/michele-dark.svg', Buffer.from(buildAlterEgoEmblemSvg(PALETTES.micheleDark, cPathD, micheleCrestPathD, starPathD), 'utf8')],
+  ];
+}
+
+function buildSvgAssets(rootDir = ROOT) {
+  const entries = buildSvgOutputEntries();
+  const written = [];
+  for (const [relPath, buf] of entries) {
+    writeFileAtomic(path.join(rootDir, relPath), buf);
+    written.push({ path: relPath, bytes: buf.length });
+  }
+  return written;
+}
+
+function buildAllAssets(rootDir = ROOT, options = {}) {
+  if (options && options.svgOnly) {
+    return buildSvgAssets(rootDir);
+  }
+  const overwriteRasters = Boolean(options && options.overwriteRasters);
+  const assetsDir = path.join(rootDir, 'assets');
+  const iconsDir = path.join(assetsDir, 'icons');
+  fs.mkdirSync(iconsDir, { recursive: true });
+
+  const geom = buildGeometry();
+  const {
+    starCenter,
+    cPoly,
+    cPolySmall,
+    starPoly,
+    starPolySmall,
+    mikeCrest,
+    micheleCrest,
+  } = geom;
 
   // Rasterize 1024px primary master (Boardroom Ivory Light) & 512px alter-ego masters
   const mikeLight1024 = renderEmblemRgba(
@@ -1089,51 +1241,31 @@ function buildAllAssets(rootDir = ROOT) {
   const sealMicheleDarkPng = renderSealPng(PALETTES.micheleDark, micheleDark128);
 
   const outputs = [
-    // Logos (Light & Dark, SVG + PNG)
-    ['assets/logo.svg', Buffer.from(buildLogoSvg(PALETTES.mikeLight, cPathD, mikeCrestPathD, starPathD, 'MANDATE MIKE / MICHELE · ACTING CEO ↔ CHIEF OF STAFF'), 'utf8')],
+    ...buildSvgOutputEntries(geom),
+
+    // Composite PNGs (Logos, Badges, Seals)
     ['assets/logo.png', logoLightPng],
-    ['assets/logo-dark.svg', Buffer.from(buildLogoSvg(PALETTES.mikeDark, cPathD, mikeCrestPathD, starPathD, 'MANDATE MIKE / MICHELE · WALNUT & BRASS'), 'utf8')],
     ['assets/logo-dark.png', logoDarkPng],
-
-    // Badges (Default, Mike, Michele — Light & Dark, SVG + PNG)
-    ['assets/badge.svg', Buffer.from(buildBadgeSvg(PALETTES.mikeLight, 'HEADHONCHO · MIKE/MICHELE'), 'utf8')],
     ['assets/badge.png', badgeLightPng],
-    ['assets/badge-dark.svg', Buffer.from(buildBadgeSvg(PALETTES.mikeDark, 'HEADHONCHO · MIKE/MICHELE'), 'utf8')],
     ['assets/badge-dark.png', badgeDarkPng],
-    ['assets/badge-mike.svg', Buffer.from(buildBadgeSvg(PALETTES.mikeLight, 'HEADHONCHO · MIKE'), 'utf8')],
     ['assets/badge-mike.png', badgeMikeLightPng],
-    ['assets/badge-mike-dark.svg', Buffer.from(buildBadgeSvg(PALETTES.mikeDark, 'HEADHONCHO · MIKE'), 'utf8')],
     ['assets/badge-mike-dark.png', badgeMikeDarkPng],
-    ['assets/badge-michele.svg', Buffer.from(buildBadgeSvg(PALETTES.micheleLight, 'HEADHONCHO · MICHELE'), 'utf8')],
     ['assets/badge-michele.png', badgeMicheleLightPng],
-    ['assets/badge-michele-dark.svg', Buffer.from(buildBadgeSvg(PALETTES.micheleDark, 'HEADHONCHO · MICHELE'), 'utf8')],
     ['assets/badge-michele-dark.png', badgeMicheleDarkPng],
-
-    // Seals (Default, Mike, Michele — Light & Dark, SVG + PNG)
-    ['assets/seal.svg', Buffer.from(buildSealSvg(PALETTES.mikeLight, cPathD, mikeCrestPathD, starPathD, 'MIKE ↔ MICHELE'), 'utf8')],
     ['assets/seal.png', sealLightPng],
-    ['assets/seal-dark.svg', Buffer.from(buildSealSvg(PALETTES.mikeDark, cPathD, mikeCrestPathD, starPathD, 'MIKE ↔ MICHELE'), 'utf8')],
     ['assets/seal-dark.png', sealDarkPng],
-    ['assets/seal-mike.svg', Buffer.from(buildSealSvg(PALETTES.mikeLight, cPathD, mikeCrestPathD, starPathD, 'MANDATE MIKE'), 'utf8')],
     ['assets/seal-mike.png', sealMikeLightPng],
-    ['assets/seal-mike-dark.svg', Buffer.from(buildSealSvg(PALETTES.mikeDark, cPathD, mikeCrestPathD, starPathD, 'MANDATE MIKE'), 'utf8')],
     ['assets/seal-mike-dark.png', sealMikeDarkPng],
-    ['assets/seal-michele.svg', Buffer.from(buildSealSvg(PALETTES.micheleLight, cPathD, micheleCrestPathD, starPathD, 'MANDATE MICHELE'), 'utf8')],
     ['assets/seal-michele.png', sealMicheleLightPng],
-    ['assets/seal-michele-dark.svg', Buffer.from(buildSealSvg(PALETTES.micheleDark, cPathD, micheleCrestPathD, starPathD, 'MANDATE MICHELE'), 'utf8')],
     ['assets/seal-michele-dark.png', sealMicheleDarkPng],
 
-    // Alter-Ego Emblems (Mike & Michele — Light & Dark, SVG + PNG)
-    ['assets/mike.svg', Buffer.from(buildAlterEgoEmblemSvg(PALETTES.mikeLight, cPathD, mikeCrestPathD, starPathD), 'utf8')],
+    // Alter-Ego Emblems (protected when custom comic-ink portraits exist)
     ['assets/mike.png', png512],
-    ['assets/mike-dark.svg', Buffer.from(buildAlterEgoEmblemSvg(PALETTES.mikeDark, cPathD, mikeCrestPathD, starPathD), 'utf8')],
     ['assets/mike-dark.png', pngMikeDark512],
-    ['assets/michele.svg', Buffer.from(buildAlterEgoEmblemSvg(PALETTES.micheleLight, cPathD, micheleCrestPathD, starPathD), 'utf8')],
     ['assets/michele.png', pngMicheleLight512],
-    ['assets/michele-dark.svg', Buffer.from(buildAlterEgoEmblemSvg(PALETTES.micheleDark, cPathD, micheleCrestPathD, starPathD), 'utf8')],
     ['assets/michele-dark.png', pngMicheleDark512],
 
-    // Raster PNG Icon Suite
+    // Raster PNG Icon Suite (protected when custom comic-ink icons exist)
     ['assets/icons/favicon-16x16.png', png16],
     ['assets/icons/favicon-32x32.png', png32],
     ['assets/icons/favicon-48x48.png', png48],
@@ -1150,24 +1282,61 @@ function buildAllAssets(rootDir = ROOT) {
   const written = [];
   for (const [relPath, buf] of outputs) {
     const dest = assertSafeTarget(path.join(rootDir, relPath));
-    fs.mkdirSync(path.dirname(dest), { recursive: true });
-    fs.writeFileSync(dest, buf);
+    if (!overwriteRasters && isProtectedRasterPath(relPath) && fs.existsSync(dest)) {
+      written.push({ path: relPath, bytes: fs.statSync(dest).size, preserved: true });
+      continue;
+    }
+    writeFileAtomic(dest, buf);
     written.push({ path: relPath, bytes: buf.length });
   }
   return written;
 }
 
 if (require.main === module) {
-  const results = buildAllAssets(ROOT);
-  console.log(`Generated ${results.length} HeadHoncho Dual Adaptive visual assets:`);
+  const args = new Set(process.argv.slice(2));
+  if (args.has('--help') || args.has('-h')) {
+    console.log('Usage: node scripts/build-assets.js [--svg-only] [--overwrite-rasters]');
+    console.log('  --svg-only           Regenerate only assets/*.svg (never touches PNG/ICO)');
+    console.log('  --overwrite-rasters  Allow overwriting existing custom portrait/icon PNGs');
+    process.exit(0);
+  }
+  const svgOnly = args.has('--svg-only');
+  const overwriteRasters = args.has('--overwrite-rasters');
+  const results = svgOnly
+    ? buildSvgAssets(ROOT)
+    : buildAllAssets(ROOT, { overwriteRasters });
+  const preserved = results.filter((r) => r.preserved);
+  const updated = results.filter((r) => !r.preserved);
+  console.log(
+    `Generated ${updated.length} HeadHoncho Dual Adaptive visual assets` +
+      (preserved.length
+        ? ` (preserved ${preserved.length} custom raster PNGs; pass --overwrite-rasters to replace)`
+        : '') +
+      ':'
+  );
   for (const r of results) {
-    console.log(`  - ${r.path.padEnd(36)} ${String(r.bytes).padStart(7)} bytes`);
+    const tag = r.preserved ? ' [preserved]' : '';
+    console.log(`  - ${r.path.padEnd(36)} ${String(r.bytes).padStart(7)} bytes${tag}`);
   }
 }
 
 module.exports = {
   PALETTES,
+  FONT_SERIF,
+  FONT_SANS,
+  FONT_MONO,
+  escapeXmlText,
+  escapeXmlAttr,
+  assertSafeXmlComment,
+  escapeXmlComment,
+  formatXmlComment,
+  buildLogoSvg,
+  buildBadgeSvg,
+  buildSealSvg,
+  buildAlterEgoEmblemSvg,
+  isProtectedRasterPath,
   encodePng,
   encodeIco,
+  buildSvgAssets,
   buildAllAssets,
 };

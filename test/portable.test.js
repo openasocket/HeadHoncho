@@ -674,20 +674,20 @@ test('syncAllHarnesses prunes superseded Claude/Codex/Grok caches in isolated te
     // 2. Real sync against isolated temp HOME prunes superseded caches & keeps only current version
     const liveReport = installer.syncAllHarnesses({ env: tempEnv, dryRun: false, autoPull: false, skipCli: true });
     assert.equal(liveReport.dryRun, false);
-    assert.equal(liveReport.version, '0.1.5');
+    assert.equal(liveReport.version, '0.1.6');
     assert.equal(liveReport.results.filter((r) => r.detected).length, 8);
 
-    // Claude Code: ONLY 0.1.5 remains under cache/headhoncho/headhoncho/
+    // Claude Code: ONLY 0.1.6 remains under cache/headhoncho/headhoncho/
     const claudeVersions = fs.readdirSync(path.join(tmpHome, '.claude', 'plugins', 'cache', 'headhoncho', 'headhoncho'));
-    assert.deepEqual(claudeVersions, ['0.1.5']);
+    assert.deepEqual(claudeVersions, ['0.1.6']);
     assert.equal(
-      fs.existsSync(path.join(tmpHome, '.claude', 'plugins', 'cache', 'headhoncho', 'headhoncho', '0.1.5', 'assets', 'logo.svg')),
+      fs.existsSync(path.join(tmpHome, '.claude', 'plugins', 'cache', 'headhoncho', 'headhoncho', '0.1.6', 'assets', 'logo.svg')),
       true
     );
 
-    // OpenAI Codex: ONLY 0.1.5 remains AND plugin-install-stale is pruned
+    // OpenAI Codex: ONLY 0.1.6 remains AND plugin-install-stale is pruned
     const codexVersions = fs.readdirSync(path.join(tmpHome, '.codex', 'plugins', 'cache', 'headhoncho', 'headhoncho'));
-    assert.deepEqual(codexVersions, ['0.1.5']);
+    assert.deepEqual(codexVersions, ['0.1.6']);
     assert.equal(fs.existsSync(codexTemp), false, 'Leftover plugin-install-stale must be pruned');
 
     // Grok CLI: headhoncho-old pruned, ONLY canonical headhoncho-local remains, neckbeard preserved in config.toml & registry.json
@@ -748,6 +748,12 @@ test('crew-persona.json matches locked Canon §4.5 schema, package.json version,
   assert.equal(manifest.memoryNamespace, 'memory/agents/headhoncho');
   assert.equal(manifest.enclaveAware, true);
   assert.equal(manifest.installerScript, 'scripts/install-all.js');
+  assert.deepEqual(manifest.installerTargets, {
+    schemaVersion: 1,
+    flag: '--harness',
+    format: 'csv',
+    harnesses: ['claude', 'codex', 'copilot', 'grok', 'antigravity', 'gemini', 'pi', 'opencode', 'cursor'],
+  });
   assert.ok(installer.SYNC_ITEMS.includes('crew-persona.json'), 'SYNC_ITEMS must include crew-persona.json');
 });
 
@@ -813,6 +819,11 @@ test('scripts/install-all.js atomically writes $CREW_CONFIG_DIR/registry/persona
     assert.equal(writtenDesc.pipelinePriority, 10);
     assert.equal(writtenDesc.storeFile, '.headhoncho.json');
     assert.equal(writtenDesc.wireEnvelope, '[HEADHONCHO-DECISION]');
+    assert.equal(
+      Object.prototype.hasOwnProperty.call(writtenDesc, 'installerTargets'),
+      false,
+      'Drop-in registry descriptor must strip installerTargets for Rust #[serde(deny_unknown_fields)] compatibility'
+    );
 
     // Presence JSONL event strictly < 4096B, LF-only, required fields present
     const presenceRaw = fs.readFileSync(expectedPresence, 'utf8');
@@ -825,7 +836,7 @@ test('scripts/install-all.js atomically writes $CREW_CONFIG_DIR/registry/persona
     assert.equal(ev.event, 'installed');
     assert.equal(ev.id, 'headhoncho');
     assert.equal(ev.handle, 'HeadHoncho');
-    assert.equal(ev.version, '0.1.5');
+    assert.equal(ev.version, '0.1.6');
     assert.equal(ev.pipelinePriority, 10);
     assert.equal(ev.storeFile, '.headhoncho.json');
     assert.ok(!Number.isNaN(Date.parse(ev.tsIso)), 'presence event tsIso must be valid ISO timestamp');
@@ -837,4 +848,241 @@ test('scripts/install-all.js atomically writes $CREW_CONFIG_DIR/registry/persona
   } finally {
     fs.rmSync(tmpRoot, { recursive: true, force: true });
   }
+});
+
+test('scripts/install-all.js --harness / --harnesses selectively targets only selected harnesses, rejects invalid IDs fail-closed, preserves labels, and strips installerTargets from drop-in descriptor', () => {
+  // 1. CLI argument parsing: repeatable, CSV, = form, --harnesses alias, cursor, and fail-closed rejections
+  assert.deepEqual(installer.parseInstallerCliArgs(['--harness', 'claude']).harnesses, ['claude']);
+  assert.deepEqual(installer.parseInstallerCliArgs(['--harness=claude,codex']).harnesses, ['claude', 'codex']);
+  assert.deepEqual(installer.parseInstallerCliArgs(['--harnesses', 'copilot,grok']).harnesses, ['copilot', 'grok']);
+  assert.deepEqual(installer.parseInstallerCliArgs(['--harnesses=antigravity,gemini']).harnesses, ['antigravity', 'gemini']);
+  assert.deepEqual(
+    installer.parseInstallerCliArgs(['--harness', 'pi', '--harness=opencode,cursor', '--harnesses', 'pi']).harnesses,
+    ['pi', 'opencode', 'cursor']
+  );
+
+  for (const badArgs of [
+    ['--harness', 'bogus'],
+    ['--harness=bogus'],
+    ['--harnesses', 'claude,bogus'],
+    ['--harnesses=bogus'],
+    ['--harness='],
+    ['--harnesses='],
+    ['--harness'],
+    ['--harnesses'],
+    ['--harness', '--dry-run'],
+    ['--harness', 'claude,'],
+    ['--harness=,claude'],
+  ]) {
+    assert.throws(
+      () => installer.parseInstallerCliArgs(badArgs),
+      /Invalid --harness/i,
+      `Must reject invalid harness args: ${JSON.stringify(badArgs)}`
+    );
+  }
+
+  // Help text documents --harness <id[,id...]>
+  const helpText = installer.formatCliHelp();
+  assert.match(helpText, /--harness <id\[,id\.\.\.\]>/);
+
+  // 2. End-to-end CLI execution in isolated HOME with all 9 harness dirs seeded
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'hh-harness-select-'));
+  const tmpHome = path.join(tmpRoot, 'home');
+  const crewDir = path.join(tmpRoot, 'crew-cfg');
+  fs.mkdirSync(tmpHome, { recursive: true });
+
+  try {
+    const claudeDir = path.join(tmpHome, '.claude');
+    const codexStale = path.join(tmpHome, '.codex', 'plugins', 'cache', 'headhoncho', 'headhoncho', '0.0.1');
+    const grokStale = path.join(tmpHome, '.grok', 'installed-plugins', 'headhoncho-old');
+    const geminiDir = path.join(tmpHome, '.gemini');
+    const copilotDir = path.join(tmpHome, '.copilot', 'plugins');
+    const piDir = path.join(tmpHome, '.pi', 'agent', 'extensions');
+    const opencodeDir = path.join(tmpHome, '.config', 'opencode', 'plugins');
+    const cursorDir = path.join(tmpHome, '.cursor');
+
+    fs.mkdirSync(claudeDir, { recursive: true });
+    fs.mkdirSync(codexStale, { recursive: true });
+    fs.writeFileSync(path.join(codexStale, 'keep.txt'), 'untouched-codex\n');
+    fs.mkdirSync(grokStale, { recursive: true });
+    fs.writeFileSync(path.join(grokStale, 'package.json'), JSON.stringify({ version: '0.0.1' }));
+    fs.writeFileSync(path.join(tmpHome, '.grok', 'config.toml'), '[plugins]\nenabled = ["neckbeard"]\n');
+    fs.mkdirSync(path.join(geminiDir, 'config', 'plugins'), { recursive: true });
+    fs.mkdirSync(path.join(geminiDir, 'extensions'), { recursive: true });
+    fs.writeFileSync(path.join(geminiDir, 'GEMINI.md'), '# Original Gemini\n');
+    fs.mkdirSync(copilotDir, { recursive: true });
+    fs.mkdirSync(piDir, { recursive: true });
+    fs.mkdirSync(opencodeDir, { recursive: true });
+    fs.mkdirSync(cursorDir, { recursive: true });
+    fs.writeFileSync(path.join(cursorDir, 'hooks.json'), JSON.stringify({ version: 1, hooks: {} }) + '\n');
+
+    const env = {
+      PATH: '',
+      HOME: tmpHome,
+      USERPROFILE: tmpHome,
+      XDG_CONFIG_HOME: path.join(tmpHome, '.config'),
+      CREW_CONFIG_DIR: crewDir,
+    };
+
+    const unselectedDirs = [
+      path.join(tmpHome, '.codex'),
+      path.join(tmpHome, '.grok'),
+      geminiDir,
+      path.join(tmpHome, '.copilot'),
+      path.join(tmpHome, '.pi'),
+      path.join(tmpHome, '.config', 'opencode'),
+      cursorDir,
+    ];
+    const beforeSnapshots = unselectedDirs.map((dir) => [dir, listTreeRecursive(dir)]);
+
+    // Invalid CLI flag exits 1 and mutates nothing
+    const badCli = spawnSync(
+      process.execPath,
+      [path.join(REPO_ROOT, 'scripts', 'install-all.js'), '--no-pull', '--harness', 'bogus'],
+      { env, encoding: 'utf8', timeout: 15000 }
+    );
+    assert.equal(badCli.status, 1, 'Unknown --harness bogus must exit 1');
+    assert.match(badCli.stderr, /Invalid --harness.*bogus/i);
+    assert.equal(fs.existsSync(crewDir), false, 'Invalid --harness must not create CREW_CONFIG_DIR');
+
+    // Targeted CLI run with --harness claude
+    const claudeCli = spawnSync(
+      process.execPath,
+      [path.join(REPO_ROOT, 'scripts', 'install-all.js'), '--no-pull', '--harness', 'claude'],
+      { env, encoding: 'utf8', timeout: 15000 }
+    );
+    assert.equal(claudeCli.status, 0, `--harness claude failed: ${claudeCli.stderr}`);
+    assert.equal(claudeCli.stdout.includes('undefined'), false, `Output must never print undefined:\n${claudeCli.stdout}`);
+    assert.match(claudeCli.stdout, /Claude Code/);
+    assert.match(claudeCli.stdout, /Cursor/);
+    assert.match(claudeCli.stdout, /Target Harnesses\s*:\s*claude/);
+
+    // Claude was synced
+    assert.equal(
+      fs.existsSync(path.join(claudeDir, 'plugins', 'cache', 'headhoncho', 'headhoncho', '0.1.6', 'crew-persona.json')),
+      true,
+      'Selected claude harness must be synced'
+    );
+    assert.equal(fs.existsSync(path.join(claudeDir, 'settings.json')), true);
+
+    // Every unselected harness directory is completely untouched (including stale Codex/Grok caches!)
+    for (const [dir, before] of beforeSnapshots) {
+      assert.deepEqual(
+        listTreeRecursive(dir),
+        before,
+        `Unselected harness directory must remain untouched: ${dir}`
+      );
+    }
+
+    // Drop-in registry descriptor strips installerTargets while repo crew-persona.json keeps it
+    const descriptorPath = path.join(crewDir, 'registry', 'personas', 'headhoncho.json');
+    const writtenDesc = JSON.parse(fs.readFileSync(descriptorPath, 'utf8'));
+    assert.equal(Object.prototype.hasOwnProperty.call(writtenDesc, 'installerTargets'), false);
+    const repoManifest = readJson('crew-persona.json');
+    assert.deepEqual(repoManifest.installerTargets, {
+      schemaVersion: 1,
+      flag: '--harness',
+      format: 'csv',
+      harnesses: ['claude', 'codex', 'copilot', 'grok', 'antigravity', 'gemini', 'pi', 'opencode', 'cursor'],
+    });
+
+    // Verify all 9 harness labels exist and dry-run JSON report includes clean labels for every harness
+    const dryAll = installer.syncAllHarnesses({ env, dryRun: true, autoPull: false, skipCli: true });
+    assert.equal(dryAll.results.length, 9);
+    const reportText = installer.formatSyncReport(dryAll);
+    assert.equal(reportText.includes('undefined'), false);
+    for (const id of installer.ALLOWED_HARNESS_IDS) {
+      const entry = dryAll.results.find((r) => r.id === id);
+      assert.ok(entry, `Missing result entry for harness ${id}`);
+      assert.equal(entry.harness, installer.HARNESS_LABELS[id]);
+      assert.equal(entry.detected, true, `Expected seeded harness ${id} to be detected cleanly`);
+    }
+  } finally {
+    fs.rmSync(tmpRoot, { recursive: true, force: true });
+  }
+});
+
+// ============================================================================
+// 6. Packaging Allowlist, INSTALL.md, CI Workflow & .gitignore Hygiene
+// ============================================================================
+
+test('INSTALL.md, .github/workflows/ci.yml, package.json files allowlist, and .gitignore satisfy release hygiene contract', () => {
+  // 1. INSTALL.md exists, has zero local paths, and documents all 9 harnesses + Crew Registry
+  const installMdPath = path.join(REPO_ROOT, 'INSTALL.md');
+  assert.equal(fs.existsSync(installMdPath), true, 'INSTALL.md must exist');
+  const installMd = fs.readFileSync(installMdPath, 'utf8');
+  const localHomePathRe = new RegExp(
+    '(?:/' + 'Users/[A-Za-z0-9._-]+|/' + 'home/[A-Za-z0-9._-]+|[A-Za-z]:\\\\' + 'Users\\\\[A-Za-z0-9._-]+)'
+  );
+  assert.equal(localHomePathRe.test(installMd), false, 'INSTALL.md must not leak local user home paths');
+  for (const harnessId of [
+    'claude',
+    'codex',
+    'copilot',
+    'grok',
+    'antigravity',
+    'gemini',
+    'pi',
+    'opencode',
+    'cursor',
+  ]) {
+    assert.match(installMd, new RegExp(`\\b${harnessId}\\b`, 'i'), `INSTALL.md must document harness ${harnessId}`);
+  }
+  assert.match(installMd, /Crew Registry/i, 'INSTALL.md must document Crew Registry');
+  assert.match(installMd, /registry\/personas\/headhoncho\.json/, 'INSTALL.md must document persona descriptor path');
+  assert.match(installMd, /presence\.jsonl/, 'INSTALL.md must document presence.jsonl path');
+
+  // 2. .github/workflows/ci.yml exists, enforces read-only contents: read, and runs npm test
+  const ciPath = path.join(REPO_ROOT, '.github', 'workflows', 'ci.yml');
+  assert.equal(fs.existsSync(ciPath), true, '.github/workflows/ci.yml must exist');
+  const ciYml = fs.readFileSync(ciPath, 'utf8');
+  assert.match(ciYml, /permissions:\s*\n\s*contents:\s*read/, 'ci.yml must enforce read-only contents: read');
+  assert.equal(/write-all|contents:\s*write/i.test(ciYml), false, 'ci.yml must not request write permissions');
+  assert.match(ciYml, /\bnpm test\b/, 'ci.yml must run npm test');
+  assert.match(ciYml, /xml\.etree\.ElementTree/, 'ci.yml must validate SVG XML well-formedness');
+  assert.match(ciYml, /npm pack --dry-run/, 'ci.yml must verify npm pack --dry-run');
+
+  // 3. package.json defines tight "files" allowlist
+  const pkg = readJson('package.json');
+  assert.ok(Array.isArray(pkg.files) && pkg.files.length > 0, 'package.json must define a non-empty files allowlist');
+  for (const requiredEntry of ['lib/', 'INSTALL.md', 'assets/*.svg']) {
+    assert.ok(pkg.files.includes(requiredEntry), `package.json files allowlist must include ${requiredEntry}`);
+  }
+  const forbiddenAllowlistPatterns = [
+    /^test\/?$/i,
+    /\.png$/i,
+    /\.ico$/i,
+    /^scripts\/build-assets\.js$/,
+    /^\.headhoncho\.json$/,
+    /^\.neckbeard\.json$/,
+    /^\.maestro\/?$/,
+    /^\.crew\/flashmob\/?$/,
+    /^CLAUDE\.md$/,
+    /^rustygraphify-out\/?$/,
+    /^assets\/?$/,
+    /^scripts\/?$/,
+    /^\.crew\/?$/,
+    /^\.github\/?$/,
+  ];
+  for (const entry of pkg.files) {
+    for (const pat of forbiddenAllowlistPatterns) {
+      assert.equal(
+        pat.test(entry),
+        false,
+        `package.json files allowlist must not include broad/forbidden entry: ${entry}`
+      );
+    }
+  }
+
+  // 4. .gitignore hygiene: keeps /rustygraphify-out/, removes duplicate rustygraphify-out/, ignores flashmob & neckbeard
+  const gitignoreLines = fs
+    .readFileSync(path.join(REPO_ROOT, '.gitignore'), 'utf8')
+    .split(/\r?\n/)
+    .map((l) => l.trim())
+    .filter(Boolean);
+  assert.ok(gitignoreLines.includes('/rustygraphify-out/'), '.gitignore must keep /rustygraphify-out/');
+  assert.equal(gitignoreLines.includes('rustygraphify-out/'), false, '.gitignore must not duplicate bare rustygraphify-out/');
+  assert.ok(gitignoreLines.includes('.maestro/'), '.gitignore must keep .maestro/');
+  assert.ok(gitignoreLines.includes('.crew/flashmob/'), '.gitignore must ignore .crew/flashmob/');
+  assert.ok(gitignoreLines.includes('.neckbeard.json'), '.gitignore must ignore .neckbeard.json');
 });

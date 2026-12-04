@@ -1,6 +1,6 @@
 {
   "name": "headhoncho",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "private": true,
   "description": "Dual-mode executive governance for the Crew Universe: Acting CEO on Autopilot or Chief of Staff hands-on, enforcing Founder Charter rails, Chairman's Veto, and 60-second Delta-Only Board Briefs.",
   "license": "MIT",
@@ -8,6 +8,36 @@
   "engines": {
     "node": ">=18"
   },
+  "files": [
+    "AGENTS.md",
+    "README.md",
+    "INSTALL.md",
+    "SPEC.md",
+    "CREW_PROTOCOL.md",
+    "LICENSE",
+    "crew-persona.json",
+    "plugin.json",
+    "gemini-extension.json",
+    ".claude-plugin/",
+    ".codex-plugin/",
+    ".cursor-plugin/",
+    ".grok-plugin/",
+    ".github/plugin/",
+    ".github/copilot-instructions.md",
+    ".opencode/",
+    ".crew/sparks.example.yaml",
+    "pi-extension/",
+    "agents/",
+    "skills/",
+    "rules/",
+    "hooks/",
+    "lib/",
+    "scripts/install-all.js",
+    "scripts/antigravity-mode.js",
+    "scripts/codex-config.js",
+    "scripts/cursor-sync.js",
+    "assets/*.svg"
+  ],
   "pi": "./pi-extension/index.js",
   "bin": {
     "headhoncho-sync": "./scripts/install-all.js"

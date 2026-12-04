@@ -9,6 +9,11 @@ const os = require('os');
 const path = require('path');
 const { createHash } = require('crypto');
 const {
+  readRegularFileBounded,
+  writeAtomicNoFollow,
+  isPlainObject,
+} = require('../lib/fs-safe');
+const {
   CREW_PIPELINE_ORDER,
   CORE_PERSONA_PRIORITIES,
   CORE_PERSONA_IDS,
@@ -49,6 +54,8 @@ const POSTURES = ['autopilot', 'hands-on'];
 const DEFAULT_POSTURE = 'hands-on';
 
 const MAX_INPUT = 4 * 1024 * 1024;
+const MAX_CONFIG_BYTES = 1024 * 1024;
+const MAX_STATE_BYTES = 65536;
 
 function normalizeLevel(value) {
   const v = String(value || '').trim().toLowerCase();
@@ -150,8 +157,10 @@ function claudeDir(env = process.env) {
 
 function readAgentConfig(env = process.env) {
   try {
-    const parsed = JSON.parse(fs.readFileSync(agentConfigPath(env), 'utf8'));
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+    const parsed = JSON.parse(
+      readRegularFileBounded(agentConfigPath(env), MAX_CONFIG_BYTES, 'headhoncho agent config')
+    );
+    return isPlainObject(parsed) ? parsed : {};
   } catch {
     return {};
   }
@@ -182,11 +191,7 @@ function defaultMode(env = process.env) {
 }
 
 function atomicWriteFile(filePath, content, mode = 0o600) {
-  fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-  const suffix = `${process.pid}.${Date.now().toString(36)}.${Math.random().toString(36).slice(2, 8)}`;
-  const tmp = `${filePath}.${suffix}.tmp`;
-  fs.writeFileSync(tmp, content, { mode });
-  fs.renameSync(tmp, filePath);
+  writeAtomicNoFollow(filePath, content, 'headhoncho state file', mode);
 }
 
 function atomicWriteJson(filePath, obj, mode = 0o600) {
@@ -210,7 +215,7 @@ function readLevel(sessionId, env = process.env) {
   const file = statePath(sessionId, env);
   if (file) {
     try {
-      const v = normalizeLevel(fs.readFileSync(file, 'utf8'));
+      const v = normalizeLevel(readRegularFileBounded(file, MAX_STATE_BYTES, 'headhoncho session level'));
       if (v) return v;
     } catch {
       /* no per-session state yet */
@@ -245,13 +250,13 @@ function recordGuardBlock(sessionId, kind, cwd = process.cwd(), env = process.en
     const file = guardStatsPath(env);
     let data = { total: 0, byKind: {}, sessions: {}, projects: {} };
     try {
-      const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
-      if (parsed && typeof parsed === 'object') {
+      const parsed = JSON.parse(readRegularFileBounded(file, MAX_CONFIG_BYTES, 'guard-stats.json'));
+      if (isPlainObject(parsed)) {
         data = {
           total: Number(parsed.total) || 0,
-          byKind: parsed.byKind && typeof parsed.byKind === 'object' ? parsed.byKind : {},
-          sessions: parsed.sessions && typeof parsed.sessions === 'object' ? parsed.sessions : {},
-          projects: parsed.projects && typeof parsed.projects === 'object' ? parsed.projects : {},
+          byKind: isPlainObject(parsed.byKind) ? parsed.byKind : {},
+          sessions: isPlainObject(parsed.sessions) ? parsed.sessions : {},
+          projects: isPlainObject(parsed.projects) ? parsed.projects : {},
         };
       }
     } catch {
@@ -263,10 +268,10 @@ function recordGuardBlock(sessionId, kind, cwd = process.cwd(), env = process.en
     data.total += 1;
     data.byKind[safeKind] = (Number(data.byKind[safeKind]) || 0) + 1;
     data.sessions[sid] = (Number(data.sessions[sid]) || 0) + 1;
-    if (!data.projects[proj] || typeof data.projects[proj] !== 'object') {
+    if (!isPlainObject(data.projects[proj])) {
       data.projects[proj] = { blocks: 0, byKind: {} };
     }
-    if (!data.projects[proj].byKind || typeof data.projects[proj].byKind !== 'object') {
+    if (!isPlainObject(data.projects[proj].byKind)) {
       data.projects[proj].byKind = {};
     }
     data.projects[proj].blocks = (Number(data.projects[proj].blocks) || 0) + 1;
@@ -280,13 +285,15 @@ function recordGuardBlock(sessionId, kind, cwd = process.cwd(), env = process.en
 
 function readGuardStats(env = process.env) {
   try {
-    const parsed = JSON.parse(fs.readFileSync(guardStatsPath(env), 'utf8'));
-    if (parsed && typeof parsed === 'object') {
+    const parsed = JSON.parse(
+      readRegularFileBounded(guardStatsPath(env), MAX_CONFIG_BYTES, 'guard-stats.json')
+    );
+    if (isPlainObject(parsed)) {
       return {
         total: Number(parsed.total) || 0,
-        byKind: parsed.byKind && typeof parsed.byKind === 'object' ? parsed.byKind : {},
-        sessions: parsed.sessions && typeof parsed.sessions === 'object' ? parsed.sessions : {},
-        projects: parsed.projects && typeof parsed.projects === 'object' ? parsed.projects : {},
+        byKind: isPlainObject(parsed.byKind) ? parsed.byKind : {},
+        sessions: isPlainObject(parsed.sessions) ? parsed.sessions : {},
+        projects: isPlainObject(parsed.projects) ? parsed.projects : {},
       };
     }
   } catch {
@@ -352,7 +359,8 @@ function readInput(timeoutMs = 1000) {
       process.stdin.removeListener('end', onEnd);
       process.stdin.removeListener('error', onError);
       try {
-        resolve(JSON.parse(raw.replace(/^\uFEFF/, '') || '{}'));
+        const parsed = JSON.parse(raw.replace(/^\uFEFF/, '') || '{}');
+        resolve(isPlainObject(parsed) ? parsed : {});
       } catch {
         resolve({});
       }
@@ -401,7 +409,7 @@ function rules(level = DEFAULT_LEVEL, persona = DEFAULT_PERSONA, mode = DEFAULT_
 
   let body;
   try {
-    body = fs.readFileSync(SKILL, 'utf8').replace(/^---[\s\S]*?---\s*/, '');
+    body = readRegularFileBounded(SKILL, MAX_CONFIG_BYTES, 'SKILL.md').replace(/^---[\s\S]*?---\s*/, '');
   } catch {
     body =
       "Dual-mode executive governance for the Crew Universe: Acting CEO on Autopilot or Chief of Staff hands-on, enforcing Founder Charter rails, Chairman's Veto, and 60-second Delta-Only Board Briefs.";

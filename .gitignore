@@ -9,3 +9,6 @@ worktrees/
 /rustygraphify-out/
 coverage/
 tmp/
+.maestro/
+.crew/flashmob/
+.neckbeard.json
