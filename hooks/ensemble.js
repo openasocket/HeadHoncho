@@ -25,8 +25,15 @@
 //      and emits `[Crew Universe Ensemble Active: ...]` ONLY when `isEnsembleLeader === true`.
 
 const fs = require('fs');
-const os = require('os');
 const path = require('path');
+const {
+  readRegularFileBounded,
+  isPlainObject,
+  getHomeDir,
+  resolveCrewConfigDir,
+} = require('../lib/fs-safe');
+
+const MAX_SETTINGS_BYTES = 1024 * 1024;
 
 const SUPPORTED_ENSEMBLE_HARNESSES = [
   'claude',
@@ -106,22 +113,6 @@ const CREW_STORE_FILES = Object.freeze(
   }, {})
 );
 
-function getHomeDir(env = process.env) {
-  return (env && (env.HOME || env.USERPROFILE)) || os.homedir();
-}
-
-function resolveCrewConfigDir(env = process.env) {
-  const safeEnv = env || process.env;
-  if (safeEnv.CREW_CONFIG_DIR && String(safeEnv.CREW_CONFIG_DIR).trim()) {
-    return path.resolve(String(safeEnv.CREW_CONFIG_DIR).trim());
-  }
-  const configBase =
-    safeEnv.XDG_CONFIG_HOME && String(safeEnv.XDG_CONFIG_HOME).trim()
-      ? String(safeEnv.XDG_CONFIG_HOME).trim()
-      : path.join(getHomeDir(safeEnv), '.config');
-  return path.join(configBase, 'crew');
-}
-
 function getPersonaRegistryDir(env = process.env) {
   return path.join(resolveCrewConfigDir(env), 'registry', 'personas');
 }
@@ -151,42 +142,12 @@ function comparePeerDescriptors(a, b) {
 }
 
 function readDescriptorFileSafe(filePath) {
-  let lst;
   try {
-    lst = fs.lstatSync(filePath);
-  } catch {
-    return null;
-  }
-  if (lst.isSymbolicLink() || !lst.isFile()) return null;
-  if (lst.size <= 0 || lst.size > MAX_DESCRIPTOR_BYTES) return null;
-
-  const noFollowFlag =
-    fs.constants && typeof fs.constants.O_NOFOLLOW === 'number' ? fs.constants.O_NOFOLLOW : 0;
-  let fd = null;
-  try {
-    fd = fs.openSync(filePath, fs.constants.O_RDONLY | noFollowFlag);
-    const fst = fs.fstatSync(fd);
-    if (!fst.isFile() || fst.size <= 0 || fst.size > MAX_DESCRIPTOR_BYTES) return null;
-    const buf = Buffer.alloc(fst.size);
-    let offset = 0;
-    while (offset < fst.size) {
-      const readBytes = fs.readSync(fd, buf, offset, fst.size - offset, offset);
-      if (readBytes <= 0) break;
-      offset += readBytes;
-    }
-    const text = buf.subarray(0, offset).toString('utf8');
-    if (Buffer.byteLength(text, 'utf8') > MAX_DESCRIPTOR_BYTES) return null;
+    const text = readRegularFileBounded(filePath, MAX_DESCRIPTOR_BYTES, 'persona descriptor');
+    if (!text || Buffer.byteLength(text, 'utf8') > MAX_DESCRIPTOR_BYTES) return null;
     return text;
   } catch {
     return null;
-  } finally {
-    if (fd !== null) {
-      try {
-        fs.closeSync(fd);
-      } catch {
-        /* ignore close error */
-      }
-    }
   }
 }
 
@@ -424,8 +385,10 @@ function detectCrewEnsemble(selfId, cwd = process.cwd(), env = process.env) {
     const claudeSettingsPath = path.join(claudeRoot, 'settings.json');
     if (safeExists(claudeSettingsPath)) {
       try {
-        const parsed = JSON.parse(fs.readFileSync(claudeSettingsPath, 'utf8'));
-        if (parsed && parsed.enabledPlugins && typeof parsed.enabledPlugins === 'object') {
+        const parsed = JSON.parse(
+          readRegularFileBounded(claudeSettingsPath, MAX_SETTINGS_BYTES, 'Claude settings.json')
+        );
+        if (isPlainObject(parsed) && isPlainObject(parsed.enabledPlugins)) {
           claudeEnabled = parsed.enabledPlugins;
         }
       } catch {

@@ -1,0 +1,76 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Node ${{ matrix.node-version }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        node-version: ['18', '20', '22']
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js ${{ matrix.node-version }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ matrix.node-version }}
+
+      - name: Run test suite
+        run: npm test
+
+      - name: Validate SVG XML well-formedness
+        run: |
+          python3 -c '
+          import glob, sys, xml.etree.ElementTree as ET
+          files = sorted(glob.glob("assets/*.svg"))
+          if not files:
+              sys.exit("No assets/*.svg files found")
+          for path in files:
+              ET.parse(path)
+          print(f"Validated {len(files)} SVG files")
+          '
+
+      - name: Verify npm pack dry-run
+        run: |
+          npm pack --dry-run
+          node -e '
+          const { execFileSync } = require("node:child_process");
+          const out = execFileSync("npm", ["pack", "--dry-run", "--json"], { encoding: "utf8" });
+          const parsed = JSON.parse(out);
+          const files = (parsed[0] && parsed[0].files ? parsed[0].files : []).map((f) => f.path);
+          const forbidden = files.filter((p) =>
+            /\.(?:png|ico)$/i.test(p) ||
+            p.startsWith("test/") ||
+            p === "scripts/build-assets.js" ||
+            p === ".headhoncho.json" ||
+            p === ".neckbeard.json" ||
+            p === "CLAUDE.md" ||
+            p.startsWith(".maestro/") ||
+            p.startsWith(".crew/flashmob/") ||
+            p.startsWith("rustygraphify-out/")
+          );
+          if (forbidden.length > 0) {
+            console.error("Forbidden files in npm pack:", forbidden);
+            process.exit(1);
+          }
+          console.log(`npm pack --dry-run verified (${files.length} files, 0 forbidden)`);
+          '

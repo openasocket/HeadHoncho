@@ -5,15 +5,26 @@
  *
  * Antigravity CLI >= 1.5.17 applies a 4x quota multiplier to custom plugin agents
  * (`agents/*.md` and `define_subagent`). Default `'skills'` mode relocates plugin
- * `agents/` -> `agents.disabled/` and maintains a fenced 1x delegation rule in
- * `~/.gemini/GEMINI.md`; `'agents'` mode cleanly restores `agents/` and removes
- * only that fenced block.
+ * `agents/` -> `agents.disabled/`, strips the dangling `"agents"` pointer from
+ * `plugin.json` and `.cursor-plugin/plugin.json`, and maintains a fenced 1x delegation
+ * rule in `~/.gemini/GEMINI.md`; `'agents'` mode cleanly restores `agents/`, restores
+ * `"agents": "./agents"`, and removes only that fenced block.
  *
  * Zero external dependencies. Antigravity-only.
  */
 
 const fs = require('fs');
 const path = require('path');
+const {
+  assertNoAncestorSymlinks,
+  assertNoSymlinksInTree,
+  readRegularFileBounded,
+  writeAtomicNoFollow,
+  isPlainObject,
+} = require('../lib/fs-safe');
+
+const MAX_MANIFEST_BYTES = 256 * 1024;
+const MAX_GEMINI_MD_BYTES = 1024 * 1024;
 
 const SKILLS_ALIASES = new Set(['skills', 'skill', '1x', 'off', 'disabled', 'false', '0']);
 const AGENTS_ALIASES = new Set(['agents', 'agent', 'custom', '4x', 'on', 'enabled', 'true', '1']);
@@ -83,6 +94,34 @@ function resolveAntigravityMode(options = {}, env = process.env) {
   return 'skills';
 }
 
+function syncPluginManifestAgentsField(manifestPath, label, includeAgents) {
+  assertNoAncestorSymlinks(manifestPath, label);
+  const st = lstatSafe(manifestPath, label, 'file');
+  if (!st) return false;
+
+  const raw = readRegularFileBounded(manifestPath, MAX_MANIFEST_BYTES, label);
+  let parsed;
+  try {
+    parsed = JSON.parse(raw);
+  } catch (err) {
+    throw new Error(`Invalid JSON in ${label} (${manifestPath}): ${err.message}`);
+  }
+  if (!isPlainObject(parsed)) {
+    throw new Error(`Invalid ${label}: root must be a JSON object (${manifestPath})`);
+  }
+
+  if (includeAgents) {
+    if (parsed.agents === './agents') return false;
+    parsed.agents = './agents';
+  } else {
+    if (!Object.prototype.hasOwnProperty.call(parsed, 'agents')) return false;
+    delete parsed.agents;
+  }
+
+  writeAtomicNoFollow(manifestPath, JSON.stringify(parsed, null, 2) + '\n', label, 0o644);
+  return true;
+}
+
 function applyAntigravityPluginMode(pluginDir, mode = 'skills') {
   const resolvedMode = normalizeAntigravityMode(mode, 'mode');
   if (typeof pluginDir !== 'string' || !pluginDir.trim()) {
@@ -92,10 +131,8 @@ function applyAntigravityPluginMode(pluginDir, mode = 'skills') {
   const agentsDir = path.join(pluginDir, 'agents');
   const disabledDir = path.join(pluginDir, 'agents.disabled');
 
+  assertNoAncestorSymlinks(pluginDir, 'Antigravity plugin directory');
   const pluginSt = lstatSafe(pluginDir, 'Antigravity plugin directory', 'dir');
-  const agentsSt = lstatSafe(agentsDir, 'Antigravity agents directory', 'dir');
-  const disabledSt = lstatSafe(disabledDir, 'Antigravity agents.disabled directory', 'dir');
-
   if (!pluginSt) {
     return {
       mode: resolvedMode,
@@ -104,6 +141,15 @@ function applyAntigravityPluginMode(pluginDir, mode = 'skills') {
       agentsDir,
       disabledDir,
     };
+  }
+
+  const agentsSt = lstatSafe(agentsDir, 'Antigravity agents directory', 'dir');
+  const disabledSt = lstatSafe(disabledDir, 'Antigravity agents.disabled directory', 'dir');
+  if (agentsSt) {
+    assertNoSymlinksInTree(agentsDir, 'Antigravity agents directory');
+  }
+  if (disabledSt) {
+    assertNoSymlinksInTree(disabledDir, 'Antigravity agents.disabled directory');
   }
 
   let changed = false;
@@ -117,14 +163,37 @@ function applyAntigravityPluginMode(pluginDir, mode = 'skills') {
       fs.rmSync(agentsDir, { recursive: true, force: true });
       changed = true;
     }
-  } else if (disabledSt) {
-    fs.cpSync(disabledDir, agentsDir, {
-      recursive: true,
-      force: true,
-      dereference: false,
-    });
-    fs.rmSync(disabledDir, { recursive: true, force: true });
-    changed = true;
+    const manifestTargets = [
+      [path.join(pluginDir, 'plugin.json'), 'Antigravity plugin.json'],
+      [path.join(pluginDir, '.cursor-plugin', 'plugin.json'), 'Antigravity .cursor-plugin/plugin.json'],
+    ];
+    for (const [manifestPath, label] of manifestTargets) {
+      if (syncPluginManifestAgentsField(manifestPath, label, false)) {
+        changed = true;
+      }
+    }
+  } else {
+    if (disabledSt) {
+      fs.cpSync(disabledDir, agentsDir, {
+        recursive: true,
+        force: true,
+        dereference: false,
+      });
+      fs.rmSync(disabledDir, { recursive: true, force: true });
+      changed = true;
+    }
+    const agentsExistsNow = Boolean(lstatSafe(agentsDir, 'Antigravity agents directory', 'dir'));
+    if (agentsExistsNow) {
+      const manifestTargets = [
+        [path.join(pluginDir, 'plugin.json'), 'Antigravity plugin.json'],
+        [path.join(pluginDir, '.cursor-plugin', 'plugin.json'), 'Antigravity .cursor-plugin/plugin.json'],
+      ];
+      for (const [manifestPath, label] of manifestTargets) {
+        if (syncPluginManifestAgentsField(manifestPath, label, true)) {
+          changed = true;
+        }
+      }
+    }
   }
 
   return {
@@ -159,22 +228,8 @@ function stripFencedBlock(content) {
   return '';
 }
 
-function writeAtomicUtf8(targetPath, content) {
-  const dir = path.dirname(targetPath);
-  const base = path.basename(targetPath);
-  const suffix = `${process.pid}.${Date.now().toString(36)}.${Math.random().toString(36).slice(2, 8)}`;
-  const tmpPath = path.join(dir, `.${base}.${suffix}.tmp`);
-  try {
-    fs.writeFileSync(tmpPath, content, { encoding: 'utf8', mode: 0o600 });
-    fs.renameSync(tmpPath, targetPath);
-  } catch (err) {
-    try {
-      fs.rmSync(tmpPath, { force: true });
-    } catch {
-      /* ignore cleanup error */
-    }
-    throw err;
-  }
+function writeAtomicUtf8(targetPath, content, label = 'GEMINI.md') {
+  writeAtomicNoFollow(targetPath, content, label, 0o600);
 }
 
 function syncAntigravityGlobalRule(home, mode = 'skills') {
@@ -186,10 +241,12 @@ function syncAntigravityGlobalRule(home, mode = 'skills') {
   const geminiDir = path.join(home, '.gemini');
   const geminiMdPath = path.join(geminiDir, 'GEMINI.md');
 
+  assertNoAncestorSymlinks(geminiDir, '.gemini directory');
   lstatSafe(geminiDir, '.gemini directory', 'dir');
+  assertNoAncestorSymlinks(geminiMdPath, 'GEMINI.md');
   const mdSt = lstatSafe(geminiMdPath, 'GEMINI.md', 'file');
 
-  const existing = mdSt ? fs.readFileSync(geminiMdPath, 'utf8') : '';
+  const existing = mdSt ? readRegularFileBounded(geminiMdPath, MAX_GEMINI_MD_BYTES, 'GEMINI.md') : '';
   const stripped = stripFencedBlock(existing);
 
   let next;
@@ -216,7 +273,7 @@ function syncAntigravityGlobalRule(home, mode = 'skills') {
   }
 
   fs.mkdirSync(geminiDir, { recursive: true, mode: 0o700 });
-  writeAtomicUtf8(geminiMdPath, next);
+  writeAtomicUtf8(geminiMdPath, next, 'GEMINI.md');
 
   return {
     mode: resolvedMode,

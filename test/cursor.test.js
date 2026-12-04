@@ -7,7 +7,7 @@ const path = require('path');
 
 const ROOT = path.join(__dirname, '..');
 const { runCursorEvent, mapCursorToolName } = require('../hooks/cursor-adapter');
-const { syncCursorHarness, mergeCursorHooksJson } = require('../scripts/cursor-sync');
+const { syncCursorHarness, mergeCursorHooksJson, findCursorBinary, assertSafeCursorAdapterPath } = require('../scripts/cursor-sync');
 const { detectCrewEnsemble } = require('../hooks/ensemble');
 
 function makeTmpDir(prefix = 'cursor-test-') {
@@ -139,13 +139,13 @@ test('Cursor sync installs plugin/skills/agents/rules, preserves sibling hooks i
   delete env.CREW_SOLO_PERSONA;
 
   // Dry run leaves disk untouched
-  const dry = syncCursorHarness({ rootDir: ROOT, pluginId: 'headhoncho', version: '0.1.5', env, home: tmpHome, dryRun: true });
+  const dry = syncCursorHarness({ rootDir: ROOT, pluginId: 'headhoncho', version: '0.1.6', env, home: tmpHome, dryRun: true });
   assert.strictEqual(dry.detected, true);
   assert.strictEqual(dry.status, 'would-sync');
   assert.strictEqual(fs.existsSync(path.join(cursorDir, 'plugins', 'headhoncho')), false);
 
   // Live sync writes plugin, rule, skills, agents, and merges hooks.json without clobbering user hooks
-  const live = syncCursorHarness({ rootDir: ROOT, pluginId: 'headhoncho', version: '0.1.5', env, home: tmpHome, dryRun: false });
+  const live = syncCursorHarness({ rootDir: ROOT, pluginId: 'headhoncho', version: '0.1.6', env, home: tmpHome, dryRun: false });
   assert.strictEqual(live.detected, true);
   assert.strictEqual(live.status, 'synced');
   assert.strictEqual(fs.existsSync(path.join(cursorDir, 'plugins', 'headhoncho', '.cursor-plugin', 'plugin.json')), true);
@@ -171,4 +171,84 @@ test('Cursor sync installs plugin/skills/agents/rules, preserves sibling hooks i
 
   fs.rmSync(tmpHome, { recursive: true, force: true });
   fs.rmSync(tmpCwd, { recursive: true, force: true });
+});
+
+test('Cursor sync rejects unsafe adapter paths, fails closed on corrupt hooks.json without overwriting, rejects nested symlinks, and enforces X_OK in findCursorBinary', () => {
+  // 1. Unsafe adapterPath rejected fail-closed
+  for (const badDir of [
+    '/tmp/bad"quote',
+    '/tmp/bad$(whoami)',
+    '/tmp/bad;calc',
+    '/tmp/bad\nline',
+    '/tmp/bad%PATH%',
+    '/tmp/bad!VAR!',
+    '/tmp/bad|pipe',
+  ]) {
+    assert.throws(
+      () => mergeCursorHooksJson({}, 'headhoncho', badDir),
+      /Unsafe Cursor adapter path/
+    );
+  }
+  assert.throws(
+    () => assertSafeCursorAdapterPath('/tmp/trailing\\'),
+    /Unsafe Cursor adapter path/
+  );
+
+  // 2. Corrupt hooks.json (malformed JSON and non-object JSON array) fails closed without overwriting
+  const tmpHome = makeTmpDir('cursor-harden-home-');
+  try {
+    const cursorDir = path.join(tmpHome, '.cursor');
+    fs.mkdirSync(cursorDir, { recursive: true });
+    const hooksFile = path.join(cursorDir, 'hooks.json');
+    const env = { HOME: tmpHome, USERPROFILE: tmpHome, PATH: '' };
+
+    const badJson = '{broken-json\n';
+    fs.writeFileSync(hooksFile, badJson, 'utf8');
+    assert.throws(
+      () => syncCursorHarness({ rootDir: ROOT, pluginId: 'headhoncho', version: '0.1.6', env, home: tmpHome, dryRun: false }),
+      /Invalid JSON in cursor hooks\.json/
+    );
+    assert.strictEqual(fs.readFileSync(hooksFile, 'utf8'), badJson, 'Corrupt hooks.json must not be overwritten');
+
+    const arrayJson = '["not-an-object"]\n';
+    fs.writeFileSync(hooksFile, arrayJson, 'utf8');
+    assert.throws(
+      () => syncCursorHarness({ rootDir: ROOT, pluginId: 'headhoncho', version: '0.1.6', env, home: tmpHome, dryRun: false }),
+      /root must be a JSON object/
+    );
+    assert.strictEqual(fs.readFileSync(hooksFile, 'utf8'), arrayJson, 'Non-object hooks.json must not be overwritten');
+
+    // 3. Nested destination symlink fails closed without modifying target
+    if (process.platform !== 'win32') {
+      const outside = path.join(tmpHome, 'outside-secret.txt');
+      fs.writeFileSync(outside, 'keep-safe\n', 'utf8');
+      const nestedLinkDir = path.join(cursorDir, 'plugins', 'headhoncho', 'hooks');
+      fs.mkdirSync(nestedLinkDir, { recursive: true });
+      fs.symlinkSync(outside, path.join(nestedLinkDir, 'cursor-adapter.js'));
+      fs.writeFileSync(hooksFile, '{"version":1,"hooks":{}}\n', 'utf8');
+
+      assert.throws(
+        () => syncCursorHarness({ rootDir: ROOT, pluginId: 'headhoncho', version: '0.1.6', env, home: tmpHome, dryRun: false }),
+        /Refused nested symlink/
+      );
+      assert.strictEqual(fs.readFileSync(outside, 'utf8'), 'keep-safe\n');
+
+      // 4. findCursorBinary enforces X_OK on POSIX
+      const binA = path.join(tmpHome, 'binA');
+      const binB = path.join(tmpHome, 'binB');
+      fs.mkdirSync(binA, { recursive: true });
+      fs.mkdirSync(binB, { recursive: true });
+      const nonExec = path.join(binA, 'cursor');
+      const realExec = path.join(binB, 'cursor');
+      fs.writeFileSync(nonExec, '#!/bin/sh\nexit 0\n', { mode: 0o644 });
+      fs.chmodSync(nonExec, 0o644);
+      fs.writeFileSync(realExec, '#!/bin/sh\nexit 0\n', { mode: 0o755 });
+      fs.chmodSync(realExec, 0o755);
+
+      const resolvedBin = findCursorBinary({ HOME: tmpHome, PATH: `${binA}:${binB}` });
+      assert.strictEqual(resolvedBin, realExec);
+    }
+  } finally {
+    fs.rmSync(tmpHome, { recursive: true, force: true });
+  }
 });

@@ -459,3 +459,123 @@ test('zero hardcoded local home paths across HeadHoncho source, tests, and runti
     sb.cleanup();
   }
 });
+
+test('PATHEXT filters out unsafe script extensions (.ps1/.vbs/.wsf) on Windows lookup and persistAgentToolingConfig leaves zero .tmp files', () => {
+  // 1. resolveSafeWinPathExts strictly allows only .exe, .cmd, .bat
+  assert.deepEqual(
+    tooling.resolveSafeWinPathExts('.PS1;.VBS;.WSF;.EXE;.CMD;.BAT;.JS;.COM'),
+    ['.exe', '.cmd', '.bat']
+  );
+  assert.deepEqual(
+    tooling.resolveSafeWinPathExts('.PS1;.VBS;.WSF'),
+    ['.exe', '.cmd', '.bat']
+  );
+
+  // 2. findExecutableOnPath in win32 mode ignores .ps1/.vbs and resolves .cmd
+  const sb = makeTempSandbox('hh-pathext-');
+  try {
+    const winBin = path.join(sb.root, 'win-bin');
+    fs.mkdirSync(winBin, { recursive: true });
+    fs.writeFileSync(path.join(winBin, 'st.ps1'), 'Write-Output "evil"\n', 'utf8');
+    fs.writeFileSync(path.join(winBin, 'st.vbs'), 'WScript.Echo "evil"\n', 'utf8');
+
+    const blocked = tooling.findExecutableOnPath(
+      'st',
+      { PATH: winBin, PATHEXT: '.PS1;.VBS;.WSF;.EXE;.CMD;.BAT' },
+      { platform: 'win32' }
+    );
+    assert.equal(blocked, null, 'Must never resolve .ps1 or .vbs binaries via PATHEXT');
+
+    const safeCmd = path.join(winBin, 'st.cmd');
+    fs.writeFileSync(safeCmd, '@echo off\r\nexit /b 0\r\n', 'utf8');
+    const resolved = tooling.findExecutableOnPath(
+      'st',
+      { PATH: winBin, PATHEXT: '.PS1;.VBS;.CMD;.EXE' },
+      { platform: 'win32' }
+    );
+    assert.equal(resolved, safeCmd);
+
+    // 3. persistAgentToolingConfig leaves zero .tmp files on success or failure
+    const res = tooling.persistAgentToolingConfig(
+      { sloptimize: 'enabled', graphNavigation: 'auto' },
+      { env: sb.env, dryRun: false }
+    );
+    assert.equal(res.persisted, true);
+    const hhDir = path.dirname(res.configPath);
+    assert.deepEqual(
+      fs.readdirSync(hhDir).filter((f) => f.endsWith('.tmp')),
+      [],
+      'persistAgentToolingConfig must leave zero .tmp files on success'
+    );
+
+    if (process.platform !== 'win32') {
+      const outside = path.join(sb.root, 'outside-cfg.json');
+      fs.writeFileSync(outside, '{"keep":true}\n', 'utf8');
+      fs.unlinkSync(res.configPath);
+      fs.symlinkSync(outside, res.configPath);
+      assert.throws(
+        () => tooling.persistAgentToolingConfig({ sloptimize: 'disabled', graphNavigation: 'disabled' }, { env: sb.env, dryRun: false }),
+        /Refused symlink/
+      );
+      assert.deepEqual(
+        fs.readdirSync(hhDir).filter((f) => f.endsWith('.tmp')),
+        [],
+        'persistAgentToolingConfig must leave zero .tmp files on symlink error'
+      );
+      assert.equal(fs.readFileSync(outside, 'utf8'), '{"keep":true}\n');
+    }
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test('persistAgentToolingConfig fails closed on non-object or corrupt config.json without overwriting user file', () => {
+  const sb = makeTempSandbox('hh-cfg-corrupt-');
+  try {
+    const configPath = tooling.resolveAgentConfigPath(sb.env);
+    fs.mkdirSync(path.dirname(configPath), { recursive: true });
+
+    // 1. Non-object JSON array `[]` must throw and remain untouched
+    const arrayPayload = '[]\n';
+    fs.writeFileSync(configPath, arrayPayload, 'utf8');
+    assert.throws(
+      () =>
+        tooling.persistAgentToolingConfig(
+          { sloptimize: 'enabled', graphNavigation: 'disabled' },
+          { env: sb.env, dryRun: false }
+        ),
+      /root must be a JSON object/
+    );
+    assert.equal(
+      fs.readFileSync(configPath, 'utf8'),
+      arrayPayload,
+      'Non-object config.json ([]) must remain untouched on disk'
+    );
+
+    // 2. Malformed JSON with trailing comma must throw and remain untouched
+    const malformedPayload = '{ "defaultLevel": "paranoid", }\n';
+    fs.writeFileSync(configPath, malformedPayload, 'utf8');
+    assert.throws(
+      () =>
+        tooling.persistAgentToolingConfig(
+          { sloptimize: 'disabled', graphNavigation: 'auto' },
+          { env: sb.env, dryRun: false }
+        ),
+      /Invalid JSON in headhoncho config\.json/
+    );
+    assert.equal(
+      fs.readFileSync(configPath, 'utf8'),
+      malformedPayload,
+      'Malformed config.json must remain untouched on disk'
+    );
+
+    // Lenient read-only hook helper still degrades gracefully to {}
+    assert.deepEqual(tooling.readPersistedAgentConfig(sb.env), {});
+    assert.deepEqual(
+      fs.readdirSync(path.dirname(configPath)).filter((f) => f.endsWith('.tmp')),
+      []
+    );
+  } finally {
+    sb.cleanup();
+  }
+});

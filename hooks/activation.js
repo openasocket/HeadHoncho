@@ -19,6 +19,13 @@ const fs = require('fs');
 const os = require('os');
 const path = require('path');
 const { createHash } = require('crypto');
+const {
+  readRegularFileBounded,
+  writeAtomicNoFollow,
+  isPlainObject,
+} = require('../lib/fs-safe');
+
+const MAX_ACTIVATION_STATE_BYTES = 65536;
 
 const VALID_LEVELS = new Set(['lite', 'full', 'paranoid']);
 
@@ -99,19 +106,16 @@ function crewSessionStateDir(env = process.env) {
 
 function atomicWriteJson(filePath, data) {
   try {
-    fs.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
-    const suffix = `${process.pid}.${Date.now().toString(36)}.${Math.random().toString(36).slice(2, 8)}`;
-    const tmp = `${filePath}.${suffix}.tmp`;
-    fs.writeFileSync(tmp, JSON.stringify(data), { mode: 0o600 });
-    fs.renameSync(tmp, filePath);
+    writeAtomicNoFollow(filePath, JSON.stringify(data), 'activation state', 0o600);
   } catch { /* best-effort */ }
 }
 
 function readJsonSafe(filePath) {
   try {
     if (!filePath || !fs.existsSync(filePath)) return null;
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    return parsed && typeof parsed === 'object' ? parsed : null;
+    const raw = readRegularFileBounded(filePath, MAX_ACTIVATION_STATE_BYTES, 'activation state');
+    const parsed = JSON.parse(raw);
+    return isPlainObject(parsed) ? parsed : null;
   } catch {
     return null;
   }
@@ -487,8 +491,7 @@ function isHydrated(personaId, sessionId, stateDirPath) {
 function markHydrated(personaId, sessionId, stateDirPath) {
   if (!stateDirPath) return;
   try {
-    fs.mkdirSync(stateDirPath, { recursive: true, mode: 0o700 });
-    fs.writeFileSync(hydrationMarker(stateDirPath, personaId, sessionId), '1', { mode: 0o600 });
+    writeAtomicNoFollow(hydrationMarker(stateDirPath, personaId, sessionId), '1', 'hydration marker', 0o600);
   } catch { /* best-effort */ }
 }
 

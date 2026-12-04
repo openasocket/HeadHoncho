@@ -4,27 +4,27 @@
 // Zero external dependencies, zero subprocesses, zero network calls.
 
 const fs = require('fs');
-const os = require('os');
 const path = require('path');
+const {
+  assertNotSymlinkIfExists,
+  assertNoAncestorSymlinks,
+  readRegularFileBounded,
+  writeAtomicNoFollow,
+  isPlainObject,
+  resolveCrewConfigDir,
+} = require('../lib/fs-safe');
 
 const VALID_TOOLING_MODES = new Set(['auto', 'enabled', 'disabled']);
 const DEFAULT_TOOLING_MODE = 'auto';
 const MAX_CONFIG_BYTES = 65536;
+const SAFE_WIN_PATHEXT = new Set(['.exe', '.cmd', '.bat']);
 
-function getHomeDir(env = process.env) {
-  return (env && (env.HOME || env.USERPROFILE)) || os.homedir();
-}
-
-function resolveCrewConfigDir(env = process.env) {
-  const safeEnv = env || process.env;
-  if (safeEnv.CREW_CONFIG_DIR && String(safeEnv.CREW_CONFIG_DIR).trim()) {
-    return path.resolve(String(safeEnv.CREW_CONFIG_DIR).trim());
-  }
-  const configBase =
-    safeEnv.XDG_CONFIG_HOME && String(safeEnv.XDG_CONFIG_HOME).trim()
-      ? String(safeEnv.XDG_CONFIG_HOME).trim()
-      : path.join(getHomeDir(safeEnv), '.config');
-  return path.join(configBase, 'crew');
+function resolveSafeWinPathExts(rawPathext) {
+  const parts = String(rawPathext || '.exe;.cmd;.bat')
+    .split(';')
+    .map((e) => e.trim().toLowerCase())
+    .filter((e) => SAFE_WIN_PATHEXT.has(e));
+  return parts.length > 0 ? [...new Set(parts)] : ['.exe', '.cmd', '.bat'];
 }
 
 function resolveAgentConfigPath(env = process.env) {
@@ -33,19 +33,6 @@ function resolveAgentConfigPath(env = process.env) {
 
 function resolveCrewRegistryPath(env = process.env) {
   return path.join(resolveCrewConfigDir(env), 'registry.json');
-}
-
-function assertNotSymlinkIfExists(targetPath, label = 'path') {
-  let st;
-  try {
-    st = fs.lstatSync(targetPath);
-  } catch (err) {
-    if (err && err.code === 'ENOENT') return;
-    throw err;
-  }
-  if (st.isSymbolicLink()) {
-    throw new Error(`Refused symlink ${label}: ${targetPath}`);
-  }
 }
 
 function normalizeToolingMode(raw, flagName = 'tooling mode', opts = {}) {
@@ -98,6 +85,7 @@ function resolveSafePromptPath(candidate) {
   if (!trimmed || /[\0\r\n]/.test(trimmed)) return null;
   const resolved = path.resolve(trimmed);
   try {
+    assertNoAncestorSymlinks(resolved, 'prompt path');
     const st = fs.lstatSync(resolved);
     if (st.isSymbolicLink() || !st.isFile()) return null;
     return resolved;
@@ -108,12 +96,10 @@ function resolveSafePromptPath(candidate) {
 
 function readJsonFileBounded(filePath) {
   try {
-    const st = fs.lstatSync(filePath);
-    if (st.isSymbolicLink() || !st.isFile() || st.size <= 0 || st.size > MAX_CONFIG_BYTES) {
-      return null;
-    }
-    const parsed = JSON.parse(fs.readFileSync(filePath, 'utf8'));
-    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : null;
+    const raw = readRegularFileBounded(filePath, MAX_CONFIG_BYTES, 'tooling config');
+    if (!raw) return null;
+    const parsed = JSON.parse(raw);
+    return isPlainObject(parsed) ? parsed : null;
   } catch {
     return null;
   }
@@ -297,14 +283,27 @@ function persistAgentToolingConfig(tooling, opts = {}) {
     };
   }
 
+  assertNoAncestorSymlinks(configPath, 'headhoncho config.json');
   assertNotSymlinkIfExists(crewDir, 'CREW_CONFIG_DIR');
   assertNotSymlinkIfExists(agentsDir, 'agents directory');
   assertNotSymlinkIfExists(hhDir, 'headhoncho agent directory');
-  assertNotSymlinkIfExists(configPath, 'headhoncho config.json');
+  const cfgStat = assertNotSymlinkIfExists(configPath, 'headhoncho config.json');
 
-  fs.mkdirSync(hhDir, { recursive: true, mode: 0o700 });
+  let existing = {};
+  if (cfgStat) {
+    const raw = readRegularFileBounded(configPath, MAX_CONFIG_BYTES, 'headhoncho config.json');
+    let parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (err) {
+      throw new Error(`Invalid JSON in headhoncho config.json (${configPath}): ${err.message}`);
+    }
+    if (!isPlainObject(parsed)) {
+      throw new Error(`Invalid headhoncho config.json: root must be a JSON object (${configPath})`);
+    }
+    existing = parsed;
+  }
 
-  const existing = readPersistedAgentConfig(env);
   const next = {
     ...existing,
     toolingIntegration: {
@@ -318,10 +317,7 @@ function persistAgentToolingConfig(tooling, opts = {}) {
     },
   };
 
-  const suffix = `${process.pid}.${Date.now().toString(36)}.${Math.random().toString(36).slice(2, 8)}`;
-  const tmpPath = path.join(hhDir, `.config.${suffix}.tmp`);
-  fs.writeFileSync(tmpPath, JSON.stringify(next, null, 2) + '\n', { encoding: 'utf8', mode: 0o600 });
-  fs.renameSync(tmpPath, configPath);
+  writeAtomicNoFollow(configPath, JSON.stringify(next, null, 2) + '\n', 'headhoncho config.json', 0o600);
 
   return {
     persisted: true,
@@ -332,16 +328,16 @@ function persistAgentToolingConfig(tooling, opts = {}) {
   };
 }
 
-function findExecutableOnPath(binName, env = process.env) {
+function findExecutableOnPath(binName, env = process.env, opts = {}) {
   if (typeof binName !== 'string' || !binName || /[\\/\0]/.test(binName)) return null;
   const safeEnv = env || process.env;
   const pathEnv = safeEnv.PATH || safeEnv.Path || '';
   if (!pathEnv) return null;
-  const dirs = String(pathEnv).split(path.delimiter).filter(Boolean);
-  const exts =
-    process.platform === 'win32'
-      ? (safeEnv.PATHEXT || '.EXE;.CMD;.BAT;.COM').split(';').filter(Boolean)
-      : [''];
+  const platform = (opts && opts.platform) || process.platform;
+  const isWin = platform === 'win32';
+  const pathSep = isWin ? ';' : path.delimiter;
+  const dirs = String(pathEnv).split(pathSep).filter(Boolean);
+  const exts = isWin ? resolveSafeWinPathExts(safeEnv.PATHEXT) : [''];
 
   for (const dir of dirs) {
     for (const ext of exts) {
@@ -349,7 +345,7 @@ function findExecutableOnPath(binName, env = process.env) {
       try {
         const st = fs.statSync(candidate);
         if (!st.isFile()) continue;
-        if (process.platform !== 'win32') {
+        if (!isWin) {
           fs.accessSync(candidate, fs.constants.X_OK);
         }
         return candidate;
@@ -473,6 +469,8 @@ function formatRuntimeToolingDirective(cwd = process.cwd(), env = process.env) {
 module.exports = {
   VALID_TOOLING_MODES,
   DEFAULT_TOOLING_MODE,
+  SAFE_WIN_PATHEXT,
+  resolveSafeWinPathExts,
   resolveCrewConfigDir,
   resolveAgentConfigPath,
   resolveCrewRegistryPath,

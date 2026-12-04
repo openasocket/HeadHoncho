@@ -2,7 +2,7 @@
   "schemaVersion": 1,
   "id": "headhoncho",
   "handle": "HeadHoncho",
-  "version": "0.1.5",
+  "version": "0.1.6",
   "kind": "universal",
   "squad": "governance",
   "pipelinePriority": 10,
@@ -34,5 +34,21 @@
   ],
   "memoryNamespace": "memory/agents/headhoncho",
   "enclaveAware": true,
-  "installerScript": "scripts/install-all.js"
+  "installerScript": "scripts/install-all.js",
+  "installerTargets": {
+    "schemaVersion": 1,
+    "flag": "--harness",
+    "format": "csv",
+    "harnesses": [
+      "claude",
+      "codex",
+      "copilot",
+      "grok",
+      "antigravity",
+      "gemini",
+      "pi",
+      "opencode",
+      "cursor"
+    ]
+  }
 }
