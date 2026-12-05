@@ -32,6 +32,7 @@
     "rules/",
     "hooks/",
     "lib/",
+    "engine/",
     "scripts/install-all.js",
     "scripts/antigravity-mode.js",
     "scripts/codex-config.js",
@@ -46,6 +47,7 @@
     "test": "node --test test/*.test.js",
     "sync": "node scripts/install-all.js",
     "install:all": "node scripts/install-all.js",
+    "rollup": "node engine/rollup.js --json --no-save",
     "assets:build": "node scripts/build-assets.js"
   }
 }

@@ -79,6 +79,7 @@ const SYNC_ITEMS = [
   'skills',
   'hooks',
   'lib',
+  'engine',
   'assets',
   'favicon.ico',
 ];
