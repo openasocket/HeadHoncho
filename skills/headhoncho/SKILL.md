@@ -1,7 +1,7 @@
 ---
 name: headhoncho
 description: "Dual-mode Crew governance (Mandate Mike/Michele): Acting CEO or Chief of Staff, Charter, Veto, arbitration, and Board briefs."
-argument-hint: "[lite|full|paranoid|off|persona mike|michele|mode autopilot|hands-on|brief|arbitrate|charter|decide|memory|crew|spark|share on|off]"
+argument-hint: "[on|lite|full|paranoid|off|status|persona mike|michele|mode autopilot|hands-on|brief|arbitrate|charter|decide|budget|enclave|vv|memory|crew|spark|share on|off]"
 disable-model-invocation: true
 ---
 

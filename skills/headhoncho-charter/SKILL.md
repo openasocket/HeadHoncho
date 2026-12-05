@@ -15,7 +15,7 @@ Read `.headhoncho.json` (sole-owner write surface) and `.crew.json` (strictly **
 
 ### Mutable Founder Charter Fields
 1. **`charter.mission` & `charter.guardrails`:** Concise executive North Star and explicit operating guardrails (sanitized against secrets, URLs, IPs, emails, internal hostnames, and local paths).
-2. **`charter.hardBudgetCapUsd`:** Strictly positive finite USD ceiling (`> 0`). When `.crew.json` defines `missionBudgetCapUsd`, runtime enforcement automatically applies `min(charter.hardBudgetCapUsd, crewPolicy.missionBudgetCapUsd)`.
+2. **`charter.hardBudgetCapUsd`:** Non-negative finite USD ceiling (`>= 0` in `.headhoncho.json`; CLI `/headhoncho budget <usd>` enforces strictly `> 0`). When `.crew.json` defines `missionBudgetCapUsd`, runtime enforcement automatically applies `min(charter.hardBudgetCapUsd, crewPolicy.missionBudgetCapUsd)`.
 3. **`charter.alwaysConfirmActions`:** Actions requiring explicit Chairman confirmation (defaults: `database-migration`, `production-deploy`, `public-publish`, `delete-data`, `legal-commitment`), merged as a union with `.crew.json` `alwaysConfirmActions`.
 4. **`charter.delegations`:** Explicit, scoped Chairman delegations permitting specific actions under Autopilot — NEVER valid for bypassing `SafeGateNonOverridable`, `WorktreeOnlyAutopilot` (`INV-LLM-06`), `DeleteData`, unconfirmed migrations/prod deploys, spend caps, or regulated `Stage & Propose` (`INV-DC-10`).
 5. **Dual-Mode Posture (`mode` / `posture`) & Worktree-Only Autopilot (`INV-LLM-06`):**
@@ -35,7 +35,7 @@ Refuse and fail closed on ANY request or edit that attempts to:
 - Flip `vetoRails.safeGateNonOverridable` to `false`.
 - Flip `vetoRails.regulatedStageAndPropose` to `false` (especially inside `cmmc`, `finsec`, or `hipaa` enclaves).
 - Flip `vetoRails.worktreeOnlyAutopilot` to `false` or grant unattended `Autopilot` write/exec directly on the primary checkout (`INV-LLM-06`).
-- Set `hardBudgetCapUsd <= 0` or `NaN`.
+- Set `hardBudgetCapUsd < 0`, non-numeric, or `NaN` in `.headhoncho.json` (CLI `/headhoncho budget <usd>` enforces strictly `> 0`).
 - Mutate `.crew.json` or `.ai-audit/` directly (both are strictly read-only).
 - Embed raw memory arrays inside `.headhoncho.json` (all persistent memory lives strictly in `$CREW_CONFIG_DIR` / `~/.config/crew`).
 - Write `SENSITIVE_TEXT` (URLs, IPs, emails, internal hostnames, absolute local paths, secrets) into `.headhoncho.json`.

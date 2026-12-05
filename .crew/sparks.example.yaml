@@ -6,8 +6,9 @@
 # compatibility with `.maestro/cue.yaml` when migrating existing automation setups.
 #
 # Non-overridable guardrails enforced on every unattended Spark run:
-#   - Chairman's Veto locks (`SafeGateNonOverridable`, `hardBudgetCapUsd`, `DeleteData`,
-#     regulated enclave `Stage & Propose` change-control lock, and `alwaysConfirmActions`)
+#   - Chairman's Veto locks (`SafeGateNonOverridable`, `WorktreeOnlyAutopilot (INV-LLM-06)`,
+#     `hardBudgetCapUsd`, `DeleteData`, regulated enclave `Stage & Propose` change-control lock,
+#     and `alwaysConfirmActions`)
 #   - `delta_only: true` (return `"No change"` when zero material state changed)
 #   - `INV-15` Same-Result-Twice circuit breaker (halt after 2 identical failing sweeps)
 #   - Untrusted ingress shield (`<untrusted_event_data untrusted_data="true">`,
@@ -99,7 +100,8 @@ sparks:
 
       1. Run `/headhoncho-arbitrate` against `.headhoncho.json` and read-only `.crew.json`.
       2. Check every non-overridable Chairman's Veto rail (`SafeGateNonOverridable`,
-         `hardBudgetCapUsd`, `DeleteData`, regulated `Stage & Propose` lock, `alwaysConfirmActions`).
+         `WorktreeOnlyAutopilot (INV-LLM-06)`, `hardBudgetCapUsd`, `DeleteData`, regulated
+         `Stage & Propose` lock, `alwaysConfirmActions`).
          If crossed, stop immediately and escalate a crisp 3-line Decision Brief to the Chairman.
       3. Under `Acting CEO` (`autopilot`), emit one binding `[HEADHONCHO-DECISION]` ruling, log it
          to `.headhoncho.json`, and route follow-up proposals to `.rainmaker-inbox.jsonl` (`< 4096`B,

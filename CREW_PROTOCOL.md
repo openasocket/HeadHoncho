@@ -1,6 +1,6 @@
 # The 13-Persona Crew Universe Protocol, Single-Owner State & Unified 3-Tier Memory Architecture
 
-This document defines the canonical inter-agent contract, 13-persona `CREW_PIPELINE_ORDER`, single-owner repo-local state stores, read-only `.ai-audit/` & `.crew.json` write-protection, lock-free `.rainmaker-inbox.jsonl` intake queue, canonical wire envelopes, **Crew Spark (`✦`)** automation boundaries, **Regulated Team** enclave isolation rails, **Unified `$CREW_CONFIG_DIR` 3-Tier Memory & Self-Improvement Framework**, and **8-Harness Parity** for the **13-Persona Universal Crew Universe** (Founding 5 Build Squad + Governance Layer + Ship & Run + Growth).
+This document defines the canonical inter-agent contract, 13-persona `CREW_PIPELINE_ORDER`, single-owner repo-local state stores, read-only `.ai-audit/` & `.crew.json` write-protection, lock-free `.rainmaker-inbox.jsonl` intake queue, canonical wire envelopes, **Crew Spark (`✦`)** automation boundaries, **Regulated Team** enclave isolation rails, **Unified `$CREW_CONFIG_DIR` 3-Tier Memory & Self-Improvement Framework**, and **9-Harness Parity** for the **13-Persona Universal Crew Universe** (Founding 5 Build Squad + Governance Layer + Ship & Run + Growth).
 
 ---
 
@@ -57,8 +57,8 @@ Every Universal persona and every **`DomainCraft`** vertical specialist pack (`C
 
 ## 2. Design Principles: Loose Coupling, Single-Owner State & Chairman's Veto
 
-- **Independent Installation:** Every persona repo (e.g., `openasocket/HeadHoncho`, `openasocket/RainMaker`, `openasocket/NeckBeard`) is a standalone 8-harness plugin. Any persona operates cleanly solo with zero dependencies on sibling plugins.
-- **Automatic Peer Discovery & Ensemble Coexistence:** When 2+ Crew personas are active on a harness or workspace, `hooks/ensemble.js` elects a single Ensemble Leader using the canonical 13-persona `CREW_PIPELINE_ORDER` so `Crew Peers [active]` is emitted once and personas route footers by owning domain without stacking competing footers.
+- **Independent Installation:** Every persona repo (e.g., `openasocket/HeadHoncho`, `openasocket/RainMaker`, `openasocket/NeckBeard`) is a standalone 9-harness plugin. Any persona operates cleanly solo with zero dependencies on sibling plugins.
+- **Automatic Peer Discovery, Canon §4.5 Drop-In Registry & Ensemble Coexistence:** Each persona publishes its validated `crew-persona.json` manifest (with `installerTargets` stripped) atomically to `$CREW_CONFIG_DIR/registry/personas/<id>.json` and appends a `< 4096`B LF-only install event to `$CREW_CONFIG_DIR/registry/presence.jsonl` (Canon §4.5). On load, `hooks/ensemble.js` enforces anti-hijack validation (`O_NOFOLLOW`, `<= 32768`B, strict `storeFile === ".<id>.json"`, core priority pinning / non-core clamp `>= 200`, zero URLs/local paths/secrets) and scopes filesystem scans to the active harness via `detectHarness()` / `CREW_HARNESS`. When 2+ Crew personas are active, `hooks/ensemble.js` elects a single Ensemble Leader using the canonical 13-persona `CREW_PIPELINE_ORDER` so `Crew Peers [active]` is emitted once and personas route footers by owning domain without stacking competing footers.
 - **Single-Owner State Rule (Zero Write Races):**
   - Each persona is the **sole writer** to its own repo-local JSON store (`.headhoncho.json`, `.rainmaker.json`, `.propellerhead.json`, `.neckbeard.json`, `.hipster.json`, `.edgelord.json`, `.infrasmith.json`, `.storyteller.json`, `.cloutchaser.json`, `.userchamp.json`, `.redline.json`, `.measureup.json`, `.dealmaker.json`).
   - Parallel subagents and worker tasks (`HEADHONCHO_ROLE=worker`) are blocked by `hooks/guard.js` from mutating `.headhoncho.json` directly.
@@ -103,10 +103,12 @@ Committed to Git by default (`shared: true`; `/headhoncho share off` relocates i
     "mission": "Ship verified high-leverage outcomes with zero security regressions and crisp Board accountability",
     "guardrails": [
       "Preserve SafeGateNonOverridable across all squads",
+      "Enforce Worktree-Only Autopilot (INV-LLM-06) — never run unattended Autopilot on main checkout",
       "Require live-glass and hostile verification before accepting VV"
     ],
     "hardBudgetCapUsd": 50.0,
     "alwaysConfirmActions": [
+      "database-migration",
       "production-deploy",
       "public-publish",
       "delete-data",
@@ -116,6 +118,7 @@ Committed to Git by default (`shared: true`; `/headhoncho share off` relocates i
   },
   "vetoRails": {
     "safeGateNonOverridable": true,
+    "worktreeOnlyAutopilot": true,
     "requireVerifiedVvProof": true,
     "blockUnconfirmedIrreversible": true,
     "regulatedStageAndPropose": true
@@ -143,7 +146,8 @@ Committed to Git by default (`shared: true`; `/headhoncho share off` relocates i
       "vvPoints": 12.5,
       "acceptedBy": "acting-ceo",
       "timestampIso": "2026-11-23T20:15:00Z",
-      "proof": "NeckBeard 3-Gate PASS + Hipster live-glass PASS + EdgeLord 0 breaches + VIBES verified"
+      "proof": "NeckBeard 3-Gate PASS + Hipster live-glass PASS + EdgeLord 0 breaches + VIBES verified",
+      "verified": true
     }
   ],
   "briefSnapshots": [
@@ -206,7 +210,7 @@ Action: Triage via Value Val or inspect CREW_PROTOCOL.md §6.
 
 ## 5. Crew Spark (`✦`) Automation & Untrusted Input Boundaries
 
-Standing executive automations (e.g., weekday 09:00 60-second Delta-Only Board Briefs, PR/Issue governance sweeps, `[CREW-SYNC]` broadcasts) use **Crew Spark (`✦`)** stored in **`.crew/sparks.yaml`** and managed via **`crew spark`** (preserving optional read-fallback compatibility for `.maestro/cue.yaml` where present — never branding Crew's automation system as "Crew Cue").
+Standing executive automations (e.g., weekday 09:00 60-second Delta-Only Board Briefs, PR/Issue governance sweeps, `[CREW-SYNC]` broadcasts) use **Crew Spark (`✦`)** stored in **`.crew/sparks.yaml`** (see starter recipes in `.crew/sparks.example.yaml`) and managed via **`crew spark`** (preserving optional read-fallback compatibility for `.maestro/cue.yaml` where present — never branding Crew's automation system as "Crew Cue").
 
 - **Untrusted External Wrapping:** Every external payload arriving from GitHub, webhooks, social feeds, support tickets, or sibling repositories MUST be wrapped in its explicit untrusted tag:
   - `<untrusted_external_human_data untrusted_data="true">` (`CloutChaser` / `UserChamp` live human feeds)
@@ -264,21 +268,26 @@ $CREW_CONFIG_DIR/
   ```
 - **Hard Compliance Compartment Wall (`enclaves/<enclave-id>/`):** Regulated compartments (`cmmc`, `finsec`, `hipaa`) store ALL Tier-1 buckets, Tier-2 team memory, and Tier-3 `grpo-signals.jsonl` strictly inside `$CREW_CONFIG_DIR/enclaves/<enclave-id>/`. Regulated records and GRPO signals NEVER read from, merge into, or leak into commercial `$CREW_CONFIG_DIR/memory/` or a different enclave. All `enclaveId`, `teamSlug`, and `<slug>` identifiers are validated against `^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$` with `path.resolve` containment.
 - **Anti-Memory-Poisoning Gate (`Memory Write Authority`):** Payloads tagged with `<untrusted_external_human_data>`, `<untrusted_event_data>`, or `<untrusted_cross_effort_data>` (or `trustTier: "untrusted"` / untrusted source metadata) are deterministically blocked from mutating `preferences` or `learned-skills`.
-- **Token-Budgeted Hook Injection:** `AGENTS.md <= 110` lines; `SessionStart` / `SubagentStart` injects **only** a compact store digest (`<= 800` tokens) + Deviation-Driven top-K memory (`<= 1,500–2,500` tokens) — never raw `.json` store dumps.
+- **Standalone Silent Standby & Token-Budgeted Hook Injection:**
+  - **Standalone Silent Standby (`hooks/activation.js`):** By default, standalone hooks stay 0-byte dormant on `SessionStart`, ordinary prompts, generic/utility/sibling subagents, and `PreToolUse` guard until explicitly activated via `/headhoncho <prompt>` (one-shot), `/headhoncho on|lite|full|paranoid`, `/crew on`, or explicit env opt-in (`CREW_ACTIVE_PERSONA`, `CREW_SOLO_PERSONA`, `CREW_ENABLED=1`, `CREW_EAGER_LOAD=1`, `HEADHONCHO_LEVEL`, `HEADHONCHO_AUTO_ACTIVATE=1`).
+  - **Active Hook Injection:** `AGENTS.md <= 110` lines; once active, `SessionStart` injects **only** a compact ledger digest (`<= 800` tokens) + compact **memory digest** (`<= 800` tokens), while `SubagentStart` injects a compact ledger digest (`<= 800` tokens) + Deviation-Driven Top-K memory (`1,800` default / `2,500` hard cap) — never raw `.json` store dumps.
 - **Training-Free GRPO Passive Scoring:** Objective signals (`vv_accepted`, `vibes_verified`, `edgelord_bulletproof`, `chairman_edit`, `chairman_veto`, `vibes_risk_spike`, `rollback`) append `< 4096B` LF-only entries to `grpo-signals.jsonl` (scoped to commercial or enclave) and update target `grpoScore`/`confidence` clamped to `[0, 1]`.
-- **Transparent Human Control (Memory Inspector):** Exposed via `/headhoncho-memory` (and `/headhoncho memory`) supporting `inspect`, `pin`, `edit`, `forget`, and `reset`.
+- **Transparent Human Control (Memory Inspector):** Exposed via `/headhoncho-memory` (and `/headhoncho memory`) supporting `inspect`, `pin`, `unpin`, `edit`, `forget`, and `reset` (`--keep-pinned`).
 
 ---
 
-## 7. Exact 8-Harness Parity, Hermetic Installer & Vendored Visual Assets
+## 7. Exact 9-Harness Parity, Hermetic Installer & Vendored Visual Assets
 
-HeadHoncho ships all 8 harness bindings plus a hermetic `scripts/install-all.js` (supporting `--dry-run`, `--no-pull`, `--json`, `shell: false` zero shell interpolation, safe `.cmd` shim resolution to verified contained Node entrypoints, `^[a-z0-9-]+$` Grok TOML merge, and superseded cache-version pruning) and vendored Dual Adaptive `assets/` (`logo`, `badge`, `seal`, `mike`, `michele` in light + dark + `assets/icons/` + `favicon.ico`):
+HeadHoncho ships all 9 harness bindings plus a hermetic `scripts/install-all.js` — backed by `lib/fs-safe.js` (copy-only, `O_NOFOLLOW` reads/appends, atomic `wx` writes), `scripts/codex-config.js` (Codex `app-server` legacy `config.toml` migration), `scripts/cursor-sync.js` (Cursor plugin/rules/skills/agents/hooks sync), and `scripts/antigravity-mode.js` (`1x` skills vs. `4x` custom-agents toggle). Installer flags: `--dry-run`, `--json`, `--pull` (opt-in), `--no-pull` (default), `--harness <id[,id...]>` / `--harnesses`, `--antigravity-mode=<skills|agents>` / `--antigravity-skills` / `--antigravity-agents`, `--sloptimize[=auto|enabled|disabled]` / `--no-sloptimize`, `--graph-nav[=auto|enabled|disabled]` / `--no-graph-nav`, `-h` / `--help`. The installer enforces `shell: false` zero shell interpolation, safe `.cmd` shim resolution to verified contained Node entrypoints, `^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$` (1–64 chars, no leading/trailing hyphen) Grok TOML merge, superseded cache-version pruning, Canon §4.5 drop-in registration (`crew-persona.json` -> `$CREW_CONFIG_DIR/registry/personas/headhoncho.json` with `installerTargets` stripped + `presence.jsonl`), and ships vendored Dual Adaptive `assets/` (`logo`, `badge`, `seal`, `mike`, `michele` in light + dark + `hero-dual*.png` + `*-sticker.png` + `assets/icons/` + `favicon.ico`):
 
 1. **Claude Code:** `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `hooks/claude-hooks.json`
-2. **OpenAI Codex:** `.codex-plugin/plugin.json`
+2. **OpenAI Codex:** `.codex-plugin/plugin.json`, `scripts/codex-config.js`
 3. **GitHub Copilot CLI:** `.github/plugin/plugin.json`, `.github/copilot-instructions.md`
 4. **Grok CLI:** `.grok-plugin/marketplace.json`
-5. **Antigravity CLI:** `plugin.json`, `skills/plugin.json`
+5. **Antigravity CLI:** Root `plugin.json`, `scripts/antigravity-mode.js` (default `1x` `skills` mode moves `agents/` -> `agents.disabled/`, removes `"agents"` from installed `plugin.json` and `.cursor-plugin/plugin.json`, and writes a fenced `1x` rule block in `~/.gemini/GEMINI.md`; `--antigravity-mode=agents` restores `agents/`)
 6. **Gemini CLI:** `gemini-extension.json`
 7. **Pi / Oh My Pi:** `pi-extension/package.json`, `pi-extension/index.js`
 8. **OpenCode / Kilo Code:** `.opencode/plugins/headhoncho.mjs`
+9. **Cursor:** `.cursor-plugin/plugin.json`, `.cursor-plugin/marketplace.json`, `hooks/cursor-hooks.json`, `hooks/cursor-adapter.js`, `rules/headhoncho.mdc` (synced by `scripts/cursor-sync.js`)
+
+> **Portability Invariants:** `skills/plugin.json` and `hooks/hooks.json` MUST NOT exist (Claude Code consumes `hooks/claude-hooks.json` and Cursor consumes `hooks/cursor-hooks.json` explicitly).
