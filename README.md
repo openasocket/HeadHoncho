@@ -18,9 +18,9 @@
   </p>
 
   <p>
-    <a href="./LICENSE"><img src="https://img.shields.io/badge/version-v0.1.7%20%C2%B7%20MIT-44403c?style=flat-square&labelColor=1c1917" alt="v0.1.7 MIT"></a>
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/version-v0.1.8%20%C2%B7%20MIT-44403c?style=flat-square&labelColor=1c1917" alt="v0.1.8 MIT"></a>
     <img src="https://img.shields.io/badge/harnesses-9%20Harnesses-b45309?style=flat-square&labelColor=1c1917" alt="9 Harnesses">
-    <img src="https://img.shields.io/badge/tests-69%20Tests%20Passing-78350f?style=flat-square&labelColor=1c1917" alt="69 Tests Passing">
+    <img src="https://img.shields.io/badge/tests-70%20Tests%20Passing-78350f?style=flat-square&labelColor=1c1917" alt="70 Tests Passing">
     <img src="https://img.shields.io/badge/runtime-Zero%20Deps%20%C2%B7%20Node%20%3E%3D%2018-a16207?style=flat-square&labelColor=1c1917" alt="Zero Deps · Node >= 18">
     <img src="https://img.shields.io/badge/rails-SafeGateNonOverridable%20%C2%B7%20INV--LLM--06-92400e?style=flat-square&labelColor=1c1917" alt="SafeGateNonOverridable · INV-LLM-06">
   </p>
@@ -98,12 +98,12 @@ Even under `Autopilot` (`acting-ceo`), HeadHoncho fails closed and stops when an
 5. **`alwaysConfirmActions`** — `database-migration`, `production-deploy`, `public-publish`, `delete-data`, `legal-commitment` (unioned with `.crew.json`), unless covered by a non-forbidden delegation.
 6. **`Regulated Stage & Propose (INV-DC-10)`** — inside `cmmc`, `finsec`, or `hipaa` compartments (or any non-null `enclaveId`), regulated promotions require signed human Chairman approval.
 
-### Grounded Candor, Standalone Standby, Crew Spark & Git Trailers
+### Grounded Candor, Standalone Standby, Crew Spark & Git Release Policy
 
 - **Grounded Candor (Anti-Sycophancy):** Zero filler praise or compliment sandwiches. Lead with substance, state unknowns, enforce the 3 Gates first, and hold valid objections under social pressure absent new verifiable facts or a logged `DECISIONS.md` override (Chairman's Veto rails remain locked).
 - **Standalone Silent Standby Default:** Every shipped `skills/*/SKILL.md` declares `disable-model-invocation: true`. In standalone sessions, hooks emit **0 bytes** on `SessionStart`, ordinary prompts, generic subagents, and `PreToolUse` until you explicitly run `/headhoncho <prompt>` (one-shot turn), `/headhoncho on|lite|full|paranoid`, `/crew on` (relevance-gated whole-Crew mode), or set an env opt-in (`CREW_ACTIVE_PERSONA`, `CREW_SOLO_PERSONA`, `CREW_ENABLED=1`, `CREW_EAGER_LOAD=1`, `HEADHONCHO_LEVEL`, `HEADHONCHO_AUTO_ACTIVATE=1`).
 - **Crew Spark (`✦`) Automation:** Reads standing executive brief/governance triggers from `.crew/sparks.yaml` (see [`.crew/sparks.example.yaml`](./.crew/sparks.example.yaml)) with optional `.maestro/cue.yaml` read-fallback compatibility.
-- **Git `Crew:` Commit Trailer:** Enabled by default (`Crew: HeadHoncho (<short-skill>) <https://thecrewis.here/headhoncho>` or `Crew: HeadHoncho <https://thecrewis.here/headhoncho>`). Opt out via `CREW_GIT_TRAILERS=0` or `"gitTrailers": false` in `.crew.json` or `$CREW_CONFIG_DIR/registry.json`.
+- **Git Commits & Release Notes Policy:** Every commit MUST include a clear subject line, a concise bulleted body (what changed + verification), and one single-line `Crew:` trailer (`Crew: HeadHoncho <https://thecrewis.here/headhoncho>`, `(<short-skill>)`, or `plan.gitTrailer`; opt out via `CREW_GIT_TRAILERS=0` or `"gitTrailers": false` in `.crew.json` or `$CREW_CONFIG_DIR/registry.json`). Every tag / GitHub Release MUST include explicit written Markdown release notes (`--notes` / `--notes-file` covering `## What's Changed`, highlights, commits, verification, and a `**Full Changelog**` compare link) — never bare `--generate-notes`.
 
 ---
 
@@ -271,14 +271,14 @@ Tier-3 GRPO: 4 signal(s), net delta +0.45.
 ## Verification, Testing & Safety Guarantees
 
 ```bash
-# Run the full zero-dependency test suite (69 tests across 9 test files)
+# Run the full zero-dependency test suite (70 tests across 9 test files)
 npm test
 
 # Audit exact package tarball contents (zero PNG/ICO/test/build-assets leakage)
 npm pack --dry-run
 ```
 
-- **Test & CI Matrix:** `npm test` runs `node --test test/*.test.js` (**69 tests across 9 test files**, zero runtime dependencies, Node `>= 18`). [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) runs on `Node 18 / 20 / 22` with read-only `permissions: contents: read`, executing `npm test`, SVG XML well-formedness validation, and `npm pack --dry-run` allowlist verification.
+- **Test & CI Matrix:** `npm test` runs `node --test test/*.test.js` (**70 tests across 9 test files**, zero runtime dependencies, Node `>= 18`). [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) runs on `Node 18 / 20 / 22` with read-only `permissions: contents: read`, executing `npm test`, SVG XML well-formedness validation, and `npm pack --dry-run` allowlist verification.
 - **Filesystem Safety ([`lib/fs-safe.js`](./lib/fs-safe.js)):** Enforces `O_NOFOLLOW` where supported, refuses leaf/ancestor/nested symlinks fail-closed, reads regular files with strict byte caps, and performs atomic `wx` sibling-temp writes with guaranteed `.tmp` cleanup.
 - **Shell-Free Subprocess Execution:** `scripts/install-all.js` and `scripts/codex-config.js` execute with `shell: false` unconditionally, scrub dangerous loader/git env vars, and resolve Windows npm `.cmd` shims to verified directory-contained Node entrypoints (`resolveCmdShim` / `buildSafeSpawnSpec`).
 - **Fail-Closed Parsers & Runtime Guard:** Malformed JSON or TOML (`mergeGrokEnabledPluginsToml`, `mergeCodexConfigToml`, `mergeCursorHooksJson`) fails closed without clobbering user configs. [`hooks/guard.js`](./hooks/guard.js) enforces `PreToolUse` protection over `.ai-audit/`, `.crew.json`, sibling `.<peer>.json` stores, `.headhoncho.json` Veto rails, `INV-LLM-06` worktree-only Autopilot, compartment wall markings, anti-memory-poisoning, hardcoded secrets, and unsafe ops.
