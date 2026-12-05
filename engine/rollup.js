@@ -1,0 +1,1845 @@
+#!/usr/bin/env node
+'use strict';
+/**
+ * HeadHoncho Deterministic Executive Rollup Engine (`engine/rollup.js`)
+ *
+ * Composes `lib/fs-safe.js`, `hooks/ledger.js`, `hooks/memory.js`, and
+ * `hooks/tooling.js` to aggregate multi-store Crew workspace state, optional
+ * read-only Crew SQLite ledger telemetry, and optional SHA-256-verified offline
+ * `litellm-model-pricing` attribution into a strictly bounded (`<= 8192` UTF-8
+ * bytes) 60-second Delta-Only Board Brief JSON with budget-burn, `VV / 1M tok`
+ * ROI, and enclave-violation alerts.
+ *
+ * Zero external dependencies. Zero outbound network calls. Strictly read-only
+ * on `.crew.json`, `.ai-audit/`, all sibling peer stores, and Crew's SQLite DB.
+ */
+
+const crypto = require('crypto');
+const fs = require('fs');
+const path = require('path');
+const { spawnSync } = require('child_process');
+
+const {
+  isPlainObject,
+  assertNotSymlinkIfExists,
+  assertNoAncestorSymlinks,
+  assertNoSymlinksInTree,
+  readRegularFileBounded,
+  writeAtomicNoFollow,
+  resolveCrewConfigDir,
+} = require('../lib/fs-safe');
+const {
+  HEADHONCHO_FILE,
+  CREW_POLICY_FILE,
+  COMPARTMENTS,
+  REGULATED_COMPARTMENTS,
+  PEER_DOMAINS,
+  DEFAULT_CHARTER,
+  sanitizeText,
+  findSensitiveMatch,
+  sanitizeLedger,
+  sanitizeBriefSnapshot,
+  localLedgerFile,
+  sharedLedgerFile,
+  readLedger,
+  writeLedger,
+  readCrewPolicy,
+  readSparkConfig,
+  readInbox,
+  readDecisionLog,
+  readCrewPeerStores,
+  readVibesSummary,
+  resolveOperatingMode,
+  formatMobileApprovalPing,
+} = require('../hooks/ledger');
+const { readGuardStats, personaLabel } = require('../hooks/lib');
+const { findRegulatedMarking, assertContainedPath } = require('../hooks/memory');
+const { findExecutableOnPath } = require('../hooks/tooling');
+
+const SCHEMA_VERSION = '1.0.0';
+const MAX_STDOUT_BYTES = 8192;
+const MAX_STORE_BYTES = 4 * 1024 * 1024;
+const MAX_CONFIG_BYTES = 1024 * 1024;
+const MAX_PRICING_BUNDLE_BYTES = 8 * 1024 * 1024;
+const PACEMAKER_FILE = '.pacemaker.json';
+
+const BUDGET_WARN_PCT = 80;
+const BUDGET_CRITICAL_PCT = 100;
+
+const SQLITE_TIMEOUT_MS = 5000;
+const SQLITE_MAX_BUFFER_BYTES = 512 * 1024;
+
+const SCRUBBED_ENV_KEYS = new Set([
+  'NODE_OPTIONS',
+  'LD_PRELOAD',
+  'LD_LIBRARY_PATH',
+  'DYLD_INSERT_LIBRARIES',
+  'DYLD_LIBRARY_PATH',
+  'BASH_ENV',
+  'ENV',
+  'PROMPT_COMMAND',
+  'GIT_SSH_COMMAND',
+  'GIT_EXEC_PATH',
+  'SQLITE_HISTORY',
+]);
+
+const CREW_SQLITE_CANDIDATES = Object.freeze([
+  'ledger.db',
+  'crew.db',
+  'telemetry.db',
+  'state.db',
+  path.join('ledger', 'crew.db'),
+  path.join('db', 'ledger.db'),
+]);
+
+// Strictly static read-only SELECT statements — ZERO SQL interpolation.
+const SQL_LIST_TABLES =
+  "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name LIMIT 64;";
+
+const STATIC_TABLE_QUERIES = Object.freeze({
+  runs: 'SELECT * FROM runs LIMIT 500;',
+  sessions: 'SELECT * FROM sessions LIMIT 500;',
+  ledger: 'SELECT * FROM ledger LIMIT 500;',
+  ledger_entries: 'SELECT * FROM ledger_entries LIMIT 500;',
+  events: 'SELECT * FROM events LIMIT 500;',
+  telemetry: 'SELECT * FROM telemetry LIMIT 500;',
+  usage: 'SELECT * FROM usage LIMIT 500;',
+  model_usage: 'SELECT * FROM model_usage LIMIT 500;',
+  spend: 'SELECT * FROM spend LIMIT 500;',
+  tasks: 'SELECT * FROM tasks LIMIT 500;',
+  decisions: 'SELECT * FROM decisions LIMIT 500;',
+  vv_ledger: 'SELECT * FROM vv_ledger LIMIT 500;',
+  audit_events: 'SELECT * FROM audit_events LIMIT 500;',
+});
+
+const EXTERNAL_NETWORK_ENV_FLAGS = Object.freeze([
+  'CREW_ALLOW_NETWORK',
+  'CREW_EXTERNAL_NETWORK',
+  'CREW_MCP_EXTERNAL',
+  'HEADHONCHO_ALLOW_NETWORK',
+  'MCP_EXTERNAL_ENABLED',
+]);
+
+const NON_OVERRIDABLE_VETO_RAILS = Object.freeze([
+  'regulatedStageAndPropose',
+  'safeGateNonOverridable',
+  'worktreeOnlyAutopilot',
+]);
+
+function round2(n) {
+  const num = Number(n);
+  if (!Number.isFinite(num)) return 0;
+  return Math.round(num * 100) / 100;
+}
+
+function round4(n) {
+  const num = Number(n);
+  if (!Number.isFinite(num)) return 0;
+  return Math.round(num * 10000) / 10000;
+}
+
+function nonNegativeFinite(value) {
+  if (value === null || value === undefined || value === '') return null;
+  const num = Number(value);
+  if (!Number.isFinite(num) || num < 0) return null;
+  return num;
+}
+
+function firstNonNegativeNumber(obj, keys) {
+  if (!isPlainObject(obj)) return null;
+  for (const key of keys) {
+    const val = nonNegativeFinite(obj[key]);
+    if (val !== null) return val;
+  }
+  return null;
+}
+
+function isTruthyEnvFlag(raw) {
+  if (raw === undefined || raw === null) return false;
+  const v = String(raw).trim().toLowerCase();
+  return v === '1' || v === 'true' || v === 'yes' || v === 'on' || v === 'enabled';
+}
+
+function stableStringify(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`;
+  const keys = Object.keys(value).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(value[k])}`).join(',')}}`;
+}
+
+function scrubChildEnv(env = process.env) {
+  const src = env && typeof env === 'object' ? env : process.env;
+  const clean = {};
+  for (const [k, v] of Object.entries(src)) {
+    if (v === undefined) continue;
+    if (SCRUBBED_ENV_KEYS.has(k.toUpperCase())) continue;
+    clean[k] = v;
+  }
+  return clean;
+}
+
+function computeEffectiveBudgetCap(ledger = null, crewPolicy = null) {
+  const caps = [];
+  if (ledger && ledger.charter && typeof ledger.charter.hardBudgetCapUsd === 'number') {
+    if (Number.isFinite(ledger.charter.hardBudgetCapUsd) && ledger.charter.hardBudgetCapUsd >= 0) {
+      caps.push(ledger.charter.hardBudgetCapUsd);
+    }
+  }
+  if (crewPolicy && typeof crewPolicy.missionBudgetCapUsd === 'number') {
+    if (Number.isFinite(crewPolicy.missionBudgetCapUsd) && crewPolicy.missionBudgetCapUsd >= 0) {
+      caps.push(crewPolicy.missionBudgetCapUsd);
+    }
+  }
+  if (caps.length === 0) return DEFAULT_CHARTER.hardBudgetCapUsd;
+  return Math.min(...caps);
+}
+
+function peerHasActiveGateFail(peerId, peers = {}) {
+  const st = peers && peers[peerId];
+  if (!isPlainObject(st)) return false;
+  if (peerId === 'edgelord') {
+    const open = Number(st.openBreaches || 0);
+    const unresolved = Array.isArray(st.breaches)
+      ? st.breaches.filter((b) => b && b.resolved !== true && b.status !== 'resolved').length
+      : 0;
+    return open > 0 || unresolved > 0 || String(st.status || '').toUpperCase() === 'BREACHED';
+  }
+  if (peerId === 'neckbeard') return String(st.safeGate || '').toUpperCase() === 'FAIL';
+  if (peerId === 'hipster') return String(st.glassStatus || '').toUpperCase() === 'FAIL';
+  if (peerId === 'redline') return String(st.policyStatus || '').toUpperCase() === 'FAIL';
+  if (peerId === 'infrasmith') return st.rollbackReady === false;
+  if (peerId === 'measureup') return String(st.marginStatus || '').toUpperCase() === 'FAIL';
+  return false;
+}
+
+function readRawJsonStore(filePath, maxBytes, label) {
+  const st = assertNotSymlinkIfExists(filePath, label);
+  if (!st) {
+    return { found: false, parsed: null, rawText: null };
+  }
+  const rawText = readRegularFileBounded(filePath, maxBytes, label);
+  let parsed = null;
+  try {
+    const obj = JSON.parse(rawText);
+    if (isPlainObject(obj)) parsed = obj;
+  } catch {
+    parsed = null;
+  }
+  return { found: true, parsed, rawText };
+}
+
+function readRawHeadhonchoStore(root, env) {
+  const localFile = localLedgerFile(root, env);
+  if (fs.existsSync(localFile)) {
+    try {
+      const localRes = readRawJsonStore(localFile, MAX_STORE_BYTES, 'local headhoncho ledger');
+      if (localRes.found && localRes.parsed && localRes.parsed.shared === false) {
+        return { ...localRes, source: 'local-ledger' };
+      }
+    } catch {
+      /* fall through to shared store */
+    }
+  }
+  const sharedFile = sharedLedgerFile(root);
+  const sharedRes = readRawJsonStore(sharedFile, MAX_STORE_BYTES, HEADHONCHO_FILE);
+  return { ...sharedRes, source: HEADHONCHO_FILE };
+}
+
+function readPacemakerStore(root) {
+  const fp = path.join(root, PACEMAKER_FILE);
+  const res = readRawJsonStore(fp, MAX_STORE_BYTES, PACEMAKER_FILE);
+  if (!res.found || !res.parsed) {
+    return {
+      found: res.found,
+      cadence: null,
+      activeSprint: null,
+      stalledCount: 0,
+      stalledTasks: [],
+      heartbeat: null,
+      burnVelocity: null,
+      spendUsd: 0,
+      tokens: 0,
+      raw: res.parsed,
+    };
+  }
+
+  const p = res.parsed;
+  const cadenceRaw =
+    p.cadence !== undefined
+      ? p.cadence
+      : p.heartbeatInterval !== undefined
+        ? p.heartbeatInterval
+        : p.interval !== undefined
+          ? p.interval
+          : p.schedule;
+  const cadence =
+    cadenceRaw !== undefined && cadenceRaw !== null ? sanitizeText(String(cadenceRaw), 48) : null;
+
+  const sprintRaw =
+    p.activeSprint || p.activeCycle || p.currentSprint || p.currentCycle || p.sprint || p.cycle;
+  const activeSprint =
+    sprintRaw !== undefined && sprintRaw !== null
+      ? sanitizeText(
+          typeof sprintRaw === 'object' ? sprintRaw.name || sprintRaw.id || '' : String(sprintRaw),
+          80
+        ) || null
+      : null;
+
+  const rawStalled = Array.isArray(p.stalledTasks)
+    ? p.stalledTasks
+    : Array.isArray(p.stalled)
+      ? p.stalled
+      : Array.isArray(p.blockedTasks)
+        ? p.blockedTasks
+        : [];
+  const stalledTasks = [];
+  for (const item of rawStalled.slice(0, 32)) {
+    const label =
+      typeof item === 'string'
+        ? sanitizeText(item, 120)
+        : isPlainObject(item)
+          ? sanitizeText(String(item.title || item.name || item.id || item.summary || ''), 120)
+          : '';
+    if (label) stalledTasks.push(label);
+  }
+  const explicitStalledCount = nonNegativeFinite(p.stalledCount);
+  const stalledCount =
+    explicitStalledCount !== null ? Math.max(stalledTasks.length, Math.floor(explicitStalledCount)) : stalledTasks.length;
+
+  const heartbeatRaw = p.heartbeat || p.lastHeartbeatIso || p.lastHeartbeat || p.status;
+  const heartbeat =
+    heartbeatRaw !== undefined && heartbeatRaw !== null
+      ? sanitizeText(
+          isPlainObject(heartbeatRaw)
+            ? heartbeatRaw.status || heartbeatRaw.lastIso || heartbeatRaw.timestampIso || ''
+            : String(heartbeatRaw),
+          64
+        ) || null
+      : null;
+
+  const velocityNum = firstNonNegativeNumber(p, [
+    'burnVelocity',
+    'burnRateUsdPerHour',
+    'burnRate',
+    'velocity',
+    'tokensPerHour',
+  ]);
+  const burnVelocity =
+    velocityNum !== null
+      ? round4(velocityNum)
+      : typeof p.burnVelocity === 'string'
+        ? sanitizeText(p.burnVelocity, 48) || null
+        : null;
+
+  const spendUsd =
+    firstNonNegativeNumber(p, ['spendUsd', 'spentUsd', 'cumulativeSpendUsd', 'totalSpendUsd', 'costUsd']) || 0;
+  const tokens =
+    firstNonNegativeNumber(p, ['totalTokens', 'tokens', 'tokensUsed', 'tokensTotal']) || 0;
+
+  return {
+    found: true,
+    cadence,
+    activeSprint,
+    stalledCount,
+    stalledTasks,
+    heartbeat,
+    burnVelocity,
+    spendUsd: round4(spendUsd),
+    tokens: Math.floor(tokens),
+    raw: p,
+  };
+}
+
+function summarizeRainmakerStore(rm) {
+  if (!isPlainObject(rm)) {
+    return {
+      found: false,
+      activeOutcome: null,
+      valueScoreCutline: null,
+      backlogCount: 0,
+      budgetCapUsd: null,
+      spendUsd: 0,
+      tokens: 0,
+    };
+  }
+  const outcomeRaw = rm.activeOutcome || rm.outcome || rm.activeGoal || rm.goal || rm.mission;
+  const activeOutcome =
+    outcomeRaw !== undefined && outcomeRaw !== null
+      ? sanitizeText(
+          isPlainObject(outcomeRaw) ? outcomeRaw.title || outcomeRaw.name || outcomeRaw.id || '' : String(outcomeRaw),
+          120
+        ) || null
+      : null;
+
+  const valueScoreCutline = firstNonNegativeNumber(rm, [
+    'valueScoreCutline',
+    'cutline',
+    'minValueScore',
+    'valueCutline',
+  ]);
+  const backlogCount = Array.isArray(rm.approvedBacklog)
+    ? rm.approvedBacklog.length
+    : Array.isArray(rm.backlog)
+      ? rm.backlog.length
+      : Math.floor(nonNegativeFinite(rm.backlogCount) || 0);
+  const budgetCapUsd = firstNonNegativeNumber(rm, ['budgetCapUsd', 'hardBudgetCapUsd', 'capUsd']);
+  const spendUsd =
+    firstNonNegativeNumber(rm, ['spendUsd', 'spentUsd', 'cumulativeSpendUsd', 'totalSpendUsd', 'costUsd']) || 0;
+  const tokens =
+    firstNonNegativeNumber(rm, ['totalTokens', 'tokens', 'tokensUsed', 'tokensTotal']) || 0;
+
+  return {
+    found: true,
+    activeOutcome,
+    valueScoreCutline,
+    backlogCount,
+    budgetCapUsd,
+    spendUsd: round4(spendUsd),
+    tokens: Math.floor(tokens),
+  };
+}
+
+function extractPeerTelemetry(peers, pacemaker) {
+  let peerSpendUsd = pacemaker.spendUsd || 0;
+  let peerTokens = pacemaker.tokens || 0;
+  const peerSpendByStore = {};
+  if (pacemaker.spendUsd > 0) peerSpendByStore.pacemaker = pacemaker.spendUsd;
+
+  for (const [peerId, data] of Object.entries(peers || {})) {
+    if (!isPlainObject(data)) continue;
+    const spend =
+      firstNonNegativeNumber(data, ['spendUsd', 'spentUsd', 'cumulativeSpendUsd', 'totalSpendUsd', 'costUsd']) || 0;
+    const tokens =
+      firstNonNegativeNumber(data, ['totalTokens', 'tokens', 'tokensUsed', 'tokensTotal']) || 0;
+    if (spend > 0) {
+      peerSpendUsd += spend;
+      peerSpendByStore[peerId] = round4(spend);
+    }
+    if (tokens > 0) {
+      peerTokens += Math.floor(tokens);
+    }
+  }
+
+  return {
+    spendUsd: round4(peerSpendUsd),
+    tokens: Math.floor(peerTokens),
+    byStore: peerSpendByStore,
+  };
+}
+
+function extractUsageFromRecord(row, sourceName) {
+  if (!isPlainObject(row)) return null;
+  const modelRaw = row.model || row.model_name || row.modelName || row.model_id || row.modelId;
+  const model = typeof modelRaw === 'string' ? sanitizeText(modelRaw, 96) : '';
+  const inputTokens =
+    firstNonNegativeNumber(row, ['input_tokens', 'prompt_tokens', 'inputTokens', 'promptTokens']) || 0;
+  const outputTokens =
+    firstNonNegativeNumber(row, ['output_tokens', 'completion_tokens', 'outputTokens', 'completionTokens']) || 0;
+  const explicitTotal = firstNonNegativeNumber(row, ['tokens_total', 'total_tokens', 'tokens', 'totalTokens']);
+  const totalTokens = explicitTotal !== null ? explicitTotal : inputTokens + outputTokens;
+  const explicitCost = firstNonNegativeNumber(row, ['cost_usd', 'costUsd', 'spend_usd', 'spendUsd']);
+
+  return {
+    model: model || null,
+    inputTokens: Math.floor(inputTokens),
+    outputTokens: Math.floor(outputTokens),
+    totalTokens: Math.floor(totalTokens),
+    explicitTotal: explicitTotal !== null ? Math.floor(explicitTotal) : null,
+    explicitCostUsd: explicitCost,
+    needsPricing: Boolean(model && totalTokens > 0 && (explicitCost === null || explicitCost === 0)),
+    source: sourceName,
+  };
+}
+
+function readVibesModelUsage(root) {
+  const annPath = path.join(root, '.ai-audit', 'annotations.jsonl');
+  const st = assertNotSymlinkIfExists(annPath, '.ai-audit/annotations.jsonl');
+  if (!st) {
+    return { unpricedUsage: [], extraTokens: 0 };
+  }
+  const unpricedUsage = [];
+  let extraTokens = 0;
+  try {
+    const raw = readRegularFileBounded(annPath, MAX_STORE_BYTES, '.ai-audit/annotations.jsonl');
+    for (const line of raw.split('\n')) {
+      const trimmed = line.trim();
+      if (!trimmed || !trimmed.startsWith('{')) continue;
+      let row;
+      try {
+        row = JSON.parse(trimmed);
+      } catch {
+        continue;
+      }
+      const usage = extractUsageFromRecord(row, 'ai-audit');
+      if (!usage) continue;
+      // readVibesSummary already sums row.tokens_total || row.tokens; capture input+output tokens when those are omitted.
+      const vibesCounted = Number(row.tokens_total || row.tokens) || 0;
+      if (vibesCounted === 0 && usage.totalTokens > 0) {
+        extraTokens += usage.totalTokens;
+      }
+      if (usage.needsPricing) {
+        unpricedUsage.push(usage);
+      }
+    }
+  } catch {
+    /* readVibesSummary already reports integrity failure */
+  }
+  return { unpricedUsage, extraTokens };
+}
+
+/**
+ * Validate a candidate SQLite DB path fail-closed (no ancestor or leaf symlinks,
+ * must be a regular file when present). Throws on symlink or non-regular file.
+ */
+function validateSqliteDbPath(dbPath) {
+  const resolved = path.resolve(dbPath);
+  assertNoAncestorSymlinks(resolved, 'SQLite ledger DB');
+  const st = assertNotSymlinkIfExists(resolved, 'SQLite ledger DB');
+  if (!st) return null;
+  if (!st.isFile()) {
+    throw new Error(`Invalid SQLite ledger DB: must be a regular file (${path.basename(resolved)})`);
+  }
+  return resolved;
+}
+
+function locateCrewSqliteDb(options = {}, env = process.env) {
+  if (options.dbPath) {
+    const validated = validateSqliteDbPath(options.dbPath);
+    if (!validated) {
+      return { found: false, reason: 'Specified SQLite ledger DB does not exist' };
+    }
+    return { found: true, dbPath: validated, label: sanitizeText(path.basename(validated), 64) };
+  }
+
+  const crewDir = resolveCrewConfigDir(env);
+  const dirStat = assertNotSymlinkIfExists(crewDir, 'CREW_CONFIG_DIR');
+  if (!dirStat || !dirStat.isDirectory()) {
+    return { found: false, reason: 'Crew SQLite ledger DB not found' };
+  }
+
+  for (const rel of CREW_SQLITE_CANDIDATES) {
+    const candidate = path.join(crewDir, rel);
+    const validated = validateSqliteDbPath(candidate);
+    if (validated) {
+      return { found: true, dbPath: validated, label: sanitizeText(path.basename(validated), 64) };
+    }
+  }
+
+  return { found: false, reason: 'Crew SQLite ledger DB not found' };
+}
+
+function runStaticSqliteJsonQuery(dbPath, sql, env, spawnFn) {
+  const execSpawn = typeof spawnFn === 'function' ? spawnFn : spawnSync;
+  const res = execSpawn('sqlite3', ['-readonly', '-json', dbPath, sql], {
+    shell: false,
+    env: scrubChildEnv(env),
+    timeout: SQLITE_TIMEOUT_MS,
+    maxBuffer: SQLITE_MAX_BUFFER_BYTES,
+    encoding: 'utf8',
+  });
+  if (res.error) {
+    return { ok: false, reason: res.error.code === 'ENOENT' ? 'sqlite3 binary not found' : 'sqlite3 execution failed', rows: [] };
+  }
+  if (res.status !== 0) {
+    return { ok: false, reason: `sqlite3 exited with code ${res.status}`, rows: [] };
+  }
+  const text = String(res.stdout || '').trim();
+  if (!text) return { ok: true, rows: [] };
+  try {
+    const parsed = JSON.parse(text);
+    return { ok: true, rows: Array.isArray(parsed) ? parsed : [] };
+  } catch {
+    return { ok: false, reason: 'sqlite3 returned invalid JSON', rows: [] };
+  }
+}
+
+function readCrewSqliteLedger(options = {}, env = process.env) {
+  const empty = {
+    available: false,
+    reason: null,
+    label: null,
+    tables: [],
+    rowCount: 0,
+    costUsd: 0,
+    inputTokens: 0,
+    outputTokens: 0,
+    totalTokens: 0,
+    vvPoints: 0,
+    failedRuns: 0,
+    unpricedUsage: [],
+  };
+
+  // Validate DB path first so symlinked DBs ALWAYS fail closed even if sqlite3 is absent.
+  const located = locateCrewSqliteDb(options, env);
+  if (!located.found) {
+    return { ...empty, reason: located.reason };
+  }
+
+  if (typeof options.spawnFn !== 'function') {
+    const sqliteBin = findExecutableOnPath('sqlite3', env);
+    if (!sqliteBin) {
+      return { ...empty, label: located.label, reason: 'sqlite3 binary not found on PATH' };
+    }
+  }
+
+  const listRes = runStaticSqliteJsonQuery(located.dbPath, SQL_LIST_TABLES, env, options.spawnFn);
+  if (!listRes.ok) {
+    return { ...empty, label: located.label, reason: listRes.reason };
+  }
+
+  const discoveredTables = listRes.rows
+    .map((r) => (isPlainObject(r) && typeof r.name === 'string' ? r.name.trim() : ''))
+    .filter((name) => Boolean(name) && Object.prototype.hasOwnProperty.call(STATIC_TABLE_QUERIES, name));
+
+  let rowCount = 0;
+  let costUsd = 0;
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let totalTokens = 0;
+  let vvPoints = 0;
+  let failedRuns = 0;
+  const unpricedUsage = [];
+  const queriedTables = [];
+
+  for (const tableName of discoveredTables) {
+    const staticSql = STATIC_TABLE_QUERIES[tableName];
+    const queryRes = runStaticSqliteJsonQuery(located.dbPath, staticSql, env, options.spawnFn);
+    if (!queryRes.ok) continue;
+    queriedTables.push(sanitizeText(tableName, 48));
+    for (const row of queryRes.rows) {
+      if (!isPlainObject(row)) continue;
+      rowCount += 1;
+      const usage = extractUsageFromRecord(row, `sqlite:${tableName}`);
+      if (usage) {
+        if (usage.explicitCostUsd !== null) costUsd += usage.explicitCostUsd;
+        inputTokens += usage.inputTokens;
+        outputTokens += usage.outputTokens;
+        totalTokens += usage.totalTokens;
+        if (usage.needsPricing) unpricedUsage.push(usage);
+      }
+      const vv = firstNonNegativeNumber(row, ['vv_points', 'vvPoints', 'vv_accepted', 'vv']);
+      if (vv !== null) vvPoints += vv;
+      const status = String(row.status || row.outcome || '').trim().toLowerCase();
+      if (status === 'failed' || status === 'error' || status === 'breached' || status === 'fail') {
+        failedRuns += 1;
+      }
+    }
+  }
+
+  return {
+    available: true,
+    reason: null,
+    label: located.label,
+    tables: queriedTables,
+    rowCount,
+    costUsd: round4(costUsd),
+    inputTokens: Math.floor(inputTokens),
+    outputTokens: Math.floor(outputTokens),
+    totalTokens: Math.floor(totalTokens),
+    vvPoints: round2(vvPoints),
+    failedRuns,
+    unpricedUsage,
+  };
+}
+
+function makeIntegrityError(message) {
+  const err = new Error(message);
+  err.code = 'DATASET_INTEGRITY_ERROR';
+  return err;
+}
+
+function isSafeRelativeBundlePath(relPath) {
+  if (typeof relPath !== 'string') return false;
+  const trimmed = relPath.trim();
+  if (!trimmed || trimmed.includes('\0')) return false;
+  if (path.isAbsolute(trimmed) || trimmed.startsWith('/') || trimmed.startsWith('\\')) return false;
+  if (/^[A-Za-z]:/.test(trimmed)) return false;
+  const parts = trimmed.split(/[\\/]+/);
+  if (parts.some((seg) => seg === '..' || seg === '')) return false;
+  return true;
+}
+
+/**
+ * Load and SHA-256-verify Crew's offline `$CREW_CONFIG_DIR/datasets/litellm-model-pricing/`
+ * bundle. Degrades gracefully when unsynced (zero inline pricing tables), and FAILS CLOSED
+ * (throws `DATASET_INTEGRITY_ERROR`) on symlink tampering, path traversal, or SHA-256 mismatch.
+ */
+function loadLitellmPricingDataset(env = process.env, options = {}) {
+  const datasetDir = options.pricingDatasetDir
+    ? path.resolve(options.pricingDatasetDir)
+    : path.join(resolveCrewConfigDir(env), 'datasets', 'litellm-model-pricing');
+
+  const dirStat = assertNotSymlinkIfExists(datasetDir, 'litellm-model-pricing dataset dir');
+  if (!dirStat) {
+    return {
+      available: false,
+      status: 'unsynced',
+      version: null,
+      pricingSource: 'none (unsynced)',
+      models: null,
+      hint: 'Run crew datasets sync --dataset litellm-model-pricing when online',
+    };
+  }
+  if (!dirStat.isDirectory()) {
+    throw makeIntegrityError('litellm-model-pricing dataset path is not a directory');
+  }
+
+  assertNoAncestorSymlinks(datasetDir, 'litellm-model-pricing dataset dir');
+  assertNoSymlinksInTree(datasetDir, 'litellm-model-pricing dataset dir');
+
+  const currentPath = path.join(datasetDir, 'current.json');
+  const currentStat = assertNotSymlinkIfExists(currentPath, 'litellm-model-pricing/current.json');
+  if (!currentStat) {
+    return {
+      available: false,
+      status: 'unsynced',
+      version: null,
+      pricingSource: 'none (unsynced)',
+      models: null,
+      hint: 'Run crew datasets sync --dataset litellm-model-pricing when online',
+    };
+  }
+
+  let pointer;
+  try {
+    pointer = JSON.parse(
+      readRegularFileBounded(currentPath, MAX_CONFIG_BYTES, 'litellm-model-pricing/current.json')
+    );
+  } catch (err) {
+    throw makeIntegrityError(`Invalid litellm-model-pricing/current.json: ${err.message}`);
+  }
+  if (!isPlainObject(pointer)) {
+    throw makeIntegrityError('litellm-model-pricing/current.json must be a JSON object');
+  }
+
+  let expectedSha256 = typeof pointer.sha256 === 'string' ? pointer.sha256.trim().toLowerCase() : '';
+  let relBundlePath =
+    pointer.file || pointer.path || pointer.bundle || pointer.bundlePath || null;
+
+  if (!relBundlePath && Array.isArray(pointer.files) && pointer.files.length > 0 && isPlainObject(pointer.files[0])) {
+    relBundlePath = pointer.files[0].path || pointer.files[0].file || null;
+    if (!expectedSha256 && typeof pointer.files[0].sha256 === 'string') {
+      expectedSha256 = pointer.files[0].sha256.trim().toLowerCase();
+    }
+  }
+
+  if (!/^[0-9a-f]{64}$/.test(expectedSha256)) {
+    throw makeIntegrityError('litellm-model-pricing/current.json missing valid 64-hex sha256 digest');
+  }
+  if (!isSafeRelativeBundlePath(relBundlePath)) {
+    throw makeIntegrityError('litellm-model-pricing/current.json contains unsafe bundle path');
+  }
+
+  const resolvedBundlePath = assertContainedPath(
+    datasetDir,
+    path.join(datasetDir, relBundlePath),
+    'litellm-model-pricing bundle'
+  );
+  const rawBundle = readRegularFileBounded(
+    resolvedBundlePath,
+    MAX_PRICING_BUNDLE_BYTES,
+    'litellm-model-pricing bundle'
+  );
+
+  const actualSha256 = crypto.createHash('sha256').update(rawBundle, 'utf8').digest('hex');
+  const expectedBuf = Buffer.from(expectedSha256, 'hex');
+  const actualBuf = Buffer.from(actualSha256, 'hex');
+  if (expectedBuf.length !== actualBuf.length || !crypto.timingSafeEqual(expectedBuf, actualBuf)) {
+    throw makeIntegrityError(
+      'Integrity check failed for litellm-model-pricing bundle: SHA-256 mismatch'
+    );
+  }
+
+  let bundleObj;
+  try {
+    bundleObj = JSON.parse(rawBundle);
+  } catch {
+    throw makeIntegrityError('Verified litellm-model-pricing bundle is not valid JSON');
+  }
+  if (!isPlainObject(bundleObj)) {
+    throw makeIntegrityError('Verified litellm-model-pricing bundle root must be a JSON object');
+  }
+
+  const models = isPlainObject(bundleObj.models)
+    ? bundleObj.models
+    : isPlainObject(bundleObj.prices)
+      ? bundleObj.prices
+      : bundleObj;
+  const version =
+    typeof pointer.version === 'string' && pointer.version.trim()
+      ? sanitizeText(pointer.version.trim(), 48)
+      : null;
+
+  return {
+    available: true,
+    status: 'verified',
+    version,
+    pricingSource: version ? `litellm-model-pricing:${version}` : 'litellm-model-pricing',
+    models,
+    hint: null,
+  };
+}
+
+function lookupModelPricing(models, modelName) {
+  if (!isPlainObject(models) || !modelName) return null;
+  if (isPlainObject(models[modelName])) return models[modelName];
+  const lower = modelName.toLowerCase();
+  const stripped = lower.includes('/') ? lower.slice(lower.lastIndexOf('/') + 1) : lower;
+  for (const [key, entry] of Object.entries(models)) {
+    if (!isPlainObject(entry)) continue;
+    const keyLower = key.toLowerCase();
+    if (keyLower === lower || keyLower === stripped || keyLower.endsWith(`/${stripped}`)) {
+      return entry;
+    }
+  }
+  return null;
+}
+
+function extractTokenRates(entry) {
+  if (!isPlainObject(entry)) return null;
+  let inRate = firstNonNegativeNumber(entry, ['input_cost_per_token', 'inputCostPerToken']);
+  let outRate = firstNonNegativeNumber(entry, ['output_cost_per_token', 'outputCostPerToken']);
+  if (inRate === null) {
+    const inPerM = firstNonNegativeNumber(entry, [
+      'input_cost_per_million',
+      'inputCostPerMillion',
+      'input_per_1m_usd',
+    ]);
+    if (inPerM !== null) inRate = inPerM / 1_000_000;
+  }
+  if (outRate === null) {
+    const outPerM = firstNonNegativeNumber(entry, [
+      'output_cost_per_million',
+      'outputCostPerMillion',
+      'output_per_1m_usd',
+    ]);
+    if (outPerM !== null) outRate = outPerM / 1_000_000;
+  }
+  if (inRate === null && outRate === null) return null;
+  return {
+    inputCostPerToken: inRate !== null ? inRate : outRate,
+    outputCostPerToken: outRate !== null ? outRate : inRate,
+  };
+}
+
+function estimateUnpricedModelBurnUsd(usageRecords, pricingModels) {
+  if (!Array.isArray(usageRecords) || usageRecords.length === 0 || !isPlainObject(pricingModels)) {
+    return { estimatedUsd: 0, pricedCount: 0, unpricedCount: Array.isArray(usageRecords) ? usageRecords.length : 0 };
+  }
+  let estimatedUsd = 0;
+  let pricedCount = 0;
+  let unpricedCount = 0;
+
+  for (const rec of usageRecords) {
+    const entry = lookupModelPricing(pricingModels, rec.model);
+    const rates = extractTokenRates(entry);
+    if (!rates) {
+      unpricedCount += 1;
+      continue;
+    }
+    let cost = 0;
+    if (rec.inputTokens > 0 || rec.outputTokens > 0) {
+      cost =
+        rec.inputTokens * rates.inputCostPerToken +
+        rec.outputTokens * rates.outputCostPerToken;
+    } else if (rec.totalTokens > 0) {
+      cost = rec.totalTokens * rates.inputCostPerToken;
+    }
+    if (Number.isFinite(cost) && cost >= 0) {
+      estimatedUsd += cost;
+      pricedCount += 1;
+    } else {
+      unpricedCount += 1;
+    }
+  }
+
+  return {
+    estimatedUsd: round4(estimatedUsd),
+    pricedCount,
+    unpricedCount,
+  };
+}
+
+function evaluateBudgetBurnAlert({ capUsd, burnUsd }) {
+  const safeCap = nonNegativeFinite(capUsd) !== null ? round2(capUsd) : DEFAULT_CHARTER.hardBudgetCapUsd;
+  const safeBurn = nonNegativeFinite(burnUsd) !== null ? round4(burnUsd) : 0;
+  const runwayUsd = round4(Math.max(0, safeCap - safeBurn));
+  const burnPct =
+    safeCap > 0 ? round2((safeBurn / safeCap) * 100) : safeBurn > 0 ? 100 : 0;
+
+  let status = 'ok';
+  let severity = 'none';
+  let triggered = false;
+  let message = `Spend $${safeBurn.toFixed(2)} / $${safeCap.toFixed(2)} cap (${burnPct.toFixed(1)}%), runway $${runwayUsd.toFixed(2)}.`;
+
+  if (burnPct >= BUDGET_CRITICAL_PCT || (safeCap === 0 && safeBurn > 0)) {
+    status = 'critical';
+    severity = 'critical';
+    triggered = true;
+    message = `CRITICAL budget breach: $${safeBurn.toFixed(2)} spent vs $${safeCap.toFixed(2)} cap (${burnPct.toFixed(1)}%).`;
+  } else if (burnPct >= BUDGET_WARN_PCT) {
+    status = 'warn';
+    severity = 'warn';
+    triggered = true;
+    message = `WARNING budget burn: $${safeBurn.toFixed(2)} spent vs $${safeCap.toFixed(2)} cap (${burnPct.toFixed(1)}%), runway $${runwayUsd.toFixed(2)}.`;
+  }
+
+  return {
+    status,
+    severity,
+    triggered,
+    capUsd: safeCap,
+    burnUsd: safeBurn,
+    runwayUsd,
+    burnPct,
+    thresholds: {
+      warnPct: BUDGET_WARN_PCT,
+      criticalPct: BUDGET_CRITICAL_PCT,
+    },
+    message: sanitizeText(message, 200),
+  };
+}
+
+function evaluateEnclaveViolations({
+  compartment,
+  enclaveId,
+  enclaveFlag,
+  allowNetworkFlag,
+  rawLedger,
+  rawCrewPolicy,
+  crewPolicy,
+  peers,
+  pacemaker,
+  inboxItems,
+  decisionLog,
+  env,
+}) {
+  const violations = [];
+  const add = (code, severity, source, message, extra = {}) => {
+    violations.push({
+      code,
+      severity,
+      source: sanitizeText(String(source || 'workspace'), 64),
+      message: sanitizeText(String(message || ''), 200),
+      ...extra,
+    });
+  };
+
+  const isRegulatedComp = REGULATED_COMPARTMENTS.has(compartment);
+  const isRegulated = isRegulatedComp || Boolean(enclaveId);
+  const enclaveActive = Boolean(enclaveFlag || isRegulated);
+
+  // 1. Regulated compartment without enclaveId
+  if (isRegulatedComp && !enclaveId) {
+    add(
+      'REGULATED_MISSING_ENCLAVE_ID',
+      'critical',
+      HEADHONCHO_FILE,
+      `Regulated compartment "${compartment}" requires a non-null enclaveId.`
+    );
+  }
+
+  // 2. Weakened Chairman Veto rails in raw .headhoncho.json (checked BEFORE sanitizeLedger coercion)
+  if (rawLedger && rawLedger.found && isPlainObject(rawLedger.parsed)) {
+    const rawVeto = isPlainObject(rawLedger.parsed.vetoRails) ? rawLedger.parsed.vetoRails : null;
+    for (const rail of NON_OVERRIDABLE_VETO_RAILS) {
+      if (rawVeto && rawVeto[rail] === false) {
+        add(
+          'WEAKENED_VETO_RAIL',
+          'critical',
+          rawLedger.source || HEADHONCHO_FILE,
+          `Non-overridable Chairman Veto rail vetoRails.${rail} is set to false.`,
+          { rail }
+        );
+      } else if (isRegulated && (!rawVeto || rawVeto[rail] !== true)) {
+        add(
+          'WEAKENED_VETO_RAIL',
+          'critical',
+          rawLedger.source || HEADHONCHO_FILE,
+          `Regulated enclave (${enclaveId || compartment}) requires vetoRails.${rail} === true.`,
+          { rail }
+        );
+      }
+    }
+  }
+
+  // 3. Compartment / enclave mismatch between .headhoncho.json and .crew.json
+  if (crewPolicy && crewPolicy.compartment) {
+    const crewRegulated = REGULATED_COMPARTMENTS.has(crewPolicy.compartment);
+    if (crewRegulated && compartment !== crewPolicy.compartment) {
+      add(
+        'COMPARTMENT_MISMATCH',
+        'critical',
+        CREW_POLICY_FILE,
+        `Policy .crew.json requires compartment "${crewPolicy.compartment}" but HeadHoncho ledger is "${compartment}".`
+      );
+    }
+  }
+  if (crewPolicy && crewPolicy.enclaveId && enclaveId && crewPolicy.enclaveId !== enclaveId) {
+    add(
+      'COMPARTMENT_MISMATCH',
+      'critical',
+      CREW_POLICY_FILE,
+      `Policy .crew.json enclaveId "${crewPolicy.enclaveId}" conflicts with ledger enclaveId "${enclaveId}".`
+    );
+  }
+
+  // 4. Cross-compartment bleed markings in commercial stores
+  if (!isRegulated) {
+    const bleedTargets = [];
+    if (rawLedger && rawLedger.found && rawLedger.parsed) {
+      bleedTargets.push([rawLedger.source || HEADHONCHO_FILE, rawLedger.parsed]);
+    }
+    if (rawCrewPolicy && rawCrewPolicy.found && rawCrewPolicy.parsed) {
+      bleedTargets.push([CREW_POLICY_FILE, rawCrewPolicy.parsed]);
+    }
+    if (pacemaker && pacemaker.found && pacemaker.raw) {
+      bleedTargets.push([PACEMAKER_FILE, pacemaker.raw]);
+    }
+    for (const [peerId, peerData] of Object.entries(peers || {})) {
+      bleedTargets.push([`.${peerId}.json`, peerData]);
+    }
+    if (Array.isArray(inboxItems) && inboxItems.length > 0) {
+      bleedTargets.push(['.rainmaker-inbox.jsonl', inboxItems]);
+    }
+    if (Array.isArray(decisionLog) && decisionLog.length > 0) {
+      bleedTargets.push(['DECISIONS.md', decisionLog]);
+    }
+
+    for (const [storeName, payload] of bleedTargets) {
+      const marking = findRegulatedMarking(payload);
+      if (marking) {
+        add(
+          'CROSS_COMPARTMENT_BLEED',
+          'critical',
+          storeName,
+          `Regulated marking "${sanitizeText(marking, 32)}" detected in commercial store ${storeName}.`,
+          { marking: sanitizeText(marking, 32) }
+        );
+      }
+      if (isPlainObject(payload)) {
+        const peerComp = typeof payload.compartment === 'string' ? payload.compartment.trim().toLowerCase() : '';
+        if (REGULATED_COMPARTMENTS.has(peerComp)) {
+          add(
+            'CROSS_COMPARTMENT_BLEED',
+            'critical',
+            storeName,
+            `Store ${storeName} declares regulated compartment "${peerComp}" inside commercial workspace.`
+          );
+        }
+      }
+    }
+  }
+
+  // 5. Active external network flags under --enclave or regulated compartment
+  if (enclaveActive) {
+    if (allowNetworkFlag) {
+      add(
+        'ENCLAVE_EXTERNAL_NETWORK_ACTIVE',
+        'critical',
+        'cli',
+        'External network flag cannot be enabled under --enclave or regulated compartment.'
+      );
+    }
+    const safeEnv = env || process.env;
+    for (const envKey of EXTERNAL_NETWORK_ENV_FLAGS) {
+      if (isTruthyEnvFlag(safeEnv[envKey])) {
+        add(
+          'ENCLAVE_EXTERNAL_NETWORK_ACTIVE',
+          'critical',
+          `env:${envKey}`,
+          `External network env flag ${envKey} is active under enclave mode.`
+        );
+      }
+    }
+    if (safeEnv.SLOP_SERVER_URL && String(safeEnv.SLOP_SERVER_URL).trim()) {
+      add(
+        'ENCLAVE_EXTERNAL_NETWORK_ACTIVE',
+        'critical',
+        'env:SLOP_SERVER_URL',
+        'External SLOP_SERVER_URL endpoint is set under enclave mode.'
+      );
+    }
+    const checkNetworkFields = (srcName, obj) => {
+      if (!isPlainObject(obj)) return;
+      const netMode = typeof obj.networkMode === 'string' ? obj.networkMode.trim().toLowerCase() : '';
+      if (
+        obj.allowExternalNetwork === true ||
+        obj.externalNetwork === true ||
+        obj.mcpExternalEnabled === true ||
+        netMode === 'online' ||
+        netMode === 'external'
+      ) {
+        add(
+          'ENCLAVE_EXTERNAL_NETWORK_ACTIVE',
+          'critical',
+          srcName,
+          `External network configuration enabled in ${srcName} under enclave mode.`
+        );
+      }
+    };
+    if (rawLedger && rawLedger.parsed) checkNetworkFields(rawLedger.source || HEADHONCHO_FILE, rawLedger.parsed);
+    if (rawCrewPolicy && rawCrewPolicy.parsed) checkNetworkFields(CREW_POLICY_FILE, rawCrewPolicy.parsed);
+  }
+
+  return violations;
+}
+
+function sanitizeValueDeep(value, maxStrLen = 200, depth = 0) {
+  if (depth > 8 || value === null || value === undefined) return value;
+  if (typeof value === 'boolean' || typeof value === 'number') return value;
+  if (typeof value === 'string') {
+    // Preserve valid ISO-8601 UTC timestamps verbatim while sanitizing all other strings.
+    if (/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,6})?Z$/.test(value)) {
+      return value;
+    }
+    return sanitizeText(value, maxStrLen);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => sanitizeValueDeep(item, maxStrLen, depth + 1));
+  }
+  if (typeof value === 'object') {
+    const out = {};
+    for (const [k, v] of Object.entries(value)) {
+      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+      out[k] = sanitizeValueDeep(v, maxStrLen, depth + 1);
+    }
+    return out;
+  }
+  return sanitizeText(String(value), maxStrLen);
+}
+
+function serializedBytes(obj) {
+  return Buffer.byteLength(JSON.stringify(obj) + '\n', 'utf8');
+}
+
+function cloneJson(obj) {
+  return JSON.parse(JSON.stringify(obj));
+}
+
+function truncateStringField(str, maxLen) {
+  const s = String(str || '');
+  if (s.length <= maxLen) return s;
+  if (maxLen <= 3) return s.slice(0, maxLen);
+  return s.slice(0, maxLen - 3).trimEnd() + '...';
+}
+
+/**
+ * Deterministically cap the JSON payload to `<= maxBytes` UTF-8 bytes without
+ * dropping required top-level schema keys (`brief`, `roi`, `alerts`, `sources`, `truncated`).
+ */
+function boundPayloadToMaxBytes(fullReport, maxBytes = MAX_STDOUT_BYTES) {
+  const cap = Number.isInteger(maxBytes) && maxBytes >= 512 ? Math.min(maxBytes, MAX_STDOUT_BYTES) : MAX_STDOUT_BYTES;
+  const candidate = cloneJson(fullReport);
+  candidate.truncated = false;
+
+  if (serializedBytes(candidate) <= cap) {
+    return candidate;
+  }
+
+  candidate.truncated = true;
+
+  // Stage 1: Progressively trim source detail arrays while preserving counts
+  const detailLimits = [5, 2, 0];
+  for (const limit of detailLimits) {
+    if (candidate.sources) {
+      if (candidate.sources.pacemaker && Array.isArray(candidate.sources.pacemaker.stalledTasks)) {
+        candidate.sources.pacemaker.stalledTasks = candidate.sources.pacemaker.stalledTasks.slice(0, limit);
+      }
+      if (candidate.sources.peers && Array.isArray(candidate.sources.peers.failingGates)) {
+        candidate.sources.peers.failingGates = candidate.sources.peers.failingGates.slice(0, limit);
+      }
+      if (candidate.sources.peers && Array.isArray(candidate.sources.peers.active)) {
+        candidate.sources.peers.active = candidate.sources.peers.active.slice(0, Math.max(limit, 0));
+      }
+      if (candidate.sources.sqlite && Array.isArray(candidate.sources.sqlite.tables)) {
+        candidate.sources.sqlite.tables = candidate.sources.sqlite.tables.slice(0, limit);
+      }
+      if (candidate.sources.inbox && Array.isArray(candidate.sources.inbox.urgent)) {
+        candidate.sources.inbox.urgent = candidate.sources.inbox.urgent.slice(0, limit);
+      }
+      if (candidate.sources.decisions && Array.isArray(candidate.sources.decisions.recent)) {
+        candidate.sources.decisions.recent = candidate.sources.decisions.recent.slice(0, limit);
+      }
+    }
+    if (serializedBytes(candidate) <= cap) return candidate;
+  }
+
+  // Stage 2: Trim enclaveViolations list progressively
+  const alertLimits = [8, 4, 2, 1];
+  for (const limit of alertLimits) {
+    if (candidate.alerts && Array.isArray(candidate.alerts.enclaveViolations)) {
+      if (candidate.alerts.enclaveViolations.length > limit) {
+        candidate.alerts.enclaveViolations = candidate.alerts.enclaveViolations.slice(0, limit);
+      }
+    }
+    if (serializedBytes(candidate) <= cap) return candidate;
+  }
+
+  // Stage 3: Shrink brief strings & alert messages progressively
+  const strLimits = [320, 180, 110, 64, 36];
+  for (const maxLen of strLimits) {
+    if (candidate.brief) {
+      for (const k of ['done', 'waitingOnYou', 'failed', 'cost']) {
+        if (typeof candidate.brief[k] === 'string') {
+          candidate.brief[k] = truncateStringField(candidate.brief[k], maxLen);
+        }
+      }
+    }
+    if (candidate.alerts && candidate.alerts.budgetBurn && typeof candidate.alerts.budgetBurn.message === 'string') {
+      candidate.alerts.budgetBurn.message = truncateStringField(candidate.alerts.budgetBurn.message, maxLen);
+    }
+    if (candidate.alerts && Array.isArray(candidate.alerts.enclaveViolations)) {
+      for (const v of candidate.alerts.enclaveViolations) {
+        if (v && typeof v.message === 'string') {
+          v.message = truncateStringField(v.message, Math.min(maxLen, 96));
+        }
+      }
+    }
+    if (candidate.sources && candidate.sources.rainmaker && typeof candidate.sources.rainmaker.activeOutcome === 'string') {
+      candidate.sources.rainmaker.activeOutcome = truncateStringField(
+        candidate.sources.rainmaker.activeOutcome,
+        Math.min(maxLen, 64)
+      );
+    }
+    if (serializedBytes(candidate) <= cap) return candidate;
+  }
+
+  // Stage 4: Compact sources to scalar presence/count summary if still above cap
+  if (candidate.sources) {
+    candidate.sources = {
+      ledgerFound: Boolean(candidate.sources.ledger && candidate.sources.ledger.found),
+      crewPolicyFound: Boolean(candidate.sources.crewPolicy && candidate.sources.crewPolicy.found),
+      peerCount: (candidate.sources.peers && candidate.sources.peers.count) || 0,
+      inboxPending: (candidate.sources.inbox && candidate.sources.inbox.pending) || 0,
+      decisionLogCount: (candidate.sources.decisionLog && candidate.sources.decisionLog.count) || 0,
+      vibesExists: Boolean(candidate.sources.vibes && candidate.sources.vibes.exists),
+      sqliteAvailable: Boolean(candidate.sources.sqlite && candidate.sources.sqlite.available),
+    };
+  }
+  if (serializedBytes(candidate) <= cap) return candidate;
+
+  // Final emergency guard: drop remaining alert details while retaining count & required schema
+  if (candidate.alerts && Array.isArray(candidate.alerts.enclaveViolations)) {
+    candidate.alerts.enclaveViolations = [];
+  }
+  return candidate;
+}
+
+/**
+ * Core deterministic executive rollup aggregator.
+ */
+function buildExecutiveRollup(root = process.cwd(), options = {}, env = process.env) {
+  const baseRoot = path.resolve(root || process.cwd());
+  const safeEnv = env || process.env;
+  const opts = isPlainObject(options) ? options : {};
+
+  // 1. Read workspace governance & peer stores (strictly read-only)
+  const rawLedger = readRawHeadhonchoStore(baseRoot, safeEnv);
+  const ledger = readLedger(baseRoot, safeEnv) || sanitizeLedger({});
+  const rawCrewPolicy = readRawJsonStore(
+    path.join(baseRoot, CREW_POLICY_FILE),
+    MAX_CONFIG_BYTES,
+    CREW_POLICY_FILE
+  );
+  const crewPolicy = readCrewPolicy(baseRoot);
+  const resolvedMode = resolveOperatingMode(ledger, crewPolicy);
+  const { peers, inboxPending, inboxTotal } = readCrewPeerStores(baseRoot);
+  const inboxItems = readInbox(baseRoot);
+  const decisionLog = readDecisionLog(baseRoot);
+  const vibes = readVibesSummary(baseRoot);
+  const vibesModelUsage = vibes.exists ? readVibesModelUsage(baseRoot) : { unpricedUsage: [], extraTokens: 0 };
+  const pacemaker = readPacemakerStore(baseRoot);
+  const rainmaker = summarizeRainmakerStore(peers.rainmaker);
+  const spark = readSparkConfig(baseRoot);
+  const guardStats = readGuardStats(safeEnv);
+
+  // 2. Optional read-only Crew SQLite ledger
+  const sqlite = readCrewSqliteLedger(
+    { dbPath: opts.dbPath || null, spawnFn: opts.spawnFn },
+    safeEnv
+  );
+
+  // 3. Optional SHA-256-verified offline litellm-model-pricing dataset
+  // Always validate if present so tampered SHA-256 fails closed immediately.
+  const pricing = loadLitellmPricingDataset(safeEnv, {
+    pricingDatasetDir: opts.pricingDatasetDir || null,
+  });
+
+  // 4. Budget-burn, ROI (`VV / 1M tok`), and cap runway
+  const capUsd = computeEffectiveBudgetCap(ledger, crewPolicy);
+  const peerTelemetry = extractPeerTelemetry(peers, pacemaker);
+
+  const allUnpricedUsage = [...vibesModelUsage.unpricedUsage, ...sqlite.unpricedUsage];
+  const pricingEstimate = pricing.available
+    ? estimateUnpricedModelBurnUsd(allUnpricedUsage, pricing.models)
+    : { estimatedUsd: 0, pricedCount: 0, unpricedCount: allUnpricedUsage.length };
+
+  const estimatedBurnUsd = round4(
+    (vibes.costUsd || 0) +
+      (sqlite.costUsd || 0) +
+      (peerTelemetry.spendUsd || 0) +
+      (pricingEstimate.estimatedUsd || 0)
+  );
+  const capRunwayUsd = round4(Math.max(0, capUsd - estimatedBurnUsd));
+
+  const ledgerVv = round2(
+    (ledger.vvAccepted || []).reduce((sum, rec) => sum + (Number(rec.vvPoints) || 0), 0)
+  );
+  const totalVv = round2(ledgerVv + (sqlite.vvPoints || 0));
+  const totalTokens = Math.floor(
+    (vibes.tokens || 0) +
+      (vibesModelUsage.extraTokens || 0) +
+      (sqlite.totalTokens || 0) +
+      (peerTelemetry.tokens || 0)
+  );
+  const vvPerMillionTokens =
+    totalTokens > 0 ? round4((totalVv / totalTokens) * 1_000_000) : null;
+
+  const budgetBurnAlert = evaluateBudgetBurnAlert({
+    capUsd,
+    burnUsd: estimatedBurnUsd,
+  });
+
+  // 5. Enclave & compartment-wall violations
+  const rawCompFromLedger =
+    rawLedger.parsed && typeof rawLedger.parsed.compartment === 'string'
+      ? rawLedger.parsed.compartment.trim().toLowerCase()
+      : null;
+  const activeCompartment =
+    (rawCompFromLedger && COMPARTMENTS.includes(rawCompFromLedger) ? rawCompFromLedger : null) ||
+    ledger.compartment ||
+    (crewPolicy && crewPolicy.compartment) ||
+    'commercial';
+  const activeEnclaveId = ledger.enclaveId || (crewPolicy && crewPolicy.enclaveId) || null;
+
+  const enclaveViolations = evaluateEnclaveViolations({
+    compartment: activeCompartment,
+    enclaveId: activeEnclaveId,
+    enclaveFlag: Boolean(opts.enclave),
+    allowNetworkFlag: Boolean(opts.allowNetwork),
+    rawLedger,
+    rawCrewPolicy,
+    crewPolicy,
+    peers,
+    pacemaker,
+    inboxItems,
+    decisionLog,
+    env: safeEnv,
+  });
+
+  // 6. Active peer gate status & mobile approval pings
+  const activePeerIds = Object.keys(peers).sort();
+  if (pacemaker.found && !activePeerIds.includes('pacemaker')) {
+    activePeerIds.push('pacemaker');
+    activePeerIds.sort();
+  }
+  const failingGates = [];
+  for (const peerId of Object.keys(peers).sort()) {
+    if (peerHasActiveGateFail(peerId, peers)) {
+      failingGates.push((PEER_DOMAINS[peerId] || { label: peerId }).label);
+    }
+  }
+
+  const enclaveTag = activeEnclaveId ? `${activeCompartment}/${activeEnclaveId}` : activeCompartment;
+  const mobilePings = [];
+  const waitingDecisions = (ledger.decisions || [])
+    .filter(
+      (d) => d.vetoCheck === 'blocked' || d.nextOwner === 'chairman' || d.nextOwner === 'ceo'
+    )
+    .slice(-5);
+  for (const d of waitingDecisions) {
+    mobilePings.push(
+      formatMobileApprovalPing({
+        what: d.topic || d.decision || `Approve ${d.id}`,
+        where: `${enclaveTag}/${d.id}`,
+        diffLink: `diff:.headhoncho.json#${d.id}`,
+      })
+    );
+  }
+  const urgentInbox = inboxItems
+    .filter(
+      (it) =>
+        (!it.status || it.status === 'pending' || it.status === 'proposed') &&
+        (it.isSafeGateFailure === true || /breach|p0|pushback|veto/i.test(String(it.kind || '')))
+    )
+    .slice(-5);
+  for (const it of urgentInbox) {
+    mobilePings.push(
+      formatMobileApprovalPing({
+        what: it.summary || `Triage ${it.id || 'inbox item'}`,
+        where: it.boundary || it.from || 'inbox',
+        diffLink: `diff:.rainmaker-inbox.jsonl#${it.id || 'pending'}`,
+      })
+    );
+  }
+
+  // 7. Deterministic delta digest (excludes generatedAtIso, briefSnapshots, and synthetic timestamps for idempotency)
+  const digestPayload = {
+    ledger: {
+      shared: ledger.shared,
+      persona: ledger.persona,
+      mode: resolvedMode.mode,
+      posture: resolvedMode.posture,
+      teamSlug: ledger.teamSlug,
+      enclaveId: activeEnclaveId,
+      compartment: activeCompartment,
+      charter: ledger.charter,
+      vetoRails: ledger.vetoRails,
+      decisions: (ledger.decisions || []).map((d) => ({
+        id: d.id,
+        mode: d.mode,
+        posture: d.posture,
+        topic: d.topic,
+        decision: d.decision,
+        dissentNoted: d.dissentNoted,
+        budgetDeltaUsd: d.budgetDeltaUsd,
+        vvAccepted: d.vvAccepted,
+        nextOwner: d.nextOwner,
+        charterAligned: d.charterAligned,
+        vetoCheck: d.vetoCheck,
+        proof: d.proof,
+      })),
+      vvAccepted: (ledger.vvAccepted || []).map((v) => ({
+        taskId: v.taskId,
+        vvPoints: v.vvPoints,
+        acceptedBy: v.acceptedBy,
+        proof: v.proof,
+        verified: v.verified,
+      })),
+    },
+    crewPolicy,
+    peers,
+    pacemaker: {
+      found: pacemaker.found,
+      cadence: pacemaker.cadence,
+      activeSprint: pacemaker.activeSprint,
+      stalledCount: pacemaker.stalledCount,
+      stalledTasks: pacemaker.stalledTasks,
+      heartbeat: pacemaker.heartbeat,
+      burnVelocity: pacemaker.burnVelocity,
+      spendUsd: pacemaker.spendUsd,
+      tokens: pacemaker.tokens,
+    },
+    inboxPending,
+    inboxTotal,
+    decisionLogCount: decisionLog.length,
+    latestDecisionLog: decisionLog.length ? decisionLog[decisionLog.length - 1].line : null,
+    vibes,
+    sqlite: {
+      available: sqlite.available,
+      tables: sqlite.tables,
+      rowCount: sqlite.rowCount,
+      costUsd: sqlite.costUsd,
+      totalTokens: sqlite.totalTokens,
+      vvPoints: sqlite.vvPoints,
+      failedRuns: sqlite.failedRuns,
+    },
+    pricing: {
+      available: pricing.available,
+      pricingSource: pricing.pricingSource,
+      estimatedUsd: pricingEstimate.estimatedUsd,
+    },
+    enclaveViolations,
+    guardTotal: guardStats.total,
+    spark,
+  };
+
+  const digestHash = crypto
+    .createHash('sha256')
+    .update(stableStringify(digestPayload))
+    .digest('hex')
+    .slice(0, 16);
+
+  const snapshots = Array.isArray(ledger.briefSnapshots) ? ledger.briefSnapshots : [];
+  const lastSnapshot = snapshots.length > 0 ? snapshots[snapshots.length - 1] : null;
+  const changed = !(lastSnapshot && lastSnapshot.digestHash === digestHash);
+
+  // 8. Compose 4-part Board Brief (`done`, `waitingOnYou`, `failed`, `cost`)
+  const latestDec = ledger.decisions.length > 0 ? ledger.decisions[ledger.decisions.length - 1] : null;
+  const latestLog = decisionLog.length > 0 ? decisionLog[decisionLog.length - 1] : null;
+  const doneParts = [
+    `${totalVv} VV (${ledger.vvAccepted.length} accepted)`,
+    `${ledger.decisions.length} decision(s)${latestDec ? ` [${latestDec.id}: ${truncateStringField(latestDec.decision, 60)}]` : ''}`,
+    `${decisionLog.length} DECISIONS.md${latestLog ? ` [${truncateStringField(latestLog.call, 48)}]` : ''}`,
+    `Peers(${activePeerIds.length}): ${activePeerIds.length ? activePeerIds.join(', ') : 'none'}`,
+  ];
+  if (rainmaker.found) {
+    doneParts.push(
+      `RainMaker(backlog=${rainmaker.backlogCount}${rainmaker.valueScoreCutline !== null ? `, cutline=${rainmaker.valueScoreCutline}` : ''}${rainmaker.activeOutcome ? `, outcome=${truncateStringField(rainmaker.activeOutcome, 48)}` : ''})`
+    );
+  }
+  if (pacemaker.found) {
+    doneParts.push(
+      `PaceMaker(${pacemaker.activeSprint || 'active'}${pacemaker.cadence ? `, cadence=${pacemaker.cadence}` : ''}${pacemaker.stalledCount > 0 ? `, stalled=${pacemaker.stalledCount}` : ''})`
+    );
+  }
+  if (sqlite.available) {
+    doneParts.push(`SQLite(${sqlite.rowCount} rows across ${sqlite.tables.length} table(s))`);
+  }
+
+  const waitingParts = [];
+  if (mobilePings.length > 0) waitingParts.push(...mobilePings);
+  if (pacemaker.stalledCount > 0) {
+    waitingParts.push(
+      `PaceMaker stalled(${pacemaker.stalledCount}): ${pacemaker.stalledTasks.slice(0, 3).join(', ') || 'check .pacemaker.json'}`
+    );
+  }
+  if (waitingParts.length === 0) {
+    waitingParts.push(
+      inboxPending > 0
+        ? `None (${inboxPending}/${inboxTotal} non-blocking inbox item(s))`
+        : 'None'
+    );
+  }
+
+  const failedParts = [
+    failingGates.length > 0 ? `Gates(${failingGates.join(', ')})` : '0 failing gates',
+    `VIBES: ${vibes.verifiedCount}/${vibes.totalAnnotations} (${vibes.integrityOk ? 'PASS' : 'FAIL'})`,
+    `Guard Blocks: ${guardStats.total}`,
+  ];
+  if (sqlite.failedRuns > 0) failedParts.push(`SQLite failed: ${sqlite.failedRuns}`);
+  if (enclaveViolations.length > 0) failedParts.push(`Enclave violations: ${enclaveViolations.length}`);
+  if (budgetBurnAlert.triggered) {
+    failedParts.push(`Budget ${budgetBurnAlert.status.toUpperCase()}: ${budgetBurnAlert.burnPct}%`);
+  }
+
+  const vvPerMStr = vvPerMillionTokens !== null ? `${vvPerMillionTokens} VV/1M tok` : 'n/a VV/1M tok';
+  const costSummary = `$${estimatedBurnUsd.toFixed(2)} / $${capUsd.toFixed(2)} cap (${budgetBurnAlert.burnPct}%, runway $${capRunwayUsd.toFixed(2)}) | ${totalTokens} tok | ${vvPerMStr} | pricing: ${pricing.pricingSource}`;
+
+  const generatedAtIso =
+    typeof opts.nowIso === 'string' && /^\d{4}-\d{2}-\d{2}T/.test(opts.nowIso)
+      ? opts.nowIso
+      : new Date().toISOString();
+
+  // Optional snapshot persistence (only when explicitly requested via --save / persistSnapshot: true)
+  if (opts.persistSnapshot === true && changed) {
+    const summary = sanitizeText(
+      `${ledger.decisions.length} decision(s), ${decisionLog.length} DECISIONS.md, ${totalVv} VV, ${mobilePings.length} waiting, ${failingGates.length} failing gate(s), $${estimatedBurnUsd.toFixed(2)}/$${capUsd.toFixed(2)} spend`,
+      220
+    );
+    const snap = sanitizeBriefSnapshot(
+      {
+        id: `BRIEF-${String(snapshots.length + 1).padStart(2, '0')}`,
+        timestampIso: generatedAtIso,
+        digestHash,
+        summary,
+      },
+      snapshots.length
+    );
+    writeLedger(baseRoot, { briefSnapshots: [...snapshots, snap].slice(-30) }, safeEnv);
+  }
+
+  const fullReport = sanitizeValueDeep(
+    {
+      schemaVersion: SCHEMA_VERSION,
+      generatedAtIso,
+      changed,
+      digestHash,
+      previousHash: lastSnapshot ? lastSnapshot.digestHash : null,
+      persona: personaLabel(ledger.persona),
+      mode: resolvedMode.mode,
+      posture: resolvedMode.posture,
+      compartment: activeCompartment,
+      enclaveId: activeEnclaveId,
+      brief: {
+        done: doneParts.join(' | '),
+        waitingOnYou: waitingParts.join(' ; '),
+        failed: failedParts.join(' | '),
+        cost: costSummary,
+      },
+      roi: {
+        totalVv,
+        totalTokens,
+        vvPerMillionTokens,
+        estimatedBurnUsd,
+        capRunwayUsd,
+        pricingSource: pricing.pricingSource,
+      },
+      alerts: {
+        budgetBurn: budgetBurnAlert,
+        enclaveViolations,
+      },
+      sources: {
+        ledger: {
+          found: rawLedger.found,
+          decisionsCount: ledger.decisions.length,
+          vvAcceptedCount: ledger.vvAccepted.length,
+        },
+        crewPolicy: {
+          found: Boolean(crewPolicy),
+          escalationThreshold: crewPolicy ? crewPolicy.escalationThreshold : null,
+          missionBudgetCapUsd: crewPolicy ? crewPolicy.missionBudgetCapUsd : null,
+        },
+        rainmaker,
+        pacemaker: {
+          found: pacemaker.found,
+          cadence: pacemaker.cadence,
+          activeSprint: pacemaker.activeSprint,
+          stalledCount: pacemaker.stalledCount,
+          stalledTasks: pacemaker.stalledTasks,
+          heartbeat: pacemaker.heartbeat,
+          burnVelocity: pacemaker.burnVelocity,
+        },
+        peers: {
+          count: activePeerIds.length,
+          active: activePeerIds,
+          failingGates,
+        },
+        inbox: {
+          pending: inboxPending,
+          total: inboxTotal,
+          urgent: urgentInbox.map((it) => ({
+            id: sanitizeText(String(it.id || ''), 32),
+            from: sanitizeText(String(it.from || ''), 32),
+            kind: sanitizeText(String(it.kind || ''), 40),
+            summary: sanitizeText(String(it.summary || ''), 120),
+          })),
+        },
+        decisionLog: {
+          count: decisionLog.length,
+        },
+        vibes: {
+          exists: vibes.exists,
+          tokens: (vibes.tokens || 0) + (vibesModelUsage.extraTokens || 0),
+          costUsd: vibes.costUsd,
+          verifiedCount: vibes.verifiedCount,
+          totalAnnotations: vibes.totalAnnotations,
+          integrityOk: vibes.integrityOk,
+          integrityReason: vibes.integrityReason,
+        },
+        sqlite: {
+          available: sqlite.available,
+          reason: sqlite.reason,
+          label: sqlite.label,
+          tables: sqlite.tables,
+          rowCount: sqlite.rowCount,
+          costUsd: sqlite.costUsd,
+          totalTokens: sqlite.totalTokens,
+          vvPoints: sqlite.vvPoints,
+          failedRuns: sqlite.failedRuns,
+        },
+        pricing: {
+          available: pricing.available,
+          status: pricing.status,
+          pricingSource: pricing.pricingSource,
+          estimatedUsd: pricingEstimate.estimatedUsd,
+          pricedRecords: pricingEstimate.pricedCount,
+          unpricedRecords: pricingEstimate.unpricedCount,
+          hint: pricing.hint,
+        },
+        spark: {
+          found: spark.found,
+          source: spark.source,
+          sparkCount: spark.sparkCount,
+        },
+      },
+      truncated: false,
+    },
+    320
+  );
+
+  // Write full untruncated sanitized diagnostics when --out or --write-local is requested.
+  let exportedRelative = null;
+  if (opts.outPath) {
+    const resolvedOut = path.resolve(opts.outPath);
+    writeAtomicNoFollow(
+      resolvedOut,
+      JSON.stringify(fullReport, null, 2) + '\n',
+      'rollup --out report',
+      0o600
+    );
+    exportedRelative = sanitizeText(path.basename(resolvedOut), 96);
+  } else if (opts.writeLocal) {
+    const localDir = path.join(baseRoot, '.local');
+    const localFile = assertContainedPath(
+      localDir,
+      path.join(localDir, `headhoncho-rollup-${digestHash}.json`),
+      '.local rollup output'
+    );
+    writeAtomicNoFollow(
+      localFile,
+      JSON.stringify(fullReport, null, 2) + '\n',
+      '.local rollup output',
+      0o600
+    );
+    exportedRelative = `.local/headhoncho-rollup-${digestHash}.json`;
+  }
+
+  const maxBytes = opts.maxBytes !== undefined ? Number(opts.maxBytes) : MAX_STDOUT_BYTES;
+  const bounded = boundPayloadToMaxBytes(fullReport, maxBytes);
+
+  return {
+    bounded,
+    full: fullReport,
+    exportedFile: exportedRelative,
+  };
+}
+
+function formatTextSummary(report) {
+  const enclaveTag = report.enclaveId
+    ? `${report.compartment}/${report.enclaveId}`
+    : report.compartment;
+  const lines = [
+    `60s Delta-Only Board Brief (${report.persona || 'HeadHoncho'} · ${report.mode} [${report.posture}] · ${enclaveTag})`,
+    `Digest: ${report.digestHash} (changed=${report.changed})`,
+    `- Done: ${report.brief.done}`,
+    `- Waiting on You: ${report.brief.waitingOnYou}`,
+    `- Failed: ${report.brief.failed}`,
+    `- Cost: ${report.brief.cost}`,
+    `Alerts: budgetBurn=${report.alerts.budgetBurn.status} (${report.alerts.budgetBurn.burnPct}%), enclaveViolations=${report.alerts.enclaveViolations.length}`,
+  ];
+  return lines.join('\n') + '\n';
+}
+
+function parseCliArgs(argv = []) {
+  const opts = {
+    cwd: process.cwd(),
+    dbPath: null,
+    enclave: false,
+    allowNetwork: false,
+    asJson: false,
+    persistSnapshot: false,
+    outPath: null,
+    writeLocal: false,
+    maxBytes: MAX_STDOUT_BYTES,
+    help: false,
+  };
+
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = String(argv[i]);
+    if (arg === '--json') {
+      opts.asJson = true;
+    } else if (arg === '--no-save') {
+      opts.persistSnapshot = false;
+    } else if (arg === '--save') {
+      opts.persistSnapshot = true;
+    } else if (arg === '--enclave') {
+      opts.enclave = true;
+    } else if (arg === '--allow-network' || arg === '--online') {
+      opts.allowNetwork = true;
+    } else if (arg === '--write-local') {
+      opts.writeLocal = true;
+    } else if (arg === '-h' || arg === '--help') {
+      opts.help = true;
+    } else if (arg === '--cwd') {
+      if (i + 1 >= argv.length) throw new Error('Missing value for --cwd');
+      opts.cwd = argv[++i];
+    } else if (arg.startsWith('--cwd=')) {
+      opts.cwd = arg.slice('--cwd='.length);
+    } else if (arg === '--db') {
+      if (i + 1 >= argv.length) throw new Error('Missing value for --db');
+      opts.dbPath = argv[++i];
+    } else if (arg.startsWith('--db=')) {
+      opts.dbPath = arg.slice('--db='.length);
+    } else if (arg === '--out') {
+      if (i + 1 >= argv.length) throw new Error('Missing value for --out');
+      opts.outPath = argv[++i];
+    } else if (arg.startsWith('--out=')) {
+      opts.outPath = arg.slice('--out='.length);
+    } else if (arg === '--max-bytes') {
+      if (i + 1 >= argv.length) throw new Error('Missing value for --max-bytes');
+      const n = Number(argv[++i]);
+      if (!Number.isInteger(n) || n < 512 || n > MAX_STDOUT_BYTES) {
+        throw new Error(`Invalid --max-bytes: expected integer in [512, ${MAX_STDOUT_BYTES}]`);
+      }
+      opts.maxBytes = n;
+    } else if (arg.startsWith('--max-bytes=')) {
+      const n = Number(arg.slice('--max-bytes='.length));
+      if (!Number.isInteger(n) || n < 512 || n > MAX_STDOUT_BYTES) {
+        throw new Error(`Invalid --max-bytes: expected integer in [512, ${MAX_STDOUT_BYTES}]`);
+      }
+      opts.maxBytes = n;
+    } else {
+      throw new Error(`Unknown option: ${sanitizeText(arg, 48)}`);
+    }
+  }
+  return opts;
+}
+
+function printHelp() {
+  const text = [
+    'Usage: node engine/rollup.js [options]',
+    '',
+    'Deterministic, read-only HeadHoncho 60-second Delta-Only Board Brief rollup.',
+    '',
+    'Options:',
+    '  --cwd <dir>         Target workspace directory (default: current directory)',
+    '  --db <path>         Optional Crew SQLite ledger DB path (read-only, no symlinks)',
+    '  --enclave           Enforce enclave isolation checks (flags active external network)',
+    '  --json              Emit bounded JSON (<= 8192 UTF-8 bytes) to stdout',
+    '  --no-save           Do not persist brief snapshot to .headhoncho.json (default)',
+    '  --save              Persist delta brief snapshot to .headhoncho.json when changed',
+    '  --out <path>        Write full sanitized report atomically to <path> (no symlinks)',
+    '  --write-local       Write full sanitized report to .local/headhoncho-rollup-<hash>.json',
+    '  --max-bytes <n>     Override stdout JSON cap in [512, 8192] (default: 8192)',
+    '  -h, --help          Show this help message',
+  ].join('\n');
+  process.stdout.write(text + '\n');
+}
+
+function main(argv = process.argv.slice(2)) {
+  let opts;
+  try {
+    opts = parseCliArgs(argv);
+  } catch (err) {
+    process.stderr.write(`Error: ${sanitizeText(err.message, 200)}\n`);
+    process.exitCode = 2;
+    return;
+  }
+
+  if (opts.help) {
+    printHelp();
+    return;
+  }
+
+  try {
+    const result = buildExecutiveRollup(opts.cwd, opts, process.env);
+    if (opts.asJson) {
+      const out = JSON.stringify(result.bounded) + '\n';
+      process.stdout.write(out);
+    } else {
+      process.stdout.write(formatTextSummary(result.bounded));
+    }
+  } catch (err) {
+    const cleanMsg = sanitizeText(err && err.message ? err.message : 'Rollup failed', 220);
+    const code = (err && err.code) || 'ROLLUP_ERROR';
+    if (opts.asJson) {
+      process.stdout.write(JSON.stringify({ error: cleanMsg, code }) + '\n');
+    } else {
+      process.stderr.write(`Error [${code}]: ${cleanMsg}\n`);
+    }
+    process.exitCode = 1;
+  }
+}
+
+if (require.main === module) {
+  main();
+}
+
+module.exports = {
+  SCHEMA_VERSION,
+  MAX_STDOUT_BYTES,
+  BUDGET_WARN_PCT,
+  BUDGET_CRITICAL_PCT,
+  SCRUBBED_ENV_KEYS,
+  CREW_SQLITE_CANDIDATES,
+  SQL_LIST_TABLES,
+  STATIC_TABLE_QUERIES,
+  NON_OVERRIDABLE_VETO_RAILS,
+  scrubChildEnv,
+  computeEffectiveBudgetCap,
+  readPacemakerStore,
+  summarizeRainmakerStore,
+  validateSqliteDbPath,
+  readCrewSqliteLedger,
+  loadLitellmPricingDataset,
+  estimateUnpricedModelBurnUsd,
+  evaluateBudgetBurnAlert,
+  evaluateEnclaveViolations,
+  boundPayloadToMaxBytes,
+  buildExecutiveRollup,
+  parseCliArgs,
+  formatTextSummary,
+  findSensitiveMatch,
+};
