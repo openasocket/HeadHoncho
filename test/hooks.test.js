@@ -117,6 +117,23 @@ function makeSandbox(prefix = 'hh-hooks-') {
   };
 }
 
+function runIsolatedGit(args, cwd, env) {
+  return execFileSync(
+    'git',
+    ['-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false', ...args],
+    {
+      cwd,
+      env: {
+        ...(env || {}),
+        PATH: (env && env.PATH) || process.env.PATH || '/usr/bin:/bin',
+        GIT_CONFIG_NOSYSTEM: '1',
+        GIT_CONFIG_GLOBAL: os.devNull,
+        GIT_TERMINAL_PROMPT: '0',
+      },
+    }
+  );
+}
+
 function runHookProcess(scriptName, stdinPayload, env, cwd) {
   const scriptPath = path.join(HOOKS_DIR, scriptName);
   const effEnv = { ...(env || {}) };
@@ -1020,7 +1037,7 @@ test('appendInboxProposal, checkCrewStoreJson, share on/off relocation, and guar
   const sb = makeSandbox('hh-guards-');
   try {
     // Initialize a real temp git repo for share off <-> share on tests
-    execFileSync('git', ['init', '-q'], { cwd: sb.repo });
+    runIsolatedGit(['init', '-q'], sb.repo, sb.env);
     writeLedger(sb.repo, { persona: 'mike', mode: 'acting-ceo' }, sb.env);
     assert.equal(fs.existsSync(sharedLedgerFile(sb.repo)), true);
 
@@ -1800,16 +1817,16 @@ test('Operational Upgrade: Worktree-Only Autopilot Lock (INV-LLM-06) blocks prim
   const sb = makeSandbox('hh-worktree-');
   try {
     // Initialize a real primary git checkout with an initial commit
-    execFileSync('git', ['init', '-q'], { cwd: sb.repo });
-    execFileSync('git', ['config', 'user.email', 'test@example.invalid'], { cwd: sb.repo });
-    execFileSync('git', ['config', 'user.name', 'Test Runner'], { cwd: sb.repo });
+    runIsolatedGit(['init', '-q'], sb.repo, sb.env);
+    runIsolatedGit(['config', 'user.email', 'test@example.invalid'], sb.repo, sb.env);
+    runIsolatedGit(['config', 'user.name', 'Test Runner'], sb.repo, sb.env);
     fs.writeFileSync(path.join(sb.repo, 'README.tmp'), 'init\n', 'utf8');
-    execFileSync('git', ['add', 'README.tmp'], { cwd: sb.repo });
-    execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: sb.repo });
+    runIsolatedGit(['add', 'README.tmp'], sb.repo, sb.env);
+    runIsolatedGit(['commit', '-q', '-m', 'init'], sb.repo, sb.env);
 
     // Create a real isolated linked git worktree beside primary repo inside sandbox
     const wtDir = path.join(sb.root, 'wt-isolated');
-    execFileSync('git', ['worktree', 'add', '-q', '-b', 'wt-autopilot', wtDir], { cwd: sb.repo });
+    runIsolatedGit(['worktree', 'add', '-q', '-b', 'wt-autopilot', wtDir], sb.repo, sb.env);
 
     // 1. Worktree detection: primary checkout (.git dir) -> false; linked worktree (.git file) -> true
     assert.equal(isIsolatedGitWorktree(sb.repo, sb.env), false);

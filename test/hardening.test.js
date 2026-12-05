@@ -659,12 +659,19 @@ test('autoPull refuses non-main branch, missing origin, and dirty tree; reports 
       GIT_AUTHOR_EMAIL: 'test@example.com',
       GIT_COMMITTER_NAME: 'Test',
       GIT_COMMITTER_EMAIL: 'test@example.com',
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_CONFIG_GLOBAL: os.devNull,
+      GIT_TERMINAL_PROMPT: '0',
     };
 
     const tempRepo = path.join(sb.root, 'temp-repo');
     fs.mkdirSync(tempRepo, { recursive: true });
     const runGit = (args) =>
-      spawnSync(realGit, args, { cwd: tempRepo, env: gitEnv, encoding: 'utf8' });
+      spawnSync(
+        realGit,
+        ['-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false', ...args],
+        { cwd: tempRepo, env: gitEnv, encoding: 'utf8' }
+      );
 
     assert.equal(runGit(['init', '-b', 'feature/test']).status, 0);
     fs.writeFileSync(path.join(tempRepo, 'a.txt'), 'init\n', 'utf8');
@@ -793,5 +800,68 @@ test('zero Math.random() calls remain in scripts/, hooks/, and lib/', () => {
         `Found forbidden Math.random() in ${dir}/${f}`
       );
     }
+  }
+});
+
+test('ephemeral test git commits disable commit.gpgsign so host signing config never hangs or breaks tests', () => {
+  // 1. Static guard: every test file that runs a git commit must explicitly disable commit.gpgsign
+  const testDir = path.join(REPO_ROOT, 'test');
+  for (const f of fs.readdirSync(testDir)) {
+    if (!f.endsWith('.test.js')) continue;
+    const content = fs.readFileSync(path.join(testDir, f), 'utf8');
+    if (/\[\s*['"]commit['"]|(?:execFileSync|spawnSync|execSync)\s*\([^)]*['"]git['"][^)]*['"]commit['"]/.test(content)) {
+      assert.match(
+        content,
+        /commit\.gpgsign=false|--no-gpg-sign/,
+        `test/${f} runs an ephemeral git commit without disabling commit.gpgsign`
+      );
+    }
+  }
+
+  // 2. Live proof: isolated git commit succeeds even when a global gitconfig forces failing SSH signing
+  const realGit = installer.findBinaryOnPath('git', process.env);
+  if (!realGit) return;
+  const sb = makeSandbox('hh-gpgsign-');
+  try {
+    const poisonedGlobalCfg = path.join(sb.root, 'poisoned-gitconfig');
+    fs.writeFileSync(
+      poisonedGlobalCfg,
+      [
+        '[commit]',
+        '\tgpgsign = true',
+        '[gpg]',
+        '\tformat = ssh',
+        '[gpg "ssh"]',
+        '\tprogram = /nonexistent/ssh-signer-that-must-never-run',
+        '',
+      ].join('\n'),
+      'utf8'
+    );
+    const repoDir = path.join(sb.root, 'repo');
+    fs.mkdirSync(repoDir, { recursive: true });
+    const envWithPoison = {
+      ...sb.env,
+      PATH: process.env.PATH || '/usr/bin:/bin',
+      GIT_AUTHOR_NAME: 'Test',
+      GIT_AUTHOR_EMAIL: 'test@example.invalid',
+      GIT_COMMITTER_NAME: 'Test',
+      GIT_COMMITTER_EMAIL: 'test@example.invalid',
+      GIT_CONFIG_GLOBAL: poisonedGlobalCfg,
+      GIT_CONFIG_NOSYSTEM: '1',
+      GIT_TERMINAL_PROMPT: '0',
+    };
+    const run = (args) =>
+      spawnSync(
+        realGit,
+        ['-c', 'commit.gpgsign=false', '-c', 'tag.gpgsign=false', ...args],
+        { cwd: repoDir, env: envWithPoison, encoding: 'utf8', timeout: 10000 }
+      );
+    assert.equal(run(['init', '-q']).status, 0);
+    fs.writeFileSync(path.join(repoDir, 'probe.txt'), 'ok\n', 'utf8');
+    assert.equal(run(['add', 'probe.txt']).status, 0);
+    const commitRes = run(['commit', '-q', '-m', 'probe']);
+    assert.equal(commitRes.status, 0, commitRes.stderr);
+  } finally {
+    sb.cleanup();
   }
 });
