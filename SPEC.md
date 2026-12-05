@@ -6,7 +6,7 @@ This document specifies the architecture, governance contracts, security rails, 
 - **Repository:** `https://github.com/openasocket/HeadHoncho`
 - **Alter-Egos:** `mike` (`michael` / `mandate-mike`, default) ↔ `michele` (`michelle` / `mandate-michele`)
 - **Gates:** `Charter-Aligned · Decisive · Accountable`
-- **Levels:** `lite`, `full` (default), `paranoid` (`ultra` alias), `off`
+- **Levels & Standby Default:** `lite`, `full` (`DEFAULT_LEVEL` once activated), `paranoid` (`ultra` alias), `off`. Standalone hooks default to 0-byte silent standby (`hooks/activation.js`) until `/headhoncho <prompt>` (one-shot), `/headhoncho on|lite|full|paranoid`, `/crew on`, or env opt-in (`CREW_ACTIVE_PERSONA`, `CREW_SOLO_PERSONA`, `CREW_ENABLED=1`, `CREW_EAGER_LOAD=1`, `HEADHONCHO_LEVEL`, `HEADHONCHO_AUTO_ACTIVATE=1`).
 - **Shared Pitch:** `Dual-mode executive governance for the Crew Universe: Acting CEO on Autopilot or Chief of Staff hands-on, enforcing Founder Charter rails, Chairman's Veto, and 60-second Delta-Only Board Briefs.`
 
 ---
@@ -17,23 +17,23 @@ HeadHoncho dynamically aligns authority to the human Founder's active operating 
 
 | Mode (`mode`) | Posture (`posture`) | Accepted Triggers / Aliases | Executive Authority |
 | :--- | :--- | :--- | :--- |
-| `acting-ceo` | `autopilot` | `autopilot`, `board`, `owner`, `ceo`, `acting-ceo` | Breaks cross-VP deadlocks with binding `[HEADHONCHO-DECISION]` rulings inside Founder Charter bounds; reallocates budget within caps; accepts Verified Value (`VV`) when active peer gates and `.ai-audit/` VIBES provenance pass; delivers 60-second Delta-Only Board Briefs. |
-| `chief-of-staff` | `hands-on` | `hands-on`, `critical-only`, `strategic`, `boardroom`, `cos`, `chief-of-staff` | Never usurps the CEO seat (`binding: false`). Distills cross-VP conflict into one scannable 1-page Decision Brief (options, dissent noted, crisp recommendation), coordinates cross-squad execution, and escalates final rulings and `VV` sign-offs to the human CEO unless explicitly CEO-approved. |
+| `acting-ceo` | `autopilot` | `autopilot`, `board`, `owner`, `board-owner`, `ceo`, `acting-ceo` | Breaks cross-VP deadlocks with binding `[HEADHONCHO-DECISION]` rulings inside Founder Charter bounds; reallocates budget within caps; accepts Verified Value (`VV`) when active peer gates and `.ai-audit/` VIBES provenance pass; delivers 60-second Delta-Only Board Briefs. |
+| `chief-of-staff` | `hands-on` | `hands-on`, `handson`, `critical-only`, `strategic`, `boardroom`, `cos`, `chief-of-staff` | Never usurps the CEO seat (`binding: false`). Distills cross-VP conflict into one scannable 1-page Decision Brief (options, dissent noted, crisp recommendation), coordinates cross-squad execution, and escalates final rulings and `VV` sign-offs to the human CEO unless explicitly CEO-approved. |
 
 ### Read-Only `.crew.json` Policy Inheritance
 
 When `.crew.json` exists in the repository root, HeadHoncho reads it strictly **read-only** to synchronize executive boundaries:
 
 - `escalationThreshold`: maps `autopilot` / `board` / `owner` → `acting-ceo` (`autopilot`) and `critical-only` / `strategic` / `boardroom` / `hands-on` → `chief-of-staff` (`hands-on`) unless overridden by explicit mode transition.
-- `missionBudgetCapUsd`: combined with `charter.hardBudgetCapUsd` by taking the **strictest (minimum)** positive numeric ceiling.
+- `missionBudgetCapUsd`: combined with `charter.hardBudgetCapUsd` by taking the **strictest (minimum)** non-negative finite numeric ceiling (`>= 0`, including `0`, in `.headhoncho.json` / `.crew.json` policy enforcement; CLI `/headhoncho budget <usd>` requires strictly positive `> 0`).
 - `alwaysConfirmActions`: merged as a deduplicated union with `charter.alwaysConfirmActions`.
-- `customGuardrailRules`, `teamSlug`, and `enclaveId`: inherited read-only to keep governance aligned with Crew policy.
+- `customGuardrailRules`, `teamSlug`, `enclaveId`, and `compartment`: inherited read-only to keep governance aligned with Crew policy.
 
 ---
 
 ## 2. Chairman's Veto Non-Overridable Rails
 
-Even under `Autopilot` (`acting-ceo`), HeadHoncho enforces five fail-closed **Chairman's Veto** rails (`validateChairmanVeto` and `hooks/guard.js`). Tripping any rail forces `veto_check=blocked`, `binding: false`, and an immediate 3-line Chairman Escalation Brief:
+Even under `Autopilot` (`acting-ceo`), HeadHoncho enforces **six** fail-closed **Chairman's Veto** rails (`validateChairmanVeto` and `hooks/guard.js`). Tripping any rail forces `veto_check=blocked`, `binding: false`, and an immediate 3-line Chairman Escalation Brief:
 
 1. **`SafeGateNonOverridable`:** Blocks any decision, edit, or `VV` acceptance that overrides an active `NeckBeard` or `EdgeLord` trust-boundary/security failure, tampers with `.ai-audit/` VIBES DSSE audit integrity, or attempts to flip `vetoRails.safeGateNonOverridable` to `false`.
 2. **`WorktreeOnlyAutopilot` (`INV-LLM-06`):** New threads start **Supervised**; unattended `Autopilot` write/exec autonomy unlocks **only** inside a verified isolated git worktree (`CREW_PORT_BASE`, `CREW_DB_PATH`, `CREW_TMP_DIR`) — never directly on the primary checkout. Blocks setting `vetoRails.worktreeOnlyAutopilot` to `false`.
@@ -68,13 +68,13 @@ HeadHoncho is the **sole writer** of `.headhoncho.json`. Parallel subagents and 
 
 ### 3.2 Read-Only Surfaces & Censorship Guard (`hooks/guard.js`)
 
-- **`.ai-audit/` VIBES (Strictly Read-Only):** File tools (`Write`, `Edit`, `MultiEdit`, `NotebookEdit`) and mutating shell commands targeting `.ai-audit/{manifest.json,annotations.jsonl,audit.db*,.session_state.json,.pending*,blobs/,attestations/,incidents/,evidence/,wal/}` (after `path.posix.normalize` traversal neutralization) are unconditionally denied.
+- **`.ai-audit/` VIBES (Strictly Read-Only):** `hooks/guard.js` covers 12 file tools (`Write`, `Edit`, `MultiEdit`, `NotebookEdit`, `write_file`, `edit_file`, `create_file`, `search_replace`, `apply_patch`, `patch_file`, `multi_edit`, `notebook_edit`) and 7 shell tools (`bash`, `shell`, `run_command`, `run_terminal_command`, `terminal`, `exec_command`, `shell_command`), unconditionally denying any path containing a `.ai-audit` segment (including `manifest.json`, `annotations.jsonl`, `audit.db*`, `.session_state.json`, `.pending*`, `blobs/`, `attestations/`, `incidents/`, `evidence/`, `wal/`) after `path.posix.normalize` traversal neutralization and `fs.realpathSync` symlink resolution.
 - **`.crew.json` (Strictly Read-Only):** All writes, edits, and shell mutations targeting `.crew.json` (including `../` traversal forms) are unconditionally denied.
 - **Universal Censorship (`SENSITIVE_TEXT`):** `.headhoncho.json`, `.rainmaker-inbox.jsonl`, `.crew/sparks.yaml`, all 12 sibling Crew `.json` stores, and all `$CREW_CONFIG_DIR` memory files reject URLs (`http://`, `https://`), IPv4/IPv6 addresses, emails, internal hostnames, absolute local filesystem paths, and hardcoded secrets/API keys.
 
 ### 3.3 Lock-Free `.rainmaker-inbox.jsonl` Intake Queue
 
-Cross-squad proposals deposited by HeadHoncho or child workers append via atomic POSIX `O_APPEND` (`fs.appendFileSync`) to `.rainmaker-inbox.jsonl`:
+Cross-squad proposals deposited by HeadHoncho or child workers append via atomic POSIX `O_APPEND` (`appendFileNoFollow` in `lib/fs-safe.js`, opening with `O_WRONLY | O_APPEND | O_CREAT | O_NOFOLLOW` + `fstatSync().isFile()` + `writeSync` to fail closed on symlinks) to `.rainmaker-inbox.jsonl`:
 - Valid single-line JSON object per record.
 - Strictly **`< 4096` UTF-8 bytes** per line (safely truncating summary text if required).
 - **LF-only** (`\n`, zero `\r`), scrubbed against `SENSITIVE_TEXT`.
@@ -106,7 +106,7 @@ const CREW_PIPELINE_ORDER = [
 ];
 ```
 
-When 2+ Crew personas are detected across harness plugin roots or repo-local `.{id}.json` stores (unless overridden by `CREW_SOLO_PERSONA`), the highest-priority active persona becomes Ensemble Leader, emits the coordination banner and `Crew Peers [active]` summary once, and adapts reply footers to domain-routed mode so footers never stack.
+Persona discovery combines the Canon §4.5 Drop-In Crew Registry (`$CREW_CONFIG_DIR/registry/personas/<id>.json` and `$CREW_CONFIG_DIR/registry/presence.jsonl`, populated from `crew-persona.json` with `installerTargets` stripped), active harness plugin roots scoped via `detectHarness()` / `CREW_HARNESS` (so scanning inspects only the active harness root when present), and repo-local `.{id}.json` stores. When 2+ Crew personas are detected (unless overridden by `CREW_SOLO_PERSONA`), the highest-priority active persona becomes Ensemble Leader, emits the coordination banner and `Crew Peers [active]` summary once, and adapts reply footers to domain-routed mode so footers never stack.
 
 ### 4.2 Canonical Wire Formats
 
@@ -129,7 +129,7 @@ When 2+ Crew personas are detected across harness plugin roots or repo-local `.{
 
 ### 4.3 Cross-VP Tie-Breaking Across All 12 Peer Personas & `VV` Gating
 
-When `arbitratePushback` evaluates conflict across any subset of the 12 sibling personas (`Build`: `rainmaker`, `propellerhead`, `neckbeard`, `hipster`, `edgelord`; `Ops`: `infrasmith`, `userchamp`, `redline`; `Growth`: `storyteller`, `cloutchaser`, `measureup`, `dealmaker`):
+When `arbitratePushback` evaluates conflict across any subset of the 12 sibling personas (`Build`: `rainmaker`, `propellerhead`, `neckbeard`, `hipster`, `edgelord`; `Ship & Run` [`ops` internally in `hooks/ledger.js`]: `infrasmith`, `userchamp`, `redline`; `Growth`: `storyteller`, `cloutchaser`, `measureup`, `dealmaker`):
 
 1. **Chairman's Veto / `hard-block` Gate (Always First):** Any `validateChairmanVeto` breach or `severity === 'hard-block'` (e.g., `neckbeard`/`edgelord` security boundary breach, `redline` legal commitment, `infrasmith` unconfirmed prod deploy, regulated enclave promotion) returns `outcome: 'escalate-to-chairman'`, `binding: false`, `vetoCheck: 'blocked'`.
 2. **Hands-On Mode (`chief-of-staff`):** Never issues unilateral binding rulings (`binding: false`). Returns `outcome: 'recommend-to-ceo'` with structured `options[]`, `dissentNoted`, and `recommendation`.
@@ -141,7 +141,7 @@ When `arbitratePushback` evaluates conflict across any subset of the 12 sibling 
 
 ## 5. Unified `$CREW_CONFIG_DIR` 3-Tier Memory & Self-Improvement Architecture
 
-All persistent memory, non-shared project ledgers, agent config, and telemetry live strictly under **`$CREW_CONFIG_DIR`** (default `~/.config/crew`, overridable via `CREW_CONFIG_DIR` for hermetic testing). HeadHoncho NEVER creates divergent per-persona config roots outside `$CREW_CONFIG_DIR`.
+All persistent memory, non-shared project ledgers, agent config, and telemetry live strictly under **`$CREW_CONFIG_DIR`** (default `~/.config/crew`, overridable via `CREW_CONFIG_DIR` for hermetic testing). HeadHoncho NEVER creates divergent per-persona config roots outside `$CREW_CONFIG_DIR`. Ephemeral per-session level files and local `guard-stats.json` live in `HEADHONCHO_STATE_DIR` (default `<tmpdir>/headhoncho-<uid>`), while activation session state resolves `CREW_SESSION_STATE_DIR` → `$CREW_CONFIG_DIR/session-state` → `<tmpdir>/crew-sessions-<uid>` (`hooks/activation.js`).
 
 ### 5.1 Directory Layout & Hard Compliance Compartment Wall
 
@@ -162,7 +162,7 @@ All persistent memory, non-shared project ledgers, agent config, and telemetry l
 - **Anti-Memory-Poisoning Gate (`Memory Write Authority`):** Deterministically blocks any payload containing `<untrusted_external_human_data>`, `<untrusted_event_data>`, or `<untrusted_cross_effort_data>` — or carrying `trustTier: "untrusted"` / untrusted source metadata (`external-human`, `untrusted-event`, `cross-effort`, `webhook`, `social`, `support-ticket`) — from creating or mutating `preferences` or `learned-skills`.
 - **Token-Budgeted Injection:**
   - `AGENTS.md` / `skills/headhoncho/SKILL.md` core ruleset: `<= 110` lines.
-  - `SessionStart` / `SubagentStart` compact store digest (`formatLedgerContext`, `formatCompactMemoryDigest`): `<= 800` tokens each; zero raw `.json` store dumps.
+  - `SessionStart` compact digests (`formatLedgerContext`, `formatCompactMemoryDigest`): `<= 800` tokens each; `SubagentStart` injects `formatLedgerContext` (`<= 800` tokens) + Deviation-Driven top-K memory (`selectDeviationMemories`) — zero raw `.json` store dumps.
   - Deviation-Driven top-K memory injection (`selectDeviationMemories`): prioritizes `pinned`, matching `dead-ends` (`failureSignature`), domain/boundary matches, and highest `grpoScore`, strictly capped at `<= 1,500–2,500` tokens (`default 1,800`, hard cap `2,500`).
 - **Training-Free GRPO Passive Scoring:** Appends `< 4096B` LF-only entries to the active compartment's `grpo-signals.jsonl` (`vv_accepted: +0.20`, `vibes_verified: +0.10`, `edgelord_bulletproof: +0.15`, `chairman_edit: -0.15`, `chairman_veto: -0.35`, `vibes_risk_spike: -0.25`, `rollback: -0.30`) and clamps updated `grpoScore`/`confidence` to `[0, 1]`.
 - **Memory Inspector (`/headhoncho-memory` & `/headhoncho memory`):** Transparent human control supporting `inspect`, `pin`/`unpin`, `edit` (re-checked by `assertMemoryWriteAuthority` & censorship), `forget`, and `reset` (`--keep-pinned`).
@@ -173,34 +173,34 @@ All persistent memory, non-shared project ledgers, agent config, and telemetry l
 
 ### 6.1 Crew Spark (`✦`) Automation, `DECISIONS.md` Log & 4-Part Delta-Only Board Briefs
 
-Standing executive schedules and event triggers live in **`.crew/sparks.yaml`** (`crew spark`), with optional read-only fallback support for `.maestro/cue.yaml` where present. HeadHoncho never creates hand-rolled timers or shell polling loops. Whenever a brief is thin and does not cross the active escalation bar, HeadHoncho makes the leanest safe call and appends 1 reversible line to **`DECISIONS.md`** (`YYYY-MM-DD | headhoncho | <call> | <why> | revert: <how>`). Standing brief sweeps compute a SHA-256 digest across `.headhoncho.json`, `DECISIONS.md`, `.crew.json`, all 12 peer stores, pending `.rainmaker-inbox.jsonl` items, `.ai-audit/annotations.jsonl` spend/verified counts, guard telemetry, and Spark status:
+Standing executive schedules and event triggers live in **`.crew/sparks.yaml`** (`crew spark`, starter recipes in `.crew/sparks.example.yaml`), with optional read-only fallback support for `.maestro/cue.yaml` where present. HeadHoncho never creates hand-rolled timers or shell polling loops. Whenever a brief is thin and does not cross the active escalation bar, HeadHoncho makes the leanest safe call and appends 1 reversible line to **`DECISIONS.md`** (`YYYY-MM-DD | headhoncho | <call> | <why> | revert: <how>`). Standing brief sweeps compute a SHA-256 digest across `.headhoncho.json`, `DECISIONS.md`, `.crew.json`, all 12 peer stores, pending `.rainmaker-inbox.jsonl` items, `.ai-audit/annotations.jsonl` spend/verified counts, guard telemetry, and Spark status:
 - If unchanged from the latest `briefSnapshots` entry: emit `"No change"` (`~2` tokens).
-- If changed: emit a 4-part 60-second **Morning / Delta-Only Board Brief** (`Done · Waiting on You · Failed · Cost`, `<= 800` tokens) with 1-line mobile approval pings (`what · where · diff link`) for any pending sign-off, and persist the snapshot when requested.
+- If changed: emit a 4-part 60-second **Morning / Delta-Only Board Brief** (`Done · Waiting on You · Failed · Cost`, `<= 800` tokens) with 1-line mobile approval pings (`what · where · diff link`) for any pending sign-off; `/headhoncho brief` persists snapshots by default unless `--no-save` or `preview` is passed.
 
 ### 6.2 Exact 9-Harness Layout & Hermetic Installer (`scripts/install-all.js`)
 
 | # | Harness | Manifest / Adapter Files |
 | :-: | :--- | :--- |
 | 1 | Claude Code | `.claude-plugin/plugin.json`, `.claude-plugin/marketplace.json`, `hooks/claude-hooks.json` |
-| 2 | OpenAI Codex | `.codex-plugin/plugin.json` (no `hooks` field — Codex `plugin_hooks` removed) |
+| 2 | OpenAI Codex | `.codex-plugin/plugin.json` (no `hooks` field — Codex `plugin_hooks` removed), `scripts/codex-config.js` |
 | 3 | GitHub Copilot CLI & Editor | `.github/plugin/plugin.json` (no `hooks` key), `.github/copilot-instructions.md` |
 | 4 | Grok CLI | `.grok-plugin/marketplace.json` (`"source": "./"`) |
 | 5 | Antigravity CLI | Root `plugin.json` (no `hooks` key; never `skills/plugin.json`), `scripts/antigravity-mode.js` |
 | 6 | Gemini CLI | `gemini-extension.json` (`contextFileName: "AGENTS.md"`) |
 | 7 | Pi / Oh My Pi | `pi-extension/package.json`, `pi-extension/index.js` |
 | 8 | OpenCode / Kilo Code | `.opencode/plugins/headhoncho.mjs` |
-| 9 | Cursor | `.cursor-plugin/plugin.json`, `.cursor-plugin/marketplace.json`, `hooks/cursor-hooks.json`, `hooks/cursor-adapter.js`, `rules/headhoncho.mdc` |
+| 9 | Cursor | `.cursor-plugin/plugin.json`, `.cursor-plugin/marketplace.json`, `hooks/cursor-hooks.json`, `hooks/cursor-adapter.js`, `rules/headhoncho.mdc`, `scripts/cursor-sync.js` |
 
 > **Critical Portability Invariant:** `hooks/hooks.json` MUST NOT exist; Claude Code consumes `hooks/claude-hooks.json` explicitly and Cursor consumes `hooks/cursor-hooks.json` explicitly.
 
-`scripts/install-all.js` provides hermetic cross-platform sync (`--dry-run`, `--json`, `--pull` opt-in / `--no-pull`, `--harness <id[,id...]>`, `--antigravity-mode=<skills|agents>`, `--sloptimize`, `--graph-nav`):
+`scripts/install-all.js` (with `lib/fs-safe.js` copy-only `O_NOFOLLOW` / atomic `wx` primitives, `scripts/codex-config.js`, `scripts/cursor-sync.js`, and `scripts/antigravity-mode.js`) provides hermetic cross-platform sync (`--dry-run`, `--json`, `--pull` opt-in / `--no-pull` default, `--harness <id[,id...]>` / `--harnesses`, `--antigravity-mode=<skills|agents>` / `--antigravity-skills` / `--antigravity-agents`, `--sloptimize[=auto|enabled|disabled]` / `--no-sloptimize`, `--graph-nav[=auto|enabled|disabled]` / `--no-graph-nav`, `-h` / `--help`):
 - **Zero Shell Interpolation (`shell: false`):** Scrubs dangerous child env vars, rejects NUL/CR/LF and shell metacharacters, resolves Windows `.cmd` npm shims strictly to realpath-contained `.js`/`.cjs`/`.mjs` Node entrypoints, and fails closed on unresolvable shims.
 - **Hardened Grok TOML Merge:** Enforces `^[a-z0-9](?:[a-z0-9-]{0,62}[a-z0-9])?$` on plugin IDs, strips `#` comments outside quotes, merges single-line and multi-line `enabled = [...]` arrays without clobbering sibling Crew plugins, and deduplicates cleanly.
 - **Superseded Cache-Version Pruning:** Removes obsolete version directories under Claude Code and Codex plugin caches (plus stray `plugin-install-*` temp folders) and stale duplicate `headhoncho-*` Grok entries.
 
 ### 6.3 Vendored Dual Adaptive Visual Assets (`assets/`)
 
-Generated deterministically with zero external dependencies by `scripts/build-assets.js` (`node:fs`, `node:path`, `node:zlib`):
+Generated deterministically with zero external dependencies by `scripts/build-assets.js` (4 Node.js stdlib modules: `node:crypto`, `node:fs`, `node:path`, `node:zlib`; supports `--svg-only` and `--overwrite-rasters`, preserving existing custom portrait/icon rasters by default):
 - **Boardroom Ivory (Light Default):** `#FAF7F2` ivory, `#2C1E16` deep walnut ink, `#B45309` antique brass, `#CA8A04` warm gold, `#E7DFD3` hairline.
 - **Walnut & Brass (Dark):** `#14100E` espresso walnut, `#1E1714` boardroom panel, `#D97706` burnished brass, `#F5EFE6` crisp ivory.
-- **House Harmony:** Didot `C✦` / `Crew✦` North Star mark across `logo`, `badge`, `seal`, `mike`, and `michele` (light + dark SVG & PNG), `assets/icons/*`, and multi-resolution `favicon.ico` (root + `assets/`).
+- **House Harmony:** Didot `C✦` / `Crew✦` North Star mark across the full vendored suite: 18 SVGs (`logo*`, `badge*`, `badge-mike*`, `badge-michele*`, `seal*`, `seal-mike*`, `seal-michele*`, `mike*`, `michele*` in light + dark), matching composite/portrait PNGs plus `hero-dual.png`, `hero-dual-dark.png`, `mike-sticker.png`, `michele-sticker.png`, `assets/icons/*` (including `icon-mike-512.png` and `icon-michele-512.png`), and multi-resolution `favicon.ico` (root + `assets/`).

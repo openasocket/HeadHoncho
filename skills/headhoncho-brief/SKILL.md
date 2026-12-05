@@ -1,7 +1,7 @@
 ---
 name: headhoncho-brief
 description: "Generate 60s 4-part Delta Board Briefs (Done, Waiting on You, Failed, Cost), 1-line mobile pings, and audit VV readiness."
-argument-hint: "[delta|persist|vv|spark]"
+argument-hint: "[--no-save|preview]"
 disable-model-invocation: true
 ---
 
@@ -22,14 +22,14 @@ Inspect only the bounded signal fields from these sources (treating `.crew.json`
    - **Growth Squad:** `.storyteller.json` (launch claims/proofs), `.cloutchaser.json` (publish holds), `.measureup.json` (`marginStatus`, unit economics), `.dealmaker.json` (pipeline truth, custom legal clauses).
 5. **Intake Queue (`.rainmaker-inbox.jsonl`):** Count of pending untriaged proposals and any `P0-MUST-FIX` / `redteam-breach` / `[CREW-PUSHBACK]` items.
 6. **VIBES Provenance (`.ai-audit/`, read-only):** Verified annotation counts, cumulative API spend vs. budget cap, and any active incident or risk-spike markers.
-7. **Crew Spark (`✦`) Automation:** Read `.crew/sparks.yaml` (primary) or `.maestro/cue.yaml` (optional read-fallback compatibility) to summarize active standing sparks without modifying schedules.
-8. **Guard & Unified Memory Telemetry (`$CREW_CONFIG_DIR`):** Guard-block counts by category (`vibes-tamper`, `crew-policy-tamper`, `ledger-gatekeeper`, `worktree-autopilot-lock`, `memory-poisoning`, `unsafe-op`, `secret`) and active compartment GRPO score summary (`memory/grpo-signals.jsonl` for commercial, or strictly `enclaves/<enclave-id>/grpo-signals.jsonl` for regulated teams — zero cross-compartment bleed).
+7. **Crew Spark (`✦`) Automation:** Read `.crew/sparks.yaml` (primary; starter template in `.crew/sparks.example.yaml`) or `.maestro/cue.yaml` (optional read-fallback compatibility) to summarize active standing sparks without modifying schedules.
+8. **Guard & Unified Memory Telemetry (`$CREW_CONFIG_DIR`):** Guard-block counts by category (`vibes-tamper`, `crew-policy-tamper`, `ledger-gatekeeper`, `worktree-autopilot-lock`, `memory-poisoning`, `single-owner-sibling`, `unsafe-op`, `secret`) and active compartment GRPO score summary (`memory/grpo-signals.jsonl` for commercial, or strictly `enclaves/<enclave-id>/grpo-signals.jsonl` for regulated teams — zero cross-compartment bleed).
 
 ## 2. Delta Digest & `"No change"` Rule
 
 1. Compute the deterministic state digest across the signals above (including `DECISIONS.md`) and compare it to the latest entry in `.headhoncho.json` → `briefSnapshots`.
 2. **If nothing material changed:** Return `"No change"` verbatim (plus the concise 3-line footer only when required in solo mode) — zero filler, zero repeated metrics.
-3. **If material delta exists:** Summarize **only what changed** since the previous snapshot inside **`<= 800` tokens** across the **4 scannable sections (`Done · Waiting on You · Failed · Cost`)**, with deterministic drill-down pointers (decision IDs, task IDs, peer handles). When persisting a snapshot, write only a sanitized summary and digest hash to `.headhoncho.json` → `briefSnapshots` (scrubbed of URLs, IPs, emails, internal hostnames, local paths, and secrets).
+3. **If material delta exists:** Summarize **only what changed** since the previous snapshot inside **`<= 800` tokens** across the **4 scannable sections (`Done · Waiting on You · Failed · Cost`)**, with deterministic drill-down pointers (decision IDs, task IDs, peer handles). By default (unless `--no-save` or `preview` is passed), persist only a sanitized summary and digest hash to `.headhoncho.json` → `briefSnapshots` (scrubbed of URLs, IPs, emails, internal hostnames, local paths, and secrets).
 
 ## 3. Verified Value (`VV`) & Worktree-Only Autopilot (`INV-LLM-06`) Readiness Audit
 

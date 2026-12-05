@@ -1,7 +1,7 @@
 ---
 name: headhoncho-arbitrate
 description: "Arbitrate cross-VP [CREW-PUSHBACK] deadlocks against Founder Charter, enclave, and Chairman's Veto; issue [HEADHONCHO-DECISION]."
-argument-hint: "[pushback-id|escalate|decide]"
+argument-hint: "[<CREW-PUSHBACK block> | <peerA> vs <peerB>: <conflict>]"
 disable-model-invocation: true
 ---
 
@@ -73,9 +73,10 @@ Decision: <binding ruling, CEO recommendation, or hard-stop Chairman escalation>
 Dissent Noted: <opposing VP argument and explicit revisit trigger>
 Budget / VV Action: <$delta vs cap + VV impact>
 Next Owner: <peer-handles | ceo | chairman>
-Mobile Ping (when escalating): <what · where · diff link>
 
 Charter check: <Founder Charter alignment + INV-LLM-06 worktree lock + Chairman Veto rail verification>
 Decision / Brief: <1-line summary of executive ruling or CoS Decision Brief>
 Accountability proof: <logged .headhoncho.json ID + objective peer/VIBES evidence>
 ```
+
+When escalating to the CEO or Chairman (`veto_check=blocked` or `chief-of-staff` recommendation), follow up with a 1-line mobile approval ping (`Mobile Ping: <what · where · diff link>`); this follow-up line is emitted alongside the envelope rather than programmatically inside `formatDecisionEnvelope()`.
