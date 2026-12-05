@@ -8,3 +8,8 @@ Skills in `skills/`:
 - `headhoncho-arbitrate` — Branch 2: resolve cross-VP `[CREW-PUSHBACK]` conflicts across all 12 sibling personas with non-overridable Chairman's Veto hard-stops and canonical `[HEADHONCHO-DECISION]` envelopes.
 - `headhoncho-charter` — Branch 3: manage Founder Charter fields, `hardBudgetCapUsd`, `alwaysConfirmActions`, regulated enclave `Stage & Propose` locks (`cmmc`, `finsec`, `hipaa`), Chairman delegations, and `share on|off` relocation to `$CREW_CONFIG_DIR/projects/headhoncho/`.
 - `headhoncho-memory` — Branch 4: operate the unified `$CREW_CONFIG_DIR` 3-Tier Memory Inspector (`inspect`, `pin`, `unpin`, `edit`, `forget`, `reset`), Hard Compliance Compartment Wall (`enclaves/<enclave-id>/`), and Anti-Memory-Poisoning Gate audits.
+
+## Git Commits & Release Notes (Mandatory)
+
+- **Commits:** Always use a clear subject line plus a concise bulleted body (what changed and how it was verified — never bare 1-line commits) ending with one single-line `Crew:` trailer (`Crew: HeadHoncho <https://thecrewis.here/headhoncho>`, `(<short-skill>)`, or `plan.gitTrailer`; skip trailer only if `CREW_GIT_TRAILERS=0` or `"gitTrailers": false`).
+- **Releases:** Every tag / GitHub Release MUST provide explicit written Markdown release notes (`gh release create vX.Y.Z --title "vX.Y.Z" --notes "..."` or `--notes-file`) covering `## What's Changed`, highlights, commits included, verification results, and a `**Full Changelog**` compare link. NEVER rely on bare `--generate-notes` alone.

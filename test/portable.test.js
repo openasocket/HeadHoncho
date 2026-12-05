@@ -674,20 +674,20 @@ test('syncAllHarnesses prunes superseded Claude/Codex/Grok caches in isolated te
     // 2. Real sync against isolated temp HOME prunes superseded caches & keeps only current version
     const liveReport = installer.syncAllHarnesses({ env: tempEnv, dryRun: false, autoPull: false, skipCli: true });
     assert.equal(liveReport.dryRun, false);
-    assert.equal(liveReport.version, '0.1.7');
+    assert.equal(liveReport.version, '0.1.8');
     assert.equal(liveReport.results.filter((r) => r.detected).length, 8);
 
-    // Claude Code: ONLY 0.1.7 remains under cache/headhoncho/headhoncho/
+    // Claude Code: ONLY 0.1.8 remains under cache/headhoncho/headhoncho/
     const claudeVersions = fs.readdirSync(path.join(tmpHome, '.claude', 'plugins', 'cache', 'headhoncho', 'headhoncho'));
-    assert.deepEqual(claudeVersions, ['0.1.7']);
+    assert.deepEqual(claudeVersions, ['0.1.8']);
     assert.equal(
-      fs.existsSync(path.join(tmpHome, '.claude', 'plugins', 'cache', 'headhoncho', 'headhoncho', '0.1.7', 'assets', 'logo.svg')),
+      fs.existsSync(path.join(tmpHome, '.claude', 'plugins', 'cache', 'headhoncho', 'headhoncho', '0.1.8', 'assets', 'logo.svg')),
       true
     );
 
-    // OpenAI Codex: ONLY 0.1.7 remains AND plugin-install-stale is pruned
+    // OpenAI Codex: ONLY 0.1.8 remains AND plugin-install-stale is pruned
     const codexVersions = fs.readdirSync(path.join(tmpHome, '.codex', 'plugins', 'cache', 'headhoncho', 'headhoncho'));
-    assert.deepEqual(codexVersions, ['0.1.7']);
+    assert.deepEqual(codexVersions, ['0.1.8']);
     assert.equal(fs.existsSync(codexTemp), false, 'Leftover plugin-install-stale must be pruned');
 
     // Grok CLI: headhoncho-old pruned, ONLY canonical headhoncho-local remains, neckbeard preserved in config.toml & registry.json
@@ -836,7 +836,7 @@ test('scripts/install-all.js atomically writes $CREW_CONFIG_DIR/registry/persona
     assert.equal(ev.event, 'installed');
     assert.equal(ev.id, 'headhoncho');
     assert.equal(ev.handle, 'HeadHoncho');
-    assert.equal(ev.version, '0.1.7');
+    assert.equal(ev.version, '0.1.8');
     assert.equal(ev.pipelinePriority, 10);
     assert.equal(ev.storeFile, '.headhoncho.json');
     assert.ok(!Number.isNaN(Date.parse(ev.tsIso)), 'presence event tsIso must be valid ISO timestamp');
@@ -959,7 +959,7 @@ test('scripts/install-all.js --harness / --harnesses selectively targets only se
 
     // Claude was synced
     assert.equal(
-      fs.existsSync(path.join(claudeDir, 'plugins', 'cache', 'headhoncho', 'headhoncho', '0.1.7', 'crew-persona.json')),
+      fs.existsSync(path.join(claudeDir, 'plugins', 'cache', 'headhoncho', 'headhoncho', '0.1.8', 'crew-persona.json')),
       true,
       'Selected claude harness must be synced'
     );
@@ -1085,4 +1085,44 @@ test('INSTALL.md, .github/workflows/ci.yml, package.json files allowlist, and .g
   assert.ok(gitignoreLines.includes('.maestro/'), '.gitignore must keep .maestro/');
   assert.ok(gitignoreLines.includes('.crew/flashmob/'), '.gitignore must ignore .crew/flashmob/');
   assert.ok(gitignoreLines.includes('.neckbeard.json'), '.gitignore must ignore .neckbeard.json');
+});
+
+test('Fleet-wide Git commit trailer, bulleted commit notes, explicit release notes, and skill frontmatter description <= 140B guardrails', () => {
+  const policyFiles = [
+    'AGENTS.md',
+    path.join('skills', 'headhoncho', 'SKILL.md'),
+    path.join('agents', 'headhoncho.md'),
+    path.join('rules', 'headhoncho.mdc'),
+    path.join('.github', 'copilot-instructions.md'),
+    'CREW_PROTOCOL.md',
+    'SPEC.md',
+  ];
+
+  for (const rel of policyFiles) {
+    const content = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
+    assert.match(content, /Crew:\s*HeadHoncho/, `${rel} must enforce Crew: HeadHoncho git commit trailer`);
+    assert.ok(content.includes('CREW_GIT_TRAILERS=0'), `${rel} must document CREW_GIT_TRAILERS=0 opt-out`);
+    assert.ok(content.includes('"gitTrailers": false'), `${rel} must document "gitTrailers": false opt-out`);
+    assert.match(content, /bulleted body/i, `${rel} must require a bulleted commit body`);
+    assert.match(content, /never bare 1-line commits/i, `${rel} must forbid bare 1-line commits`);
+    assert.ok(content.includes('--notes'), `${rel} must require explicit --notes release notes`);
+    assert.ok(content.includes("What's Changed"), `${rel} must require What's Changed release section`);
+    assert.ok(content.includes('Full Changelog'), `${rel} must require Full Changelog compare link`);
+    assert.match(content, /never\b[^\n]*--generate-notes/i, `${rel} must forbid bare --generate-notes`);
+  }
+
+  const skillDirs = fs
+    .readdirSync(path.join(REPO_ROOT, 'skills'), { withFileTypes: true })
+    .filter((d) => d.isDirectory())
+    .map((d) => d.name);
+  for (const dir of skillDirs) {
+    const raw = fs.readFileSync(path.join(REPO_ROOT, 'skills', dir, 'SKILL.md'), 'utf8');
+    const fm = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+    assert.ok(fm, `skills/${dir}/SKILL.md missing frontmatter`);
+    assert.match(fm[1], /^disable-model-invocation:\s*true$/m, `skills/${dir}/SKILL.md must set disable-model-invocation: true`);
+    const descMatch = fm[1].match(/^description:\s*"([^"]+)"$/m);
+    assert.ok(descMatch, `skills/${dir}/SKILL.md missing quoted description`);
+    const descBytes = Buffer.byteLength(descMatch[1], 'utf8');
+    assert.ok(descBytes <= 140, `skills/${dir}/SKILL.md description exceeds 140 UTF-8 bytes (${descBytes})`);
+  }
 });

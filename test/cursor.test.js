@@ -139,13 +139,13 @@ test('Cursor sync installs plugin/skills/agents/rules, preserves sibling hooks i
   delete env.CREW_SOLO_PERSONA;
 
   // Dry run leaves disk untouched
-  const dry = syncCursorHarness({ rootDir: ROOT, pluginId: 'headhoncho', version: '0.1.7', env, home: tmpHome, dryRun: true });
+  const dry = syncCursorHarness({ rootDir: ROOT, pluginId: 'headhoncho', version: '0.1.8', env, home: tmpHome, dryRun: true });
   assert.strictEqual(dry.detected, true);
   assert.strictEqual(dry.status, 'would-sync');
   assert.strictEqual(fs.existsSync(path.join(cursorDir, 'plugins', 'headhoncho')), false);
 
   // Live sync writes plugin, rule, skills, agents, and merges hooks.json without clobbering user hooks
-  const live = syncCursorHarness({ rootDir: ROOT, pluginId: 'headhoncho', version: '0.1.7', env, home: tmpHome, dryRun: false });
+  const live = syncCursorHarness({ rootDir: ROOT, pluginId: 'headhoncho', version: '0.1.8', env, home: tmpHome, dryRun: false });
   assert.strictEqual(live.detected, true);
   assert.strictEqual(live.status, 'synced');
   assert.strictEqual(fs.existsSync(path.join(cursorDir, 'plugins', 'headhoncho', '.cursor-plugin', 'plugin.json')), true);
@@ -205,7 +205,7 @@ test('Cursor sync rejects unsafe adapter paths, fails closed on corrupt hooks.js
     const badJson = '{broken-json\n';
     fs.writeFileSync(hooksFile, badJson, 'utf8');
     assert.throws(
-      () => syncCursorHarness({ rootDir: ROOT, pluginId: 'headhoncho', version: '0.1.7', env, home: tmpHome, dryRun: false }),
+      () => syncCursorHarness({ rootDir: ROOT, pluginId: 'headhoncho', version: '0.1.8', env, home: tmpHome, dryRun: false }),
       /Invalid JSON in cursor hooks\.json/
     );
     assert.strictEqual(fs.readFileSync(hooksFile, 'utf8'), badJson, 'Corrupt hooks.json must not be overwritten');
@@ -213,7 +213,7 @@ test('Cursor sync rejects unsafe adapter paths, fails closed on corrupt hooks.js
     const arrayJson = '["not-an-object"]\n';
     fs.writeFileSync(hooksFile, arrayJson, 'utf8');
     assert.throws(
-      () => syncCursorHarness({ rootDir: ROOT, pluginId: 'headhoncho', version: '0.1.7', env, home: tmpHome, dryRun: false }),
+      () => syncCursorHarness({ rootDir: ROOT, pluginId: 'headhoncho', version: '0.1.8', env, home: tmpHome, dryRun: false }),
       /root must be a JSON object/
     );
     assert.strictEqual(fs.readFileSync(hooksFile, 'utf8'), arrayJson, 'Non-object hooks.json must not be overwritten');
@@ -228,7 +228,7 @@ test('Cursor sync rejects unsafe adapter paths, fails closed on corrupt hooks.js
       fs.writeFileSync(hooksFile, '{"version":1,"hooks":{}}\n', 'utf8');
 
       assert.throws(
-        () => syncCursorHarness({ rootDir: ROOT, pluginId: 'headhoncho', version: '0.1.7', env, home: tmpHome, dryRun: false }),
+        () => syncCursorHarness({ rootDir: ROOT, pluginId: 'headhoncho', version: '0.1.8', env, home: tmpHome, dryRun: false }),
         /Refused nested symlink/
       );
       assert.strictEqual(fs.readFileSync(outside, 'utf8'), 'keep-safe\n');

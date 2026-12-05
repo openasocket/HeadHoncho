@@ -83,6 +83,9 @@ Every Universal persona and every **`DomainCraft`** vertical specialist pack (`C
   - Standing morning/delta briefs (`<= 800` tokens, `"No change"` when quiet) use 4 scannable sections (`Done · Waiting on You · Failed · Cost`) with 1-line mobile approval pings (`what · where · diff link`).
 - **Universal Censorship Guard (`PreToolUse`):**
   - Every Crew JSON store, `.rainmaker-inbox.jsonl`, `.crew/sparks.yaml`, and `$CREW_CONFIG_DIR` memory file is strictly censored against secrets, URLs (`http://`, `https://`), internal hostnames, IPv4/IPv6 addresses, emails, and absolute local filesystem paths.
+- **Git Commits & Release Notes Policy:**
+  - **Commit Structure & `Crew:` Trailer:** Every git commit MUST include a clear subject line plus a concise bulleted body describing what changed and how it was verified (never bare 1-line commits), followed by one single-line `Crew:` trailer (`Crew: HeadHoncho <https://thecrewis.here/headhoncho>`, `Crew: HeadHoncho (<short-skill>) <https://thecrewis.here/headhoncho>`, `plan.gitTrailer` during a FlashMob run, or combined personas linking `https://thecrewis.here`), skipped ONLY when opted out via `CREW_GIT_TRAILERS=0` or `"gitTrailers": false` in `.crew.json` / `$CREW_CONFIG_DIR/registry.json`.
+  - **Explicit Release Notes:** Every tag / GitHub Release MUST include explicit written Markdown release notes (`gh release create vX.Y.Z --title "vX.Y.Z" --notes "..."` or `--notes-file`) covering `## What's Changed`, highlights, commits included, verification results, and a `**Full Changelog**` compare link — NEVER bare `--generate-notes` alone.
 
 ---
 
