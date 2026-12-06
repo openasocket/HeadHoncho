@@ -53,6 +53,8 @@
     "rollup": "node engine/rollup.js --json --no-save",
     "audit:compliance": "node engine/compliance.js --json",
     "audit:governance": "node engine/audit.js --json",
+    "preflight:autopilot": "node engine/arbitrate.js --preflight-autopilot --json",
+    "arbitrate": "node engine/arbitrate.js --dry-run --json",
     "assets:build": "node scripts/build-assets.js"
   }
 }
