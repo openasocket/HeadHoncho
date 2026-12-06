@@ -48,6 +48,7 @@
     "sync": "node scripts/install-all.js",
     "install:all": "node scripts/install-all.js",
     "rollup": "node engine/rollup.js --json --no-save",
+    "audit:compliance": "node engine/compliance.js --json",
     "assets:build": "node scripts/build-assets.js"
   }
 }
