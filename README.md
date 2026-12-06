@@ -316,4 +316,4 @@ By default, `node scripts/build-assets.js` preserves custom comic-ink portrait, 
 
 - **Docs & Specs:** [`AGENTS.md`](./AGENTS.md) · [`INSTALL.md`](./INSTALL.md) · [`SPEC.md`](./SPEC.md) · [`CREW_PROTOCOL.md`](./CREW_PROTOCOL.md)
 - **Crew Universe:** [thecrewis.here](https://thecrewis.here) · [thecrewis.here/headhoncho](https://thecrewis.here/headhoncho)
-- **License:** [MIT](./LICENSE)
+- **License:** AGPL-3.0-only — see [LICENSE](./LICENSE). Commercial dual-licensing for proprietary or closed-source use is available via [thecrewis.here](https://thecrewis.here).
