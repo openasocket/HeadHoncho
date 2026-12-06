@@ -633,10 +633,17 @@ test('Crew SQLite ledger reads real DB read-only, degrades cleanly when DB or sq
       ...sb.env,
       NODE_OPTIONS: '--require /tmp/evil.js',
       LD_PRELOAD: '/tmp/evil.so',
+      LD_AUDIT: '/tmp/audit.so',
       DYLD_INSERT_LIBRARIES: '/tmp/evil.dylib',
+      DYLD_FRAMEWORK_PATH: '/tmp/evil-fw',
       BASH_ENV: '/tmp/evil.sh',
       SQLITE_HISTORY: '/tmp/hist',
-      SAFE_KEEP_VAR: 'preserved',
+      SQLITE_TMPDIR: '/tmp/evil-sql',
+      ANTHROPIC_API_KEY: 'sk-ant-secret-must-not-leak',
+      OPENAI_API_KEY: 'sk-proj-secret-must-not-leak',
+      GITHUB_TOKEN: 'ghp_secret_must_not_leak',
+      AWS_SECRET_ACCESS_KEY: 'aws-secret-must-not-leak',
+      LANG: 'en_US.UTF-8',
     };
     const mockSqlite = rollup.readCrewSqliteLedger(
       {
@@ -670,7 +677,13 @@ test('Crew SQLite ledger reads real DB read-only, degrades cleanly when DB or sq
       for (const scrubbedKey of rollup.SCRUBBED_ENV_KEYS) {
         assert.equal(call.opts.env[scrubbedKey], undefined, `${scrubbedKey} must be scrubbed from child env`);
       }
-      assert.equal(call.opts.env.SAFE_KEEP_VAR, 'preserved');
+      assert.equal(call.opts.env.ANTHROPIC_API_KEY, undefined, 'ambient secrets must be scrubbed from sqlite3 child env');
+      assert.equal(call.opts.env.OPENAI_API_KEY, undefined);
+      assert.equal(call.opts.env.GITHUB_TOKEN, undefined);
+      assert.equal(call.opts.env.AWS_SECRET_ACCESS_KEY, undefined);
+      assert.equal(call.opts.env.LANG, 'en_US.UTF-8');
+      assert.ok(typeof call.opts.env.PATH === 'string' && call.opts.env.PATH.length > 0);
+      assert.deepEqual(call.opts.stdio, ['ignore', 'pipe', 'pipe']);
     }
 
     // C. Real temporary SQLite DB integration (when sqlite3 binary is available on host)
@@ -1096,5 +1109,148 @@ test('parseCliArgs parses supported flags and rejects invalid --max-bytes or unk
   assert.throws(() => rollup.parseCliArgs(['--max-bytes=99999']), /Invalid --max-bytes/);
   assert.throws(() => rollup.parseCliArgs(['--unknown-flag']), /Unknown option/);
   assert.throws(() => rollup.parseCliArgs(['--out']), /Missing value for --out/);
+  assert.throws(() => rollup.parseCliArgs(['--out=']), /Missing value for --out/);
+  assert.throws(() => rollup.parseCliArgs(['--db=']), /Missing value for --db/);
+  assert.throws(() => rollup.parseCliArgs(['--cwd=']), /Missing value for --cwd/);
+});
+
+// ============================================================================
+// 8. Phase 1 Checker Remediation — Adversarial Hardening Regressions
+// ============================================================================
+
+test('adversarial checker remediations: burn/overflow/coercion/DoS/enclave/byte-cap/protected-out', () => {
+  const sb = makeSandbox();
+  try {
+    // A. Negative / Infinity / 1e305 burn & boolean coercion cannot suppress CRITICAL budget alerts
+    writeJson(path.join(sb.workspace, '.headhoncho.json'), {
+      shared: true,
+      compartment: 'commercial',
+      enclaveId: null,
+      charter: { hardBudgetCapUsd: 10 },
+      vetoRails: {
+        safeGateNonOverridable: 0,
+        worktreeOnlyAutopilot: 'false',
+        regulatedStageAndPropose: null,
+      },
+    });
+    fs.mkdirSync(path.join(sb.workspace, '.ai-audit'), { recursive: true });
+    writeJson(path.join(sb.workspace, '.ai-audit', 'manifest.json'), { integrity: 'PASS' });
+    fs.writeFileSync(
+      path.join(sb.workspace, '.ai-audit', 'annotations.jsonl'),
+      [
+        JSON.stringify({ tokens_total: 100000, cost_usd: 12.5, verified: true }),
+        JSON.stringify({ tokens_total: -999999, cost_usd: -1000, verified: true }),
+        JSON.stringify({ tokens_total: 'Infinity', cost_usd: 'Infinity', verified: true }),
+        JSON.stringify({ tokens_total: false, input_tokens: 50000, output_tokens: 25000, verified: true }),
+      ].join('\n') + '\n',
+      'utf8'
+    );
+    // Crafted peer with { toString: null, valueOf: null } and 1e305 overflow spend
+    writeJson(path.join(sb.workspace, '.rainmaker.json'), {
+      activeOutcome: { toString: null, valueOf: null },
+      spendUsd: false,
+      spentUsd: 1e305,
+    });
+    writeJson(path.join(sb.workspace, '.pacemaker.json'), {
+      cadence: { toString: null },
+      stalledTasks: [{ title: { toString: null } }],
+    });
+    fs.writeFileSync(
+      path.join(sb.workspace, '.rainmaker-inbox.jsonl'),
+      JSON.stringify({ id: { toString: null }, kind: { toString: null }, summary: { toString: null }, status: 'pending' }) + '\n',
+      'utf8'
+    );
+
+    const resA = rollup.buildExecutiveRollup(sb.workspace, {}, sb.env).bounded;
+    assert.equal(resA.alerts.budgetBurn.status, 'critical', 'negative/Infinity/1e305 must never suppress critical burn');
+    assert.equal(resA.alerts.budgetBurn.triggered, true);
+    assert.ok(resA.roi.estimatedBurnUsd >= 12.5, `expected burn >= 12.5, got ${resA.roi.estimatedBurnUsd}`);
+    assert.ok(resA.roi.totalTokens >= 175000, `boolean false must not mask input+output tokens, got ${resA.roi.totalTokens}`);
+    const weakenedRails = resA.alerts.enclaveViolations.filter((v) => v.code === 'WEAKENED_VETO_RAIL');
+    assert.equal(weakenedRails.length, 3, 'non-boolean vetoRails tampering must alert even in commercial mode');
+
+    // B. Protected --out store targets refused fail-closed
+    for (const badTarget of [
+      path.join(sb.workspace, '.crew.json'),
+      path.join(sb.workspace, '.headhoncho.json'),
+      path.join(sb.workspace, '.rainmaker.json'),
+      path.join(sb.workspace, '.pacemaker.json'),
+      path.join(sb.workspace, '.ai-audit', 'manifest.json'),
+      path.join(sb.workspace, 'DECISIONS.md'),
+    ]) {
+      assert.throws(
+        () => rollup.buildExecutiveRollup(sb.workspace, { outPath: badTarget }, sb.env),
+        /Refusing to (?:overwrite protected store|write --out inside read-only \.ai-audit)/
+      );
+    }
+
+    // C. .crew.json regulated compartment fallback when .headhoncho.json is absent + string network flags
+    const sbCrew = makeSandbox();
+    try {
+      writeJson(path.join(sbCrew.workspace, '.crew.json'), {
+        compartment: 'cmmc',
+        enclaveId: null,
+        allowExternalNetwork: 'true',
+      });
+      const resCrew = rollup.buildExecutiveRollup(sbCrew.workspace, {}, sbCrew.env).bounded;
+      assert.equal(resCrew.compartment, 'cmmc');
+      const codes = new Set(resCrew.alerts.enclaveViolations.map((v) => v.code));
+      assert.ok(codes.has('REGULATED_MISSING_ENCLAVE_ID'), 'must detect missing enclaveId when only .crew.json sets cmmc');
+      assert.ok(codes.has('ENCLAVE_EXTERNAL_NETWORK_ACTIVE'), 'must detect string "true" allowExternalNetwork');
+    } finally {
+      sbCrew.cleanup();
+    }
+
+    // D. Cross-enclave bleed (cmmc peer inside hipaa enclave) & .crew.json enclaveId not masking null ledger enclaveId
+    const sbCross = makeSandbox();
+    try {
+      writeJson(path.join(sbCross.workspace, '.headhoncho.json'), {
+        shared: true,
+        compartment: 'hipaa',
+        enclaveId: null,
+        vetoRails: {
+          safeGateNonOverridable: true,
+          worktreeOnlyAutopilot: true,
+          regulatedStageAndPropose: true,
+        },
+      });
+      writeJson(path.join(sbCross.workspace, '.crew.json'), {
+        compartment: 'hipaa',
+        enclaveId: 'hipaa-prod-1',
+      });
+      writeJson(path.join(sbCross.workspace, '.rainmaker.json'), {
+        compartment: 'cmmc',
+        activeOutcome: 'cross-enclave bleed',
+      });
+      const resCross = rollup.buildExecutiveRollup(sbCross.workspace, {}, sbCross.env).bounded;
+      const codes = new Set(resCross.alerts.enclaveViolations.map((v) => v.code));
+      assert.ok(codes.has('REGULATED_MISSING_ENCLAVE_ID'), '.crew.json enclaveId must not mask missing .headhoncho.json enclaveId');
+      assert.ok(codes.has('CROSS_COMPARTMENT_BLEED'), 'cmmc peer inside hipaa enclave must trigger CROSS_COMPARTMENT_BLEED');
+    } finally {
+      sbCross.cleanup();
+    }
+
+    // E. Hard UTF-8 byte cap holds at 512B, 1024B with emojis (zero lone surrogates), and 8192B with giant fields
+    const baseReport = rollup.buildExecutiveRollup(sb.workspace, {}, sb.env).full;
+    const cap512 = rollup.boundPayloadToMaxBytes(baseReport, 512);
+    assert.ok(Buffer.byteLength(JSON.stringify(cap512) + '\n', 'utf8') <= 512, 'cap=512 must hold');
+    assert.equal(cap512.truncated, true);
+    assert.equal(cap512.alerts.enclaveViolationCount, baseReport.alerts.enclaveViolations.length);
+
+    const emojiReport = JSON.parse(JSON.stringify(baseReport));
+    emojiReport.brief.done = '😀'.repeat(500);
+    const cap1024 = rollup.boundPayloadToMaxBytes(emojiReport, 1024);
+    const cap1024Str = JSON.stringify(cap1024) + '\n';
+    assert.ok(Buffer.byteLength(cap1024Str, 'utf8') <= 1024, 'cap=1024 with emojis must hold');
+    assert.equal(/[\uD800-\uDFFF]/.test(cap1024.brief.done.replace(/[\uD800-\uDBFF][\uDC00-\uDFFF]/g, '')), false, 'must not produce lone surrogates');
+
+    const giantFieldReport = JSON.parse(JSON.stringify(baseReport));
+    giantFieldReport.persona = 'X'.repeat(12000);
+    giantFieldReport.enclaveId = 'Y'.repeat(5000);
+    const cap8192 = rollup.boundPayloadToMaxBytes(giantFieldReport, 8192);
+    assert.ok(Buffer.byteLength(JSON.stringify(cap8192) + '\n', 'utf8') <= 8192, 'cap=8192 with giant auxiliary fields must hold');
+  } finally {
+    sb.cleanup();
+  }
 });
 

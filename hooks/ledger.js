@@ -2291,13 +2291,30 @@ function readVibesSummary(root = process.cwd()) {
           continue;
         }
         totalAnnotations += 1;
-        tokens += Number(row.tokens_total || row.tokens) || 0;
-        costUsd += Number(row.cost_usd || row.costUsd) || 0;
+        const rawTok = row.tokens_total !== undefined ? row.tokens_total : row.tokens;
+        const tokVal =
+          typeof rawTok === 'number' || (typeof rawTok === 'string' && rawTok.trim() !== '')
+            ? Number(rawTok)
+            : NaN;
+        if (Number.isFinite(tokVal) && tokVal >= 0 && tokVal <= 1e15) {
+          tokens = Math.min(1e15, tokens + tokVal);
+        }
+        const rawCost = row.cost_usd !== undefined ? row.cost_usd : row.costUsd;
+        const costVal =
+          typeof rawCost === 'number' || (typeof rawCost === 'string' && rawCost.trim() !== '')
+            ? Number(rawCost)
+            : NaN;
+        if (Number.isFinite(costVal) && costVal >= 0 && costVal <= 1e12) {
+          costUsd = Math.min(1e12, costUsd + costVal);
+        }
         if (row.verified === true) verifiedCount += 1;
+        const integrityStr = typeof row.integrity === 'string' ? row.integrity.toUpperCase() : '';
+        const auditIntegrityStr =
+          typeof row.auditIntegrity === 'string' ? row.auditIntegrity.toUpperCase() : '';
         if (
           row.tampered === true ||
-          String(row.integrity || '').toUpperCase() === 'FAIL' ||
-          String(row.auditIntegrity || '').toUpperCase() === 'FAIL'
+          integrityStr === 'FAIL' ||
+          auditIntegrityStr === 'FAIL'
         ) {
           integrityOk = false;
           integrityReason = 'VIBES .ai-audit/annotations.jsonl reported integrity failure';

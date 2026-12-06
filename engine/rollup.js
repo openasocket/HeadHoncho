@@ -15,7 +15,6 @@
  */
 
 const crypto = require('crypto');
-const fs = require('fs');
 const path = require('path');
 const { spawnSync } = require('child_process');
 
@@ -31,6 +30,9 @@ const {
 const {
   HEADHONCHO_FILE,
   CREW_POLICY_FILE,
+  RAINMAKER_INBOX_FILE,
+  DECISIONS_LOG_FILE,
+  CREW_PEER_FILES,
   COMPARTMENTS,
   REGULATED_COMPARTMENTS,
   PEER_DOMAINS,
@@ -58,9 +60,12 @@ const { findExecutableOnPath } = require('../hooks/tooling');
 
 const SCHEMA_VERSION = '1.0.0';
 const MAX_STDOUT_BYTES = 8192;
+const MIN_STDOUT_BYTES = 512;
 const MAX_STORE_BYTES = 4 * 1024 * 1024;
 const MAX_CONFIG_BYTES = 1024 * 1024;
 const MAX_PRICING_BUNDLE_BYTES = 8 * 1024 * 1024;
+const MAX_SAFE_MAGNITUDE = 1e12;
+const MAX_SAFE_TOKENS = 1e15;
 const PACEMAKER_FILE = '.pacemaker.json';
 
 const BUDGET_WARN_PCT = 80;
@@ -69,18 +74,39 @@ const BUDGET_CRITICAL_PCT = 100;
 const SQLITE_TIMEOUT_MS = 5000;
 const SQLITE_MAX_BUFFER_BYTES = 512 * 1024;
 
+const ALLOWED_SQLITE_ENV_KEYS = new Set([
+  'PATH',
+  'HOME',
+  'USERPROFILE',
+  'TMPDIR',
+  'TEMP',
+  'TMP',
+  'LANG',
+  'LC_ALL',
+  'LC_CTYPE',
+  'TZ',
+  'SYSTEMROOT',
+  'COMSPEC',
+  'WINDIR',
+]);
+
 const SCRUBBED_ENV_KEYS = new Set([
   'NODE_OPTIONS',
   'LD_PRELOAD',
   'LD_LIBRARY_PATH',
+  'LD_AUDIT',
   'DYLD_INSERT_LIBRARIES',
   'DYLD_LIBRARY_PATH',
+  'DYLD_FRAMEWORK_PATH',
+  'DYLD_FALLBACK_LIBRARY_PATH',
   'BASH_ENV',
   'ENV',
+  'ZDOTDIR',
   'PROMPT_COMMAND',
   'GIT_SSH_COMMAND',
   'GIT_EXEC_PATH',
   'SQLITE_HISTORY',
+  'SQLITE_TMPDIR',
 ]);
 
 const CREW_SQLITE_CANDIDATES = Object.freeze([
@@ -126,53 +152,85 @@ const NON_OVERRIDABLE_VETO_RAILS = Object.freeze([
   'worktreeOnlyAutopilot',
 ]);
 
-function round2(n) {
-  const num = Number(n);
-  if (!Number.isFinite(num)) return 0;
-  return Math.round(num * 100) / 100;
+function safeStr(value) {
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean') return String(value);
+  return '';
 }
 
-function round4(n) {
-  const num = Number(n);
+function clampFinite(num, maxMagnitude = MAX_SAFE_MAGNITUDE) {
   if (!Number.isFinite(num)) return 0;
-  return Math.round(num * 10000) / 10000;
-}
-
-function nonNegativeFinite(value) {
-  if (value === null || value === undefined || value === '') return null;
-  const num = Number(value);
-  if (!Number.isFinite(num) || num < 0) return null;
+  if (num > maxMagnitude) return maxMagnitude;
+  if (num < -maxMagnitude) return -maxMagnitude;
   return num;
 }
 
-function firstNonNegativeNumber(obj, keys) {
+function addClamped(a, b, maxMagnitude = MAX_SAFE_MAGNITUDE) {
+  const x = typeof a === 'number' && Number.isFinite(a) && a >= 0 ? a : 0;
+  const y = typeof b === 'number' && Number.isFinite(b) && b >= 0 ? b : 0;
+  const sum = x + y;
+  if (!Number.isFinite(sum) || sum > maxMagnitude) return maxMagnitude;
+  return sum;
+}
+
+function round2(n) {
+  if (typeof n !== 'number' && !(typeof n === 'string' && n.trim() !== '')) return 0;
+  const num = Number(n);
+  if (!Number.isFinite(num)) return 0;
+  const clamped = clampFinite(num, MAX_SAFE_MAGNITUDE);
+  return Math.round(clamped * 100) / 100;
+}
+
+function round4(n) {
+  if (typeof n !== 'number' && !(typeof n === 'string' && n.trim() !== '')) return 0;
+  const num = Number(n);
+  if (!Number.isFinite(num)) return 0;
+  const clamped = clampFinite(num, MAX_SAFE_MAGNITUDE);
+  return Math.round(clamped * 10000) / 10000;
+}
+
+function nonNegativeFinite(value, maxMagnitude = MAX_SAFE_MAGNITUDE) {
+  if (typeof value !== 'number' && !(typeof value === 'string' && value.trim() !== '')) {
+    return null;
+  }
+  const num = Number(value);
+  if (!Number.isFinite(num) || num < 0 || num > maxMagnitude) return null;
+  return num;
+}
+
+function firstNonNegativeNumber(obj, keys, maxMagnitude = MAX_SAFE_MAGNITUDE) {
   if (!isPlainObject(obj)) return null;
   for (const key of keys) {
-    const val = nonNegativeFinite(obj[key]);
+    if (!Object.prototype.hasOwnProperty.call(obj, key)) continue;
+    const val = nonNegativeFinite(obj[key], maxMagnitude);
     if (val !== null) return val;
   }
   return null;
 }
 
 function isTruthyEnvFlag(raw) {
-  if (raw === undefined || raw === null) return false;
-  const v = String(raw).trim().toLowerCase();
+  if (raw === true) return true;
+  if (raw === false || raw === undefined || raw === null) return false;
+  const v = safeStr(raw).trim().toLowerCase();
   return v === '1' || v === 'true' || v === 'yes' || v === 'on' || v === 'enabled';
 }
 
-function stableStringify(value) {
+function stableStringify(value, depth = 0) {
+  if (depth > 16) return '"[max-depth]"';
   if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`;
+  if (Array.isArray(value)) return `[${value.map((item) => stableStringify(item, depth + 1)).join(',')}]`;
   const keys = Object.keys(value).sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(value[k])}`).join(',')}}`;
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(value[k], depth + 1)}`).join(',')}}`;
 }
 
 function scrubChildEnv(env = process.env) {
   const src = env && typeof env === 'object' ? env : process.env;
   const clean = {};
   for (const [k, v] of Object.entries(src)) {
-    if (v === undefined) continue;
-    if (SCRUBBED_ENV_KEYS.has(k.toUpperCase())) continue;
+    if (typeof v !== 'string') continue;
+    const upper = k.toUpperCase();
+    if (SCRUBBED_ENV_KEYS.has(upper)) continue;
+    if (!ALLOWED_SQLITE_ENV_KEYS.has(upper)) continue;
     clean[k] = v;
   }
   return clean;
@@ -198,17 +256,17 @@ function peerHasActiveGateFail(peerId, peers = {}) {
   const st = peers && peers[peerId];
   if (!isPlainObject(st)) return false;
   if (peerId === 'edgelord') {
-    const open = Number(st.openBreaches || 0);
+    const open = nonNegativeFinite(st.openBreaches) || 0;
     const unresolved = Array.isArray(st.breaches)
-      ? st.breaches.filter((b) => b && b.resolved !== true && b.status !== 'resolved').length
+      ? st.breaches.filter((b) => b && b.resolved !== true && safeStr(b.status).toLowerCase() !== 'resolved').length
       : 0;
-    return open > 0 || unresolved > 0 || String(st.status || '').toUpperCase() === 'BREACHED';
+    return open > 0 || unresolved > 0 || safeStr(st.status).toUpperCase() === 'BREACHED';
   }
-  if (peerId === 'neckbeard') return String(st.safeGate || '').toUpperCase() === 'FAIL';
-  if (peerId === 'hipster') return String(st.glassStatus || '').toUpperCase() === 'FAIL';
-  if (peerId === 'redline') return String(st.policyStatus || '').toUpperCase() === 'FAIL';
+  if (peerId === 'neckbeard') return safeStr(st.safeGate).toUpperCase() === 'FAIL';
+  if (peerId === 'hipster') return safeStr(st.glassStatus).toUpperCase() === 'FAIL';
+  if (peerId === 'redline') return safeStr(st.policyStatus).toUpperCase() === 'FAIL';
   if (peerId === 'infrasmith') return st.rollbackReady === false;
-  if (peerId === 'measureup') return String(st.marginStatus || '').toUpperCase() === 'FAIL';
+  if (peerId === 'measureup') return safeStr(st.marginStatus).toUpperCase() === 'FAIL';
   return false;
 }
 
@@ -230,14 +288,11 @@ function readRawJsonStore(filePath, maxBytes, label) {
 
 function readRawHeadhonchoStore(root, env) {
   const localFile = localLedgerFile(root, env);
-  if (fs.existsSync(localFile)) {
-    try {
-      const localRes = readRawJsonStore(localFile, MAX_STORE_BYTES, 'local headhoncho ledger');
-      if (localRes.found && localRes.parsed && localRes.parsed.shared === false) {
-        return { ...localRes, source: 'local-ledger' };
-      }
-    } catch {
-      /* fall through to shared store */
+  const localStat = assertNotSymlinkIfExists(localFile, 'local headhoncho ledger');
+  if (localStat) {
+    const localRes = readRawJsonStore(localFile, MAX_STORE_BYTES, 'local headhoncho ledger');
+    if (localRes.found && localRes.parsed && localRes.parsed.shared === false) {
+      return { ...localRes, source: 'local-ledger' };
     }
   }
   const sharedFile = sharedLedgerFile(root);
@@ -273,14 +328,14 @@ function readPacemakerStore(root) {
           ? p.interval
           : p.schedule;
   const cadence =
-    cadenceRaw !== undefined && cadenceRaw !== null ? sanitizeText(String(cadenceRaw), 48) : null;
+    cadenceRaw !== undefined && cadenceRaw !== null ? sanitizeText(safeStr(cadenceRaw), 48) || null : null;
 
   const sprintRaw =
     p.activeSprint || p.activeCycle || p.currentSprint || p.currentCycle || p.sprint || p.cycle;
   const activeSprint =
     sprintRaw !== undefined && sprintRaw !== null
       ? sanitizeText(
-          typeof sprintRaw === 'object' ? sprintRaw.name || sprintRaw.id || '' : String(sprintRaw),
+          isPlainObject(sprintRaw) ? safeStr(sprintRaw.name || sprintRaw.id) : safeStr(sprintRaw),
           80
         ) || null
       : null;
@@ -298,7 +353,7 @@ function readPacemakerStore(root) {
       typeof item === 'string'
         ? sanitizeText(item, 120)
         : isPlainObject(item)
-          ? sanitizeText(String(item.title || item.name || item.id || item.summary || ''), 120)
+          ? sanitizeText(safeStr(item.title || item.name || item.id || item.summary), 120)
           : '';
     if (label) stalledTasks.push(label);
   }
@@ -311,8 +366,8 @@ function readPacemakerStore(root) {
     heartbeatRaw !== undefined && heartbeatRaw !== null
       ? sanitizeText(
           isPlainObject(heartbeatRaw)
-            ? heartbeatRaw.status || heartbeatRaw.lastIso || heartbeatRaw.timestampIso || ''
-            : String(heartbeatRaw),
+            ? safeStr(heartbeatRaw.status || heartbeatRaw.lastIso || heartbeatRaw.timestampIso)
+            : safeStr(heartbeatRaw),
           64
         ) || null
       : null;
@@ -334,7 +389,7 @@ function readPacemakerStore(root) {
   const spendUsd =
     firstNonNegativeNumber(p, ['spendUsd', 'spentUsd', 'cumulativeSpendUsd', 'totalSpendUsd', 'costUsd']) || 0;
   const tokens =
-    firstNonNegativeNumber(p, ['totalTokens', 'tokens', 'tokensUsed', 'tokensTotal']) || 0;
+    firstNonNegativeNumber(p, ['totalTokens', 'tokens', 'tokensUsed', 'tokensTotal'], MAX_SAFE_TOKENS) || 0;
 
   return {
     found: true,
@@ -366,7 +421,7 @@ function summarizeRainmakerStore(rm) {
   const activeOutcome =
     outcomeRaw !== undefined && outcomeRaw !== null
       ? sanitizeText(
-          isPlainObject(outcomeRaw) ? outcomeRaw.title || outcomeRaw.name || outcomeRaw.id || '' : String(outcomeRaw),
+          isPlainObject(outcomeRaw) ? safeStr(outcomeRaw.title || outcomeRaw.name || outcomeRaw.id) : safeStr(outcomeRaw),
           120
         ) || null
       : null;
@@ -386,7 +441,7 @@ function summarizeRainmakerStore(rm) {
   const spendUsd =
     firstNonNegativeNumber(rm, ['spendUsd', 'spentUsd', 'cumulativeSpendUsd', 'totalSpendUsd', 'costUsd']) || 0;
   const tokens =
-    firstNonNegativeNumber(rm, ['totalTokens', 'tokens', 'tokensUsed', 'tokensTotal']) || 0;
+    firstNonNegativeNumber(rm, ['totalTokens', 'tokens', 'tokensUsed', 'tokensTotal'], MAX_SAFE_TOKENS) || 0;
 
   return {
     found: true,
@@ -410,13 +465,13 @@ function extractPeerTelemetry(peers, pacemaker) {
     const spend =
       firstNonNegativeNumber(data, ['spendUsd', 'spentUsd', 'cumulativeSpendUsd', 'totalSpendUsd', 'costUsd']) || 0;
     const tokens =
-      firstNonNegativeNumber(data, ['totalTokens', 'tokens', 'tokensUsed', 'tokensTotal']) || 0;
+      firstNonNegativeNumber(data, ['totalTokens', 'tokens', 'tokensUsed', 'tokensTotal'], MAX_SAFE_TOKENS) || 0;
     if (spend > 0) {
-      peerSpendUsd += spend;
+      peerSpendUsd = addClamped(peerSpendUsd, spend, MAX_SAFE_MAGNITUDE);
       peerSpendByStore[peerId] = round4(spend);
     }
     if (tokens > 0) {
-      peerTokens += Math.floor(tokens);
+      peerTokens = addClamped(peerTokens, Math.floor(tokens), MAX_SAFE_TOKENS);
     }
   }
 
@@ -432,12 +487,12 @@ function extractUsageFromRecord(row, sourceName) {
   const modelRaw = row.model || row.model_name || row.modelName || row.model_id || row.modelId;
   const model = typeof modelRaw === 'string' ? sanitizeText(modelRaw, 96) : '';
   const inputTokens =
-    firstNonNegativeNumber(row, ['input_tokens', 'prompt_tokens', 'inputTokens', 'promptTokens']) || 0;
+    firstNonNegativeNumber(row, ['input_tokens', 'prompt_tokens', 'inputTokens', 'promptTokens'], MAX_SAFE_TOKENS) || 0;
   const outputTokens =
-    firstNonNegativeNumber(row, ['output_tokens', 'completion_tokens', 'outputTokens', 'completionTokens']) || 0;
-  const explicitTotal = firstNonNegativeNumber(row, ['tokens_total', 'total_tokens', 'tokens', 'totalTokens']);
-  const totalTokens = explicitTotal !== null ? explicitTotal : inputTokens + outputTokens;
-  const explicitCost = firstNonNegativeNumber(row, ['cost_usd', 'costUsd', 'spend_usd', 'spendUsd']);
+    firstNonNegativeNumber(row, ['output_tokens', 'completion_tokens', 'outputTokens', 'completionTokens'], MAX_SAFE_TOKENS) || 0;
+  const explicitTotal = firstNonNegativeNumber(row, ['tokens_total', 'total_tokens', 'tokens', 'totalTokens'], MAX_SAFE_TOKENS);
+  const totalTokens = explicitTotal !== null ? explicitTotal : addClamped(inputTokens, outputTokens, MAX_SAFE_TOKENS);
+  const explicitCost = firstNonNegativeNumber(row, ['cost_usd', 'costUsd', 'spend_usd', 'spendUsd'], MAX_SAFE_MAGNITUDE);
 
   return {
     model: model || null,
@@ -473,9 +528,9 @@ function readVibesModelUsage(root) {
       const usage = extractUsageFromRecord(row, 'ai-audit');
       if (!usage) continue;
       // readVibesSummary already sums row.tokens_total || row.tokens; capture input+output tokens when those are omitted.
-      const vibesCounted = Number(row.tokens_total || row.tokens) || 0;
+      const vibesCounted = firstNonNegativeNumber(row, ['tokens_total', 'tokens'], MAX_SAFE_TOKENS) || 0;
       if (vibesCounted === 0 && usage.totalTokens > 0) {
-        extraTokens += usage.totalTokens;
+        extraTokens = addClamped(extraTokens, usage.totalTokens, MAX_SAFE_TOKENS);
       }
       if (usage.needsPricing) {
         unpricedUsage.push(usage);
@@ -528,11 +583,13 @@ function locateCrewSqliteDb(options = {}, env = process.env) {
   return { found: false, reason: 'Crew SQLite ledger DB not found' };
 }
 
-function runStaticSqliteJsonQuery(dbPath, sql, env, spawnFn) {
+function runStaticSqliteJsonQuery(dbPath, sql, env, spawnFn, sqliteBin = 'sqlite3') {
   const execSpawn = typeof spawnFn === 'function' ? spawnFn : spawnSync;
-  const res = execSpawn('sqlite3', ['-readonly', '-json', dbPath, sql], {
+  const cmd = typeof spawnFn === 'function' ? 'sqlite3' : sqliteBin || 'sqlite3';
+  const res = execSpawn(cmd, ['-readonly', '-json', dbPath, sql], {
     shell: false,
     env: scrubChildEnv(env),
+    stdio: ['ignore', 'pipe', 'pipe'],
     timeout: SQLITE_TIMEOUT_MS,
     maxBuffer: SQLITE_MAX_BUFFER_BYTES,
     encoding: 'utf8',
@@ -543,7 +600,7 @@ function runStaticSqliteJsonQuery(dbPath, sql, env, spawnFn) {
   if (res.status !== 0) {
     return { ok: false, reason: `sqlite3 exited with code ${res.status}`, rows: [] };
   }
-  const text = String(res.stdout || '').trim();
+  const text = safeStr(res.stdout).trim();
   if (!text) return { ok: true, rows: [] };
   try {
     const parsed = JSON.parse(text);
@@ -575,14 +632,15 @@ function readCrewSqliteLedger(options = {}, env = process.env) {
     return { ...empty, reason: located.reason };
   }
 
+  let sqliteBin = 'sqlite3';
   if (typeof options.spawnFn !== 'function') {
-    const sqliteBin = findExecutableOnPath('sqlite3', env);
+    sqliteBin = findExecutableOnPath('sqlite3', env);
     if (!sqliteBin) {
       return { ...empty, label: located.label, reason: 'sqlite3 binary not found on PATH' };
     }
   }
 
-  const listRes = runStaticSqliteJsonQuery(located.dbPath, SQL_LIST_TABLES, env, options.spawnFn);
+  const listRes = runStaticSqliteJsonQuery(located.dbPath, SQL_LIST_TABLES, env, options.spawnFn, sqliteBin);
   if (!listRes.ok) {
     return { ...empty, label: located.label, reason: listRes.reason };
   }
@@ -603,7 +661,7 @@ function readCrewSqliteLedger(options = {}, env = process.env) {
 
   for (const tableName of discoveredTables) {
     const staticSql = STATIC_TABLE_QUERIES[tableName];
-    const queryRes = runStaticSqliteJsonQuery(located.dbPath, staticSql, env, options.spawnFn);
+    const queryRes = runStaticSqliteJsonQuery(located.dbPath, staticSql, env, options.spawnFn, sqliteBin);
     if (!queryRes.ok) continue;
     queriedTables.push(sanitizeText(tableName, 48));
     for (const row of queryRes.rows) {
@@ -611,15 +669,15 @@ function readCrewSqliteLedger(options = {}, env = process.env) {
       rowCount += 1;
       const usage = extractUsageFromRecord(row, `sqlite:${tableName}`);
       if (usage) {
-        if (usage.explicitCostUsd !== null) costUsd += usage.explicitCostUsd;
-        inputTokens += usage.inputTokens;
-        outputTokens += usage.outputTokens;
-        totalTokens += usage.totalTokens;
+        if (usage.explicitCostUsd !== null) costUsd = addClamped(costUsd, usage.explicitCostUsd, MAX_SAFE_MAGNITUDE);
+        inputTokens = addClamped(inputTokens, usage.inputTokens, MAX_SAFE_TOKENS);
+        outputTokens = addClamped(outputTokens, usage.outputTokens, MAX_SAFE_TOKENS);
+        totalTokens = addClamped(totalTokens, usage.totalTokens, MAX_SAFE_TOKENS);
         if (usage.needsPricing) unpricedUsage.push(usage);
       }
-      const vv = firstNonNegativeNumber(row, ['vv_points', 'vvPoints', 'vv_accepted', 'vv']);
-      if (vv !== null) vvPoints += vv;
-      const status = String(row.status || row.outcome || '').trim().toLowerCase();
+      const vv = firstNonNegativeNumber(row, ['vv_points', 'vvPoints', 'vv_accepted', 'vv'], MAX_SAFE_MAGNITUDE);
+      if (vv !== null) vvPoints = addClamped(vvPoints, vv, MAX_SAFE_MAGNITUDE);
+      const status = safeStr(row.status !== undefined ? row.status : row.outcome).trim().toLowerCase();
       if (status === 'failed' || status === 'error' || status === 'breached' || status === 'fail') {
         failedRuns += 1;
       }
@@ -630,6 +688,7 @@ function readCrewSqliteLedger(options = {}, env = process.env) {
     available: true,
     reason: null,
     label: located.label,
+    dbPath: located.dbPath,
     tables: queriedTables,
     rowCount,
     costUsd: round4(costUsd),
@@ -730,9 +789,10 @@ function loadLitellmPricingDataset(env = process.env, options = {}) {
     throw makeIntegrityError('litellm-model-pricing/current.json contains unsafe bundle path');
   }
 
+  const trimmedRelPath = relBundlePath.trim();
   const resolvedBundlePath = assertContainedPath(
     datasetDir,
-    path.join(datasetDir, relBundlePath),
+    path.join(datasetDir, trimmedRelPath),
     'litellm-model-pricing bundle'
   );
   const rawBundle = readRegularFileBounded(
@@ -781,8 +841,10 @@ function loadLitellmPricingDataset(env = process.env, options = {}) {
 }
 
 function lookupModelPricing(models, modelName) {
-  if (!isPlainObject(models) || !modelName) return null;
-  if (isPlainObject(models[modelName])) return models[modelName];
+  if (!isPlainObject(models) || typeof modelName !== 'string' || !modelName) return null;
+  if (Object.prototype.hasOwnProperty.call(models, modelName) && isPlainObject(models[modelName])) {
+    return models[modelName];
+  }
   const lower = modelName.toLowerCase();
   const stripped = lower.includes('/') ? lower.slice(lower.lastIndexOf('/') + 1) : lower;
   for (const [key, entry] of Object.entries(models)) {
@@ -846,7 +908,7 @@ function estimateUnpricedModelBurnUsd(usageRecords, pricingModels) {
       cost = rec.totalTokens * rates.inputCostPerToken;
     }
     if (Number.isFinite(cost) && cost >= 0) {
-      estimatedUsd += cost;
+      estimatedUsd = addClamped(estimatedUsd, cost, MAX_SAFE_MAGNITUDE);
       pricedCount += 1;
     } else {
       unpricedCount += 1;
@@ -903,6 +965,7 @@ function evaluateBudgetBurnAlert({ capUsd, burnUsd }) {
 function evaluateEnclaveViolations({
   compartment,
   enclaveId,
+  ledgerEnclaveId,
   enclaveFlag,
   allowNetworkFlag,
   rawLedger,
@@ -912,6 +975,8 @@ function evaluateEnclaveViolations({
   pacemaker,
   inboxItems,
   decisionLog,
+  rawDecisionsText,
+  rawAuditTexts,
   env,
 }) {
   const violations = [];
@@ -919,36 +984,51 @@ function evaluateEnclaveViolations({
     violations.push({
       code,
       severity,
-      source: sanitizeText(String(source || 'workspace'), 64),
-      message: sanitizeText(String(message || ''), 200),
+      source: sanitizeText(safeStr(source || 'workspace'), 64),
+      message: sanitizeText(safeStr(message || ''), 200),
       ...extra,
     });
   };
 
-  const isRegulatedComp = REGULATED_COMPARTMENTS.has(compartment);
-  const isRegulated = isRegulatedComp || Boolean(enclaveId);
+  const crewRegulatedComp = Boolean(crewPolicy && REGULATED_COMPARTMENTS.has(crewPolicy.compartment));
+  const isRegulatedComp = REGULATED_COMPARTMENTS.has(compartment) || crewRegulatedComp;
+  const effectiveRegComp = REGULATED_COMPARTMENTS.has(compartment)
+    ? compartment
+    : crewRegulatedComp
+      ? crewPolicy.compartment
+      : null;
+  const isRegulated = isRegulatedComp || Boolean(enclaveId) || Boolean(crewPolicy && crewPolicy.enclaveId);
   const enclaveActive = Boolean(enclaveFlag || isRegulated);
 
-  // 1. Regulated compartment without enclaveId
-  if (isRegulatedComp && !enclaveId) {
+  // 1. Regulated compartment without enclaveId (also catch missing enclaveId in .headhoncho.json even when .crew.json sets one)
+  if (isRegulatedComp && (!enclaveId || (rawLedger && rawLedger.found && !ledgerEnclaveId))) {
     add(
       'REGULATED_MISSING_ENCLAVE_ID',
       'critical',
       HEADHONCHO_FILE,
-      `Regulated compartment "${compartment}" requires a non-null enclaveId.`
+      `Regulated compartment "${effectiveRegComp || compartment}" requires a non-null enclaveId.`
     );
   }
 
   // 2. Weakened Chairman Veto rails in raw .headhoncho.json (checked BEFORE sanitizeLedger coercion)
   if (rawLedger && rawLedger.found && isPlainObject(rawLedger.parsed)) {
+    const hasExplicitVeto = Object.prototype.hasOwnProperty.call(rawLedger.parsed, 'vetoRails');
     const rawVeto = isPlainObject(rawLedger.parsed.vetoRails) ? rawLedger.parsed.vetoRails : null;
     for (const rail of NON_OVERRIDABLE_VETO_RAILS) {
-      if (rawVeto && rawVeto[rail] === false) {
+      if (hasExplicitVeto && !rawVeto) {
         add(
           'WEAKENED_VETO_RAIL',
           'critical',
           rawLedger.source || HEADHONCHO_FILE,
-          `Non-overridable Chairman Veto rail vetoRails.${rail} is set to false.`,
+          `Non-overridable Chairman Veto rails object is tampered (non-object) for vetoRails.${rail}.`,
+          { rail }
+        );
+      } else if (rawVeto && Object.prototype.hasOwnProperty.call(rawVeto, rail) && rawVeto[rail] !== true) {
+        add(
+          'WEAKENED_VETO_RAIL',
+          'critical',
+          rawLedger.source || HEADHONCHO_FILE,
+          `Non-overridable Chairman Veto rail vetoRails.${rail} is not strictly true.`,
           { rail }
         );
       } else if (isRegulated && (!rawVeto || rawVeto[rail] !== true)) {
@@ -956,7 +1036,7 @@ function evaluateEnclaveViolations({
           'WEAKENED_VETO_RAIL',
           'critical',
           rawLedger.source || HEADHONCHO_FILE,
-          `Regulated enclave (${enclaveId || compartment}) requires vetoRails.${rail} === true.`,
+          `Regulated enclave (${enclaveId || effectiveRegComp || compartment}) requires vetoRails.${rail} === true.`,
           { rail }
         );
       }
@@ -965,8 +1045,7 @@ function evaluateEnclaveViolations({
 
   // 3. Compartment / enclave mismatch between .headhoncho.json and .crew.json
   if (crewPolicy && crewPolicy.compartment) {
-    const crewRegulated = REGULATED_COMPARTMENTS.has(crewPolicy.compartment);
-    if (crewRegulated && compartment !== crewPolicy.compartment) {
+    if (crewRegulatedComp && compartment !== crewPolicy.compartment) {
       add(
         'COMPARTMENT_MISMATCH',
         'critical',
@@ -975,38 +1054,78 @@ function evaluateEnclaveViolations({
       );
     }
   }
-  if (crewPolicy && crewPolicy.enclaveId && enclaveId && crewPolicy.enclaveId !== enclaveId) {
+  const effectiveLedgerEnclave = rawLedger && rawLedger.found ? ledgerEnclaveId : enclaveId;
+  if (crewPolicy && crewPolicy.enclaveId && effectiveLedgerEnclave && crewPolicy.enclaveId !== effectiveLedgerEnclave) {
     add(
       'COMPARTMENT_MISMATCH',
       'critical',
       CREW_POLICY_FILE,
-      `Policy .crew.json enclaveId "${crewPolicy.enclaveId}" conflicts with ledger enclaveId "${enclaveId}".`
+      `Policy .crew.json enclaveId "${crewPolicy.enclaveId}" conflicts with ledger enclaveId "${effectiveLedgerEnclave}".`
     );
   }
 
-  // 4. Cross-compartment bleed markings in commercial stores
-  if (!isRegulated) {
-    const bleedTargets = [];
-    if (rawLedger && rawLedger.found && rawLedger.parsed) {
-      bleedTargets.push([rawLedger.source || HEADHONCHO_FILE, rawLedger.parsed]);
+  // 4. Cross-compartment bleed checks (commercial stores AND cross-enclave regulated declarations)
+  const bleedTargets = [];
+  if (rawLedger && rawLedger.found && rawLedger.parsed) {
+    bleedTargets.push([rawLedger.source || HEADHONCHO_FILE, rawLedger.parsed]);
+  }
+  if (rawCrewPolicy && rawCrewPolicy.found && rawCrewPolicy.parsed) {
+    bleedTargets.push([CREW_POLICY_FILE, rawCrewPolicy.parsed]);
+  }
+  if (pacemaker && pacemaker.found && pacemaker.raw) {
+    bleedTargets.push([PACEMAKER_FILE, pacemaker.raw]);
+  }
+  for (const [peerId, peerData] of Object.entries(peers || {})) {
+    bleedTargets.push([`.${peerId}.json`, peerData]);
+  }
+  if (Array.isArray(inboxItems) && inboxItems.length > 0) {
+    bleedTargets.push([RAINMAKER_INBOX_FILE, inboxItems]);
+  }
+  if (typeof rawDecisionsText === 'string' && rawDecisionsText.length > 0) {
+    bleedTargets.push([DECISIONS_LOG_FILE, rawDecisionsText]);
+  } else if (Array.isArray(decisionLog) && decisionLog.length > 0) {
+    bleedTargets.push([DECISIONS_LOG_FILE, decisionLog]);
+  }
+  if (Array.isArray(rawAuditTexts)) {
+    for (const [auditLabel, auditText] of rawAuditTexts) {
+      if (typeof auditText === 'string' && auditText.length > 0) {
+        bleedTargets.push([auditLabel, auditText]);
+      }
     }
-    if (rawCrewPolicy && rawCrewPolicy.found && rawCrewPolicy.parsed) {
-      bleedTargets.push([CREW_POLICY_FILE, rawCrewPolicy.parsed]);
-    }
-    if (pacemaker && pacemaker.found && pacemaker.raw) {
-      bleedTargets.push([PACEMAKER_FILE, pacemaker.raw]);
-    }
-    for (const [peerId, peerData] of Object.entries(peers || {})) {
-      bleedTargets.push([`.${peerId}.json`, peerData]);
-    }
-    if (Array.isArray(inboxItems) && inboxItems.length > 0) {
-      bleedTargets.push(['.rainmaker-inbox.jsonl', inboxItems]);
-    }
-    if (Array.isArray(decisionLog) && decisionLog.length > 0) {
-      bleedTargets.push(['DECISIONS.md', decisionLog]);
-    }
+  }
 
-    for (const [storeName, payload] of bleedTargets) {
+  const checkDeclaredComp = (storeName, obj) => {
+    if (!isPlainObject(obj)) return;
+    const peerComp = typeof obj.compartment === 'string' ? obj.compartment.trim().toLowerCase() : '';
+    const peerEnclave = typeof obj.enclaveId === 'string' ? obj.enclaveId.trim() : '';
+    if (!isRegulated) {
+      if (REGULATED_COMPARTMENTS.has(peerComp)) {
+        add(
+          'CROSS_COMPARTMENT_BLEED',
+          'critical',
+          storeName,
+          `Store ${storeName} declares regulated compartment "${peerComp}" inside commercial workspace.`
+        );
+      } else if (peerEnclave) {
+        add(
+          'CROSS_COMPARTMENT_BLEED',
+          'critical',
+          storeName,
+          `Store ${storeName} declares enclaveId "${sanitizeText(peerEnclave, 32)}" inside commercial workspace.`
+        );
+      }
+    } else if (effectiveRegComp && REGULATED_COMPARTMENTS.has(peerComp) && peerComp !== effectiveRegComp) {
+      add(
+        'CROSS_COMPARTMENT_BLEED',
+        'critical',
+        storeName,
+        `Store ${storeName} declares conflicting regulated compartment "${peerComp}" inside "${effectiveRegComp}" enclave.`
+      );
+    }
+  };
+
+  for (const [storeName, payload] of bleedTargets) {
+    if (!isRegulated) {
       const marking = findRegulatedMarking(payload);
       if (marking) {
         add(
@@ -1017,16 +1136,12 @@ function evaluateEnclaveViolations({
           { marking: sanitizeText(marking, 32) }
         );
       }
-      if (isPlainObject(payload)) {
-        const peerComp = typeof payload.compartment === 'string' ? payload.compartment.trim().toLowerCase() : '';
-        if (REGULATED_COMPARTMENTS.has(peerComp)) {
-          add(
-            'CROSS_COMPARTMENT_BLEED',
-            'critical',
-            storeName,
-            `Store ${storeName} declares regulated compartment "${peerComp}" inside commercial workspace.`
-          );
-        }
+    }
+    if (isPlainObject(payload)) {
+      checkDeclaredComp(storeName, payload);
+    } else if (Array.isArray(payload)) {
+      for (const item of payload) {
+        checkDeclaredComp(storeName, item);
       }
     }
   }
@@ -1052,7 +1167,7 @@ function evaluateEnclaveViolations({
         );
       }
     }
-    if (safeEnv.SLOP_SERVER_URL && String(safeEnv.SLOP_SERVER_URL).trim()) {
+    if (safeEnv.SLOP_SERVER_URL && safeStr(safeEnv.SLOP_SERVER_URL).trim()) {
       add(
         'ENCLAVE_EXTERNAL_NETWORK_ACTIVE',
         'critical',
@@ -1064,9 +1179,9 @@ function evaluateEnclaveViolations({
       if (!isPlainObject(obj)) return;
       const netMode = typeof obj.networkMode === 'string' ? obj.networkMode.trim().toLowerCase() : '';
       if (
-        obj.allowExternalNetwork === true ||
-        obj.externalNetwork === true ||
-        obj.mcpExternalEnabled === true ||
+        isTruthyEnvFlag(obj.allowExternalNetwork) ||
+        isTruthyEnvFlag(obj.externalNetwork) ||
+        isTruthyEnvFlag(obj.mcpExternalEnabled) ||
         netMode === 'online' ||
         netMode === 'external'
       ) {
@@ -1117,11 +1232,23 @@ function cloneJson(obj) {
   return JSON.parse(JSON.stringify(obj));
 }
 
-function truncateStringField(str, maxLen) {
-  const s = String(str || '');
-  if (s.length <= maxLen) return s;
-  if (maxLen <= 3) return s.slice(0, maxLen);
-  return s.slice(0, maxLen - 3).trimEnd() + '...';
+function truncateStringField(str, maxUtf8Bytes) {
+  const s = safeStr(str);
+  const limit = Number.isInteger(maxUtf8Bytes) && maxUtf8Bytes >= 0 ? maxUtf8Bytes : 0;
+  if (limit === 0) return '';
+  if (Buffer.byteLength(JSON.stringify(s), 'utf8') - 2 <= limit) return s;
+  const ellipsis = limit > 3 ? '...' : '';
+  const target = limit - Buffer.byteLength(ellipsis, 'utf8');
+  let out = '';
+  let used = 0;
+  // Iterate by Unicode code points so surrogate pairs are never split.
+  for (const ch of s) {
+    const chBytes = Buffer.byteLength(JSON.stringify(ch), 'utf8') - 2;
+    if (used + chBytes > target) break;
+    out += ch;
+    used += chBytes;
+  }
+  return out.trimEnd() + ellipsis;
 }
 
 /**
@@ -1129,9 +1256,19 @@ function truncateStringField(str, maxLen) {
  * dropping required top-level schema keys (`brief`, `roi`, `alerts`, `sources`, `truncated`).
  */
 function boundPayloadToMaxBytes(fullReport, maxBytes = MAX_STDOUT_BYTES) {
-  const cap = Number.isInteger(maxBytes) && maxBytes >= 512 ? Math.min(maxBytes, MAX_STDOUT_BYTES) : MAX_STDOUT_BYTES;
+  const cap =
+    Number.isInteger(maxBytes) && maxBytes >= MIN_STDOUT_BYTES
+      ? Math.min(maxBytes, MAX_STDOUT_BYTES)
+      : MAX_STDOUT_BYTES;
   const candidate = cloneJson(fullReport);
   candidate.truncated = false;
+
+  const originalViolationCount =
+    candidate.alerts && typeof candidate.alerts.enclaveViolationCount === 'number'
+      ? candidate.alerts.enclaveViolationCount
+      : candidate.alerts && Array.isArray(candidate.alerts.enclaveViolations)
+        ? candidate.alerts.enclaveViolations.length
+        : 0;
 
   if (serializedBytes(candidate) <= cap) {
     return candidate;
@@ -1158,17 +1295,15 @@ function boundPayloadToMaxBytes(fullReport, maxBytes = MAX_STDOUT_BYTES) {
       if (candidate.sources.inbox && Array.isArray(candidate.sources.inbox.urgent)) {
         candidate.sources.inbox.urgent = candidate.sources.inbox.urgent.slice(0, limit);
       }
-      if (candidate.sources.decisions && Array.isArray(candidate.sources.decisions.recent)) {
-        candidate.sources.decisions.recent = candidate.sources.decisions.recent.slice(0, limit);
-      }
     }
     if (serializedBytes(candidate) <= cap) return candidate;
   }
 
-  // Stage 2: Trim enclaveViolations list progressively
+  // Stage 2: Trim enclaveViolations list progressively while preserving enclaveViolationCount
   const alertLimits = [8, 4, 2, 1];
   for (const limit of alertLimits) {
     if (candidate.alerts && Array.isArray(candidate.alerts.enclaveViolations)) {
+      candidate.alerts.enclaveViolationCount = originalViolationCount;
       if (candidate.alerts.enclaveViolations.length > limit) {
         candidate.alerts.enclaveViolations = candidate.alerts.enclaveViolations.slice(0, limit);
       }
@@ -1176,7 +1311,7 @@ function boundPayloadToMaxBytes(fullReport, maxBytes = MAX_STDOUT_BYTES) {
     if (serializedBytes(candidate) <= cap) return candidate;
   }
 
-  // Stage 3: Shrink brief strings & alert messages progressively
+  // Stage 3: Shrink brief strings & alert messages progressively (UTF-8 & surrogate-safe)
   const strLimits = [320, 180, 110, 64, 36];
   for (const maxLen of strLimits) {
     if (candidate.brief) {
@@ -1219,11 +1354,91 @@ function boundPayloadToMaxBytes(fullReport, maxBytes = MAX_STDOUT_BYTES) {
   }
   if (serializedBytes(candidate) <= cap) return candidate;
 
-  // Final emergency guard: drop remaining alert details while retaining count & required schema
+  // Stage 5: Drop remaining alert detail entries & bound auxiliary string fields while retaining count
   if (candidate.alerts && Array.isArray(candidate.alerts.enclaveViolations)) {
     candidate.alerts.enclaveViolations = [];
+    candidate.alerts.enclaveViolationCount = originalViolationCount;
   }
-  return candidate;
+  if (typeof candidate.persona === 'string') candidate.persona = truncateStringField(candidate.persona, 24);
+  if (typeof candidate.enclaveId === 'string') candidate.enclaveId = truncateStringField(candidate.enclaveId, 24);
+  if (typeof candidate.previousHash === 'string') candidate.previousHash = truncateStringField(candidate.previousHash, 16);
+  if (candidate.roi && typeof candidate.roi.pricingSource === 'string') {
+    candidate.roi.pricingSource = truncateStringField(candidate.roi.pricingSource, 32);
+  }
+  if (serializedBytes(candidate) <= cap) return candidate;
+
+  // Stage 6: Minimal schema-valid fallback guaranteed <= cap UTF-8 bytes (even at cap = 512)
+  const minimal = {
+    schemaVersion: truncateStringField(candidate.schemaVersion || SCHEMA_VERSION, 12),
+    generatedAtIso: truncateStringField(candidate.generatedAtIso || '', 32),
+    changed: Boolean(candidate.changed),
+    digestHash: truncateStringField(candidate.digestHash || '', 16),
+    mode: truncateStringField(candidate.mode || '', 16),
+    posture: truncateStringField(candidate.posture || '', 12),
+    compartment: truncateStringField(candidate.compartment || 'commercial', 12),
+    enclaveId: candidate.enclaveId ? truncateStringField(candidate.enclaveId, 16) : null,
+    brief: {
+      done: truncateStringField(candidate.brief && candidate.brief.done, 24),
+      waitingOnYou: truncateStringField(candidate.brief && candidate.brief.waitingOnYou, 24),
+      failed: truncateStringField(candidate.brief && candidate.brief.failed, 24),
+      cost: truncateStringField(candidate.brief && candidate.brief.cost, 24),
+    },
+    roi: {
+      totalVv: round2(candidate.roi && candidate.roi.totalVv),
+      totalTokens: Math.floor(nonNegativeFinite(candidate.roi && candidate.roi.totalTokens, MAX_SAFE_TOKENS) || 0),
+      vvPerMillionTokens:
+        candidate.roi && typeof candidate.roi.vvPerMillionTokens === 'number'
+          ? round4(candidate.roi.vvPerMillionTokens)
+          : null,
+      estimatedBurnUsd: round4(candidate.roi && candidate.roi.estimatedBurnUsd),
+      capRunwayUsd: round4(candidate.roi && candidate.roi.capRunwayUsd),
+      pricingSource: truncateStringField(candidate.roi && candidate.roi.pricingSource, 16),
+    },
+    alerts: {
+      budgetBurn: {
+        status: truncateStringField(
+          candidate.alerts && candidate.alerts.budgetBurn && candidate.alerts.budgetBurn.status,
+          10
+        ),
+        triggered: Boolean(candidate.alerts && candidate.alerts.budgetBurn && candidate.alerts.budgetBurn.triggered),
+        burnPct: round2(candidate.alerts && candidate.alerts.budgetBurn && candidate.alerts.budgetBurn.burnPct),
+      },
+      enclaveViolations: [],
+      enclaveViolationCount: originalViolationCount,
+    },
+    sources: {},
+    truncated: true,
+  };
+  if (serializedBytes(minimal) <= cap) return minimal;
+
+  // Final micro-shrink loop on minimal fields if cap is extremely tight (e.g. cap = 512)
+  for (const bLimit of [12, 4, 0]) {
+    for (const k of ['done', 'waitingOnYou', 'failed', 'cost']) {
+      minimal.brief[k] = truncateStringField(minimal.brief[k], bLimit);
+    }
+    minimal.roi.pricingSource = truncateStringField(minimal.roi.pricingSource, bLimit);
+    if (serializedBytes(minimal) <= cap) return minimal;
+  }
+
+  // Compact nested roi/alerts objects while retaining all required top-level schema keys & violation count
+  minimal.roi = {
+    totalVv: minimal.roi.totalVv,
+    estimatedBurnUsd: minimal.roi.estimatedBurnUsd,
+  };
+  minimal.alerts = {
+    budgetBurn: {
+      status: minimal.alerts.budgetBurn.status,
+      triggered: minimal.alerts.budgetBurn.triggered,
+    },
+    enclaveViolations: [],
+    enclaveViolationCount: originalViolationCount,
+  };
+  if (serializedBytes(minimal) <= cap) return minimal;
+
+  minimal.generatedAtIso = truncateStringField(minimal.generatedAtIso, 20);
+  minimal.digestHash = truncateStringField(minimal.digestHash, 8);
+  minimal.enclaveId = null;
+  return minimal;
 }
 
 /**
@@ -1275,23 +1490,30 @@ function buildExecutiveRollup(root = process.cwd(), options = {}, env = process.
     ? estimateUnpricedModelBurnUsd(allUnpricedUsage, pricing.models)
     : { estimatedUsd: 0, pricedCount: 0, unpricedCount: allUnpricedUsage.length };
 
+  const safeVibesCost = nonNegativeFinite(vibes.costUsd, MAX_SAFE_MAGNITUDE) || 0;
+  const safeVibesTokens = nonNegativeFinite(vibes.tokens, MAX_SAFE_TOKENS) || 0;
   const estimatedBurnUsd = round4(
-    (vibes.costUsd || 0) +
-      (sqlite.costUsd || 0) +
-      (peerTelemetry.spendUsd || 0) +
-      (pricingEstimate.estimatedUsd || 0)
+    addClamped(
+      addClamped(safeVibesCost, sqlite.costUsd || 0, MAX_SAFE_MAGNITUDE),
+      addClamped(peerTelemetry.spendUsd || 0, pricingEstimate.estimatedUsd || 0, MAX_SAFE_MAGNITUDE),
+      MAX_SAFE_MAGNITUDE
+    )
   );
   const capRunwayUsd = round4(Math.max(0, capUsd - estimatedBurnUsd));
 
   const ledgerVv = round2(
-    (ledger.vvAccepted || []).reduce((sum, rec) => sum + (Number(rec.vvPoints) || 0), 0)
+    (ledger.vvAccepted || []).reduce(
+      (sum, rec) => addClamped(sum, nonNegativeFinite(rec && rec.vvPoints, MAX_SAFE_MAGNITUDE) || 0, MAX_SAFE_MAGNITUDE),
+      0
+    )
   );
-  const totalVv = round2(ledgerVv + (sqlite.vvPoints || 0));
+  const totalVv = round2(addClamped(ledgerVv, sqlite.vvPoints || 0, MAX_SAFE_MAGNITUDE));
   const totalTokens = Math.floor(
-    (vibes.tokens || 0) +
-      (vibesModelUsage.extraTokens || 0) +
-      (sqlite.totalTokens || 0) +
-      (peerTelemetry.tokens || 0)
+    addClamped(
+      addClamped(safeVibesTokens, vibesModelUsage.extraTokens || 0, MAX_SAFE_TOKENS),
+      addClamped(sqlite.totalTokens || 0, peerTelemetry.tokens || 0, MAX_SAFE_TOKENS),
+      MAX_SAFE_TOKENS
+    )
   );
   const vvPerMillionTokens =
     totalTokens > 0 ? round4((totalVv / totalTokens) * 1_000_000) : null;
@@ -1303,19 +1525,45 @@ function buildExecutiveRollup(root = process.cwd(), options = {}, env = process.
 
   // 5. Enclave & compartment-wall violations
   const rawCompFromLedger =
-    rawLedger.parsed && typeof rawLedger.parsed.compartment === 'string'
+    rawLedger.found && rawLedger.parsed && typeof rawLedger.parsed.compartment === 'string'
       ? rawLedger.parsed.compartment.trim().toLowerCase()
       : null;
+  const ledgerDeclaredComp =
+    rawCompFromLedger && COMPARTMENTS.includes(rawCompFromLedger) ? rawCompFromLedger : null;
   const activeCompartment =
-    (rawCompFromLedger && COMPARTMENTS.includes(rawCompFromLedger) ? rawCompFromLedger : null) ||
-    ledger.compartment ||
+    ledgerDeclaredComp ||
     (crewPolicy && crewPolicy.compartment) ||
+    (rawLedger.found ? ledger.compartment : null) ||
     'commercial';
-  const activeEnclaveId = ledger.enclaveId || (crewPolicy && crewPolicy.enclaveId) || null;
+  const rawLedgerEnclaveId = rawLedger.found ? ledger.enclaveId || null : null;
+  const activeEnclaveId = rawLedgerEnclaveId || (crewPolicy && crewPolicy.enclaveId) || null;
+
+  // Read-only bounded text snapshots of DECISIONS.md & .ai-audit/ for cross-compartment bleed scanning
+  let rawDecisionsText = null;
+  try {
+    const decPath = path.join(baseRoot, DECISIONS_LOG_FILE);
+    if (assertNotSymlinkIfExists(decPath, DECISIONS_LOG_FILE)) {
+      rawDecisionsText = readRegularFileBounded(decPath, MAX_STORE_BYTES, DECISIONS_LOG_FILE);
+    }
+  } catch {
+    /* readDecisionLog handles malformed/unreadable DECISIONS.md */
+  }
+  const rawAuditTexts = [];
+  for (const auditRel of [path.join('.ai-audit', 'manifest.json'), path.join('.ai-audit', 'annotations.jsonl')]) {
+    try {
+      const auditFp = path.join(baseRoot, auditRel);
+      if (assertNotSymlinkIfExists(auditFp, auditRel)) {
+        rawAuditTexts.push([auditRel.replace(/\\/g, '/'), readRegularFileBounded(auditFp, MAX_STORE_BYTES, auditRel)]);
+      }
+    } catch {
+      /* readVibesSummary already reports integrity failure */
+    }
+  }
 
   const enclaveViolations = evaluateEnclaveViolations({
     compartment: activeCompartment,
     enclaveId: activeEnclaveId,
+    ledgerEnclaveId: rawLedgerEnclaveId,
     enclaveFlag: Boolean(opts.enclave),
     allowNetworkFlag: Boolean(opts.allowNetwork),
     rawLedger,
@@ -1325,6 +1573,8 @@ function buildExecutiveRollup(root = process.cwd(), options = {}, env = process.
     pacemaker,
     inboxItems,
     decisionLog,
+    rawDecisionsText,
+    rawAuditTexts,
     env: safeEnv,
   });
 
@@ -1360,16 +1610,17 @@ function buildExecutiveRollup(root = process.cwd(), options = {}, env = process.
   const urgentInbox = inboxItems
     .filter(
       (it) =>
+        isPlainObject(it) &&
         (!it.status || it.status === 'pending' || it.status === 'proposed') &&
-        (it.isSafeGateFailure === true || /breach|p0|pushback|veto/i.test(String(it.kind || '')))
+        (it.isSafeGateFailure === true || /breach|p0|pushback|veto/i.test(safeStr(it.kind)))
     )
     .slice(-5);
   for (const it of urgentInbox) {
     mobilePings.push(
       formatMobileApprovalPing({
-        what: it.summary || `Triage ${it.id || 'inbox item'}`,
-        where: it.boundary || it.from || 'inbox',
-        diffLink: `diff:.rainmaker-inbox.jsonl#${it.id || 'pending'}`,
+        what: safeStr(it.summary) || `Triage ${safeStr(it.id) || 'inbox item'}`,
+        where: safeStr(it.boundary || it.from) || 'inbox',
+        diffLink: `diff:.rainmaker-inbox.jsonl#${safeStr(it.id) || 'pending'}`,
       })
     );
   }
@@ -1559,6 +1810,7 @@ function buildExecutiveRollup(root = process.cwd(), options = {}, env = process.
       alerts: {
         budgetBurn: budgetBurnAlert,
         enclaveViolations,
+        enclaveViolationCount: enclaveViolations.length,
       },
       sources: {
         ledger: {
@@ -1590,10 +1842,10 @@ function buildExecutiveRollup(root = process.cwd(), options = {}, env = process.
           pending: inboxPending,
           total: inboxTotal,
           urgent: urgentInbox.map((it) => ({
-            id: sanitizeText(String(it.id || ''), 32),
-            from: sanitizeText(String(it.from || ''), 32),
-            kind: sanitizeText(String(it.kind || ''), 40),
-            summary: sanitizeText(String(it.summary || ''), 120),
+            id: sanitizeText(safeStr(it.id), 32),
+            from: sanitizeText(safeStr(it.from), 32),
+            kind: sanitizeText(safeStr(it.kind), 40),
+            summary: sanitizeText(safeStr(it.summary), 120),
           })),
         },
         decisionLog: {
@@ -1601,8 +1853,8 @@ function buildExecutiveRollup(root = process.cwd(), options = {}, env = process.
         },
         vibes: {
           exists: vibes.exists,
-          tokens: (vibes.tokens || 0) + (vibesModelUsage.extraTokens || 0),
-          costUsd: vibes.costUsd,
+          tokens: addClamped(safeVibesTokens, vibesModelUsage.extraTokens || 0, MAX_SAFE_TOKENS),
+          costUsd: round4(safeVibesCost),
           verifiedCount: vibes.verifiedCount,
           totalAnnotations: vibes.totalAnnotations,
           integrityOk: vibes.integrityOk,
@@ -1643,6 +1895,9 @@ function buildExecutiveRollup(root = process.cwd(), options = {}, env = process.
   let exportedRelative = null;
   if (opts.outPath) {
     const resolvedOut = path.resolve(opts.outPath);
+    assertSafeOutTarget(resolvedOut, baseRoot, {
+      sqliteDbPath: sqlite.dbPath || (opts.dbPath ? path.resolve(opts.dbPath) : null),
+    });
     writeAtomicNoFollow(
       resolvedOut,
       JSON.stringify(fullReport, null, 2) + '\n',
@@ -1676,10 +1931,40 @@ function buildExecutiveRollup(root = process.cwd(), options = {}, env = process.
   };
 }
 
+function assertSafeOutTarget(resolvedOut, baseRoot, { sqliteDbPath = null } = {}) {
+  const normOut = path.resolve(resolvedOut);
+  const protectedFiles = new Set([
+    path.resolve(baseRoot, HEADHONCHO_FILE),
+    path.resolve(baseRoot, CREW_POLICY_FILE),
+    path.resolve(baseRoot, PACEMAKER_FILE),
+    path.resolve(baseRoot, RAINMAKER_INBOX_FILE),
+    path.resolve(baseRoot, DECISIONS_LOG_FILE),
+    ...Object.values(CREW_PEER_FILES).map((rel) => path.resolve(baseRoot, rel)),
+  ]);
+  if (sqliteDbPath) {
+    protectedFiles.add(path.resolve(sqliteDbPath));
+  }
+  if (protectedFiles.has(normOut)) {
+    const err = new Error(`Refusing to overwrite protected store via --out: ${path.basename(normOut)}`);
+    err.code = 'PROTECTED_STORE_WRITE_REFUSED';
+    throw err;
+  }
+  const auditDir = path.resolve(baseRoot, '.ai-audit');
+  if (normOut === auditDir || normOut.startsWith(auditDir + path.sep)) {
+    const err = new Error('Refusing to write --out inside read-only .ai-audit directory');
+    err.code = 'PROTECTED_STORE_WRITE_REFUSED';
+    throw err;
+  }
+}
+
 function formatTextSummary(report) {
   const enclaveTag = report.enclaveId
     ? `${report.compartment}/${report.enclaveId}`
     : report.compartment;
+  const violationCount =
+    typeof report.alerts.enclaveViolationCount === 'number'
+      ? report.alerts.enclaveViolationCount
+      : report.alerts.enclaveViolations.length;
   const lines = [
     `60s Delta-Only Board Brief (${report.persona || 'HeadHoncho'} · ${report.mode} [${report.posture}] · ${enclaveTag})`,
     `Digest: ${report.digestHash} (changed=${report.changed})`,
@@ -1687,9 +1972,16 @@ function formatTextSummary(report) {
     `- Waiting on You: ${report.brief.waitingOnYou}`,
     `- Failed: ${report.brief.failed}`,
     `- Cost: ${report.brief.cost}`,
-    `Alerts: budgetBurn=${report.alerts.budgetBurn.status} (${report.alerts.budgetBurn.burnPct}%), enclaveViolations=${report.alerts.enclaveViolations.length}`,
+    `Alerts: budgetBurn=${report.alerts.budgetBurn.status} (${report.alerts.budgetBurn.burnPct}%), enclaveViolations=${violationCount}`,
   ];
   return lines.join('\n') + '\n';
+}
+
+function requireNonEmptyFlagValue(flagName, rawVal) {
+  if (typeof rawVal !== 'string' || !rawVal.trim()) {
+    throw new Error(`Missing value for ${flagName}`);
+  }
+  return rawVal;
 }
 
 function parseCliArgs(argv = []) {
@@ -1724,30 +2016,30 @@ function parseCliArgs(argv = []) {
       opts.help = true;
     } else if (arg === '--cwd') {
       if (i + 1 >= argv.length) throw new Error('Missing value for --cwd');
-      opts.cwd = argv[++i];
+      opts.cwd = requireNonEmptyFlagValue('--cwd', argv[++i]);
     } else if (arg.startsWith('--cwd=')) {
-      opts.cwd = arg.slice('--cwd='.length);
+      opts.cwd = requireNonEmptyFlagValue('--cwd', arg.slice('--cwd='.length));
     } else if (arg === '--db') {
       if (i + 1 >= argv.length) throw new Error('Missing value for --db');
-      opts.dbPath = argv[++i];
+      opts.dbPath = requireNonEmptyFlagValue('--db', argv[++i]);
     } else if (arg.startsWith('--db=')) {
-      opts.dbPath = arg.slice('--db='.length);
+      opts.dbPath = requireNonEmptyFlagValue('--db', arg.slice('--db='.length));
     } else if (arg === '--out') {
       if (i + 1 >= argv.length) throw new Error('Missing value for --out');
-      opts.outPath = argv[++i];
+      opts.outPath = requireNonEmptyFlagValue('--out', argv[++i]);
     } else if (arg.startsWith('--out=')) {
-      opts.outPath = arg.slice('--out='.length);
+      opts.outPath = requireNonEmptyFlagValue('--out', arg.slice('--out='.length));
     } else if (arg === '--max-bytes') {
       if (i + 1 >= argv.length) throw new Error('Missing value for --max-bytes');
       const n = Number(argv[++i]);
-      if (!Number.isInteger(n) || n < 512 || n > MAX_STDOUT_BYTES) {
-        throw new Error(`Invalid --max-bytes: expected integer in [512, ${MAX_STDOUT_BYTES}]`);
+      if (!Number.isInteger(n) || n < MIN_STDOUT_BYTES || n > MAX_STDOUT_BYTES) {
+        throw new Error(`Invalid --max-bytes: expected integer in [${MIN_STDOUT_BYTES}, ${MAX_STDOUT_BYTES}]`);
       }
       opts.maxBytes = n;
     } else if (arg.startsWith('--max-bytes=')) {
       const n = Number(arg.slice('--max-bytes='.length));
-      if (!Number.isInteger(n) || n < 512 || n > MAX_STDOUT_BYTES) {
-        throw new Error(`Invalid --max-bytes: expected integer in [512, ${MAX_STDOUT_BYTES}]`);
+      if (!Number.isInteger(n) || n < MIN_STDOUT_BYTES || n > MAX_STDOUT_BYTES) {
+        throw new Error(`Invalid --max-bytes: expected integer in [${MIN_STDOUT_BYTES}, ${MAX_STDOUT_BYTES}]`);
       }
       opts.maxBytes = n;
     } else {
@@ -1802,7 +2094,9 @@ function main(argv = process.argv.slice(2)) {
       process.stdout.write(formatTextSummary(result.bounded));
     }
   } catch (err) {
-    const cleanMsg = sanitizeText(err && err.message ? err.message : 'Rollup failed', 220);
+    const rawMsg = err && err.message ? safeStr(err.message) : 'Rollup failed';
+    const pathScrubbed = rawMsg.replace(/(?<![A-Za-z0-9_.-])\/(?:opt|srv|mnt|workspace|var|usr)\/[^\s"'<>()]+/g, '[redacted-path]');
+    const cleanMsg = sanitizeText(pathScrubbed, 220);
     const code = (err && err.code) || 'ROLLUP_ERROR';
     if (opts.asJson) {
       process.stdout.write(JSON.stringify({ error: cleanMsg, code }) + '\n');
@@ -1820,8 +2114,10 @@ if (require.main === module) {
 module.exports = {
   SCHEMA_VERSION,
   MAX_STDOUT_BYTES,
+  MIN_STDOUT_BYTES,
   BUDGET_WARN_PCT,
   BUDGET_CRITICAL_PCT,
+  ALLOWED_SQLITE_ENV_KEYS,
   SCRUBBED_ENV_KEYS,
   CREW_SQLITE_CANDIDATES,
   SQL_LIST_TABLES,
@@ -1839,6 +2135,7 @@ module.exports = {
   evaluateEnclaveViolations,
   boundPayloadToMaxBytes,
   buildExecutiveRollup,
+  assertSafeOutTarget,
   parseCliArgs,
   formatTextSummary,
   findSensitiveMatch,
