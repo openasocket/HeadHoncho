@@ -1,0 +1,498 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { spawnSync } = require('node:child_process');
+
+const REPO_ROOT = path.resolve(__dirname, '..');
+const INSTALL_TOOLS_SCRIPT = path.join(REPO_ROOT, 'scripts', 'install-tools.js');
+
+const installer = require('../scripts/install-tools');
+
+function utf8Bytes(str) {
+  return Buffer.byteLength(String(str || ''), 'utf8');
+}
+
+function makeSandbox(prefix = 'hh-install-tools-') {
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+  const home = path.join(root, 'home');
+  const binDir = path.join(root, 'bin');
+  const markerFile = path.join(root, 'mutated.marker');
+
+  fs.mkdirSync(home, { recursive: true });
+  fs.mkdirSync(binDir, { recursive: true });
+
+  const env = {
+    HOME: home,
+    USERPROFILE: home,
+    PATH: binDir,
+  };
+
+  function installSentinelBin(name, { isWin = false } = {}) {
+    const ext = isWin ? '.cmd' : '';
+    const filePath = path.join(binDir, `${name}${ext}`);
+    const body = isWin
+      ? `@echo off\r\necho ${name} >> "${markerFile}"\r\nexit /b 0\r\n`
+      : `#!/bin/sh\necho "${name}" >> "${markerFile}"\nexit 0\n`;
+    fs.writeFileSync(filePath, body, { encoding: 'utf8', mode: 0o755 });
+    return filePath;
+  }
+
+  function runCli(args = [], envOverrides = {}) {
+    return spawnSync(process.execPath, [INSTALL_TOOLS_SCRIPT, ...args], {
+      cwd: root,
+      env: { ...env, ...envOverrides },
+      encoding: 'utf8',
+      timeout: 15000,
+      shell: false,
+    });
+  }
+
+  function cleanup() {
+    fs.rmSync(root, { recursive: true, force: true });
+  }
+
+  return { root, home, binDir, markerFile, env, installSentinelBin, runCli, cleanup };
+}
+
+// ============================================================================
+// 1. --check, --list, --dry-run across darwin / linux / win32 (<= 8192 B, non-mutating)
+// ============================================================================
+
+test('--check --json, --list --json, and --dry-run --json across darwin, linux, and win32 never invoke installers and stay <= 8192 B', () => {
+  const sb = makeSandbox('hh-inst-modes-');
+  try {
+    // Place sentinel package manager binaries in sandbox PATH that write a marker file if executed
+    for (const mgr of ['brew', 'apt-get', 'dnf', 'pacman', 'sudo']) {
+      sb.installSentinelBin(mgr);
+    }
+
+    for (const plat of ['darwin', 'linux', 'win32']) {
+      for (const flag of ['--check', '--list', '--dry-run']) {
+        const res = sb.runCli([flag, '--platform', plat, '--json']);
+        assert.equal(res.status, 0, `${flag} --platform ${plat} failed: ${res.stderr}`);
+        assert.ok(
+          utf8Bytes(res.stdout) <= 8192,
+          `${flag} --platform ${plat} exceeded 8192 B: ${utf8Bytes(res.stdout)}`
+        );
+        const parsed = JSON.parse(res.stdout);
+        assert.equal(parsed.platform, plat);
+        assert.equal(parsed.dryRun, true);
+        assert.equal(parsed.summary.total, 3);
+        assert.equal(parsed.summary.installed, 0);
+        assert.deepEqual(
+          parsed.results.map((r) => r.id).sort(),
+          ['gh', 'jq', 'sqlite3']
+        );
+      }
+    }
+
+    // Confirm ZERO mutating package managers were ever executed
+    assert.equal(
+      fs.existsSync(sb.markerFile),
+      false,
+      'Mutating package manager sentinel must NEVER execute under --check/--list/--dry-run'
+    );
+
+    // Also verify unit-level executeInstallPlan in dryRun never invokes spawnFn for installs
+    let spawnCalls = 0;
+    const plan = installer.buildInstallPlan({
+      platform: 'darwin',
+      managers: { brew: '/opt/homebrew/bin/brew' },
+      skipDetectInstalled: true,
+    });
+    const report = installer.executeInstallPlan(plan, {
+      dryRun: true,
+      spawnFn: () => {
+        spawnCalls += 1;
+        return { status: 0, stdout: '', stderr: '' };
+      },
+    });
+    assert.equal(spawnCalls, 0);
+    assert.equal(report.summary.wouldInstall, 3);
+    assert.ok(utf8Bytes(installer.serializeBoundedJson(report)) <= 8192);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+// ============================================================================
+// 2. scrubChildEnv Strips All 10 Dangerous Loader / Shell / Git Variables
+// ============================================================================
+
+test('scrubChildEnv strips all 10 dangerous loader, shell, and git env vars (case-insensitively)', () => {
+  const dangerousKeys = [
+    'NODE_OPTIONS',
+    'LD_PRELOAD',
+    'LD_LIBRARY_PATH',
+    'DYLD_INSERT_LIBRARIES',
+    'DYLD_LIBRARY_PATH',
+    'BASH_ENV',
+    'ENV',
+    'PROMPT_COMMAND',
+    'GIT_SSH_COMMAND',
+    'GIT_EXEC_PATH',
+  ];
+
+  const dirtyEnv = {
+    PATH: '/usr/bin:/bin',
+    HOME: '/tmp/home',
+    LANG: 'en_US.UTF-8',
+    UNDEFINED_KEY: undefined,
+  };
+  for (const k of dangerousKeys) {
+    dirtyEnv[k] = `/evil/${k}`;
+  }
+  // Mixed/lower case variants should also be stripped
+  dirtyEnv.node_options = '--require /evil/preload.js';
+  dirtyEnv.Ld_Preload = '/evil/lib.so';
+
+  const clean = installer.scrubChildEnv(dirtyEnv);
+
+  for (const k of dangerousKeys) {
+    assert.equal(Object.prototype.hasOwnProperty.call(clean, k), false, `${k} must be stripped`);
+  }
+  assert.equal(Object.prototype.hasOwnProperty.call(clean, 'node_options'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(clean, 'Ld_Preload'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(clean, 'UNDEFINED_KEY'), false);
+
+  assert.equal(clean.PATH, '/usr/bin:/bin');
+  assert.equal(clean.HOME, '/tmp/home');
+  assert.equal(clean.LANG, 'en_US.UTF-8');
+});
+
+// ============================================================================
+// 3. Static Source & Mocked spawnFn Security Invariants (shell: false, zero curl|sh)
+// ============================================================================
+
+test('static source and mocked spawnFn verify unconditional shell: false and zero curl|sh / wget|sh patterns', () => {
+  const src = fs.readFileSync(INSTALL_TOOLS_SCRIPT, 'utf8');
+
+  // Static security invariants
+  assert.equal(/\bshell\s*:\s*true\b/.test(src), false, 'shell: true is forbidden');
+  assert.equal(/\bexecSync\b/.test(src), false, 'execSync is forbidden');
+  assert.equal(/(?:child_process['"]\)[^;\n]*\bexec\b|\bchild_process\.exec\s*\()/.test(src), false, 'child_process.exec is forbidden');
+  assert.equal(/\bcurl\b[^|\n]*\|\s*(?:sudo\s+)?(?:ba|z|da|k|a)?sh\b/i.test(src), false, 'curl | sh is forbidden');
+  assert.equal(/\bwget\b[^|\n]*\|\s*(?:sudo\s+)?(?:ba|z|da|k|a)?sh\b/i.test(src), false, 'wget | sh is forbidden');
+  assert.equal(/cmd\.exe['"]?\s*,\s*\[\s*['"]\/c['"]/i.test(src), false, 'cmd.exe /c is forbidden');
+  assert.ok(src.includes('shell: false'), 'Explicit shell: false must be passed to spawnSync');
+
+  // Verify scripts/install-tools.js is NEVER invoked by standby hooks or engine/rollup.js
+  for (const rel of [
+    'hooks/session-start.js',
+    'hooks/prompt.js',
+    'hooks/subagent-start.js',
+    'hooks/guard.js',
+    'engine/rollup.js',
+  ]) {
+    const content = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
+    assert.equal(
+      content.includes('install-tools'),
+      false,
+      `${rel} must never invoke scripts/install-tools.js`
+    );
+  }
+
+  // Mocked spawnFn during install execution verifies shell: false, argv array, and scrubbed env
+  const calls = [];
+  const plan = installer.buildInstallPlan({
+    platform: 'darwin',
+    managers: { brew: '/opt/homebrew/bin/brew' },
+    tools: ['jq', 'sqlite3'],
+    skipDetectInstalled: true,
+  });
+
+  const report = installer.executeInstallPlan(plan, {
+    dryRun: false,
+    env: {
+      PATH: '/opt/homebrew/bin:/usr/bin',
+      NODE_OPTIONS: '--require /evil.js',
+      LD_PRELOAD: '/evil.so',
+      DYLD_INSERT_LIBRARIES: '/evil.dylib',
+      GIT_SSH_COMMAND: 'evil-ssh',
+    },
+    spawnFn: (binary, args, opts) => {
+      calls.push({ binary, args, opts });
+      return { status: 0, stdout: 'installed\n', stderr: '' };
+    },
+  });
+
+  assert.equal(calls.length, 2);
+  assert.equal(report.summary.installed, 2);
+  assert.equal(report.summary.failed, 0);
+  for (const call of calls) {
+    assert.equal(call.binary, '/opt/homebrew/bin/brew');
+    assert.equal(Array.isArray(call.args), true);
+    assert.equal(call.opts.shell, false, 'spawnFn must always receive shell: false');
+    assert.equal(call.opts.env.NODE_OPTIONS, undefined);
+    assert.equal(call.opts.env.LD_PRELOAD, undefined);
+    assert.equal(call.opts.env.DYLD_INSERT_LIBRARIES, undefined);
+    assert.equal(call.opts.env.GIT_SSH_COMMAND, undefined);
+  }
+
+  // --fail-fast stops after first failure
+  let failCalls = 0;
+  const failReport = installer.executeInstallPlan(plan, {
+    dryRun: false,
+    failFast: true,
+    spawnFn: () => {
+      failCalls += 1;
+      return { status: 1, stdout: '', stderr: 'package not found' };
+    },
+  });
+  assert.equal(failCalls, 1);
+  assert.equal(failReport.summary.failed, 1);
+});
+
+test('Windows-safe .cmd/.bat shim resolution prefers regular sibling .ps1 and refuses symlinks and trailing dots/spaces', () => {
+  const sb = makeSandbox('hh-inst-win-');
+  try {
+    const shimCmd = path.join(sb.binDir, 'scoop.cmd');
+    const siblingPs1 = path.join(sb.binDir, 'scoop.ps1');
+    fs.writeFileSync(shimCmd, '@echo off\r\n', 'utf8');
+    fs.writeFileSync(siblingPs1, '# safe ps1\n', 'utf8');
+
+    const resolved = installer.resolveWindowsSafeInvocation(shimCmd, ['install', 'jq'], sb.env, {
+      platform: 'win32',
+      includeDefaultDirs: false,
+    });
+    assert.equal(resolved.resolvedFromShim, true);
+    assert.ok(resolved.args.includes('-NoProfile'));
+    assert.ok(resolved.args.includes('-File'));
+    assert.ok(resolved.args.includes(siblingPs1));
+    assert.deepEqual(resolved.args.slice(-2), ['install', 'jq']);
+
+    // Symlinked .ps1 must NOT be promoted
+    const targetPs1 = path.join(sb.root, 'outside.ps1');
+    fs.writeFileSync(targetPs1, '# external\n', 'utf8');
+    const symCmd = path.join(sb.binDir, 'sym.cmd');
+    const symPs1 = path.join(sb.binDir, 'sym.ps1');
+    fs.writeFileSync(symCmd, '@echo off\r\n', 'utf8');
+    fs.symlinkSync(targetPs1, symPs1);
+
+    const symResolved = installer.resolveWindowsSafeInvocation(symCmd, ['install', 'jq'], sb.env, {
+      platform: 'win32',
+      includeDefaultDirs: false,
+    });
+    assert.equal(symResolved.resolvedFromShim, false);
+
+    // Trailing dot/space bypass attempt must throw
+    assert.throws(
+      () =>
+        installer.resolveWindowsSafeInvocation(`${shimCmd}.`, ['install', 'jq'], sb.env, {
+          platform: 'win32',
+          includeDefaultDirs: false,
+        }),
+      /trailing dots or spaces/i
+    );
+  } finally {
+    sb.cleanup();
+  }
+});
+
+// ============================================================================
+// 4. --no-sudo Skipping Root Managers & Fail-Closed Exit Code 2
+// ============================================================================
+
+test('--no-sudo skips needsRoot Linux package managers cleanly and unknown CLI options fail closed with exit code 2', () => {
+  const linuxManagersWithBrew = {
+    apt: '/usr/bin/apt-get',
+    dnf: '/usr/bin/dnf',
+    pacman: '/usr/bin/pacman',
+    sudo: '/usr/bin/sudo',
+    brew: '/usr/local/bin/brew',
+  };
+
+  // Without --no-sudo (non-root) selects sudo + apt-get
+  const withSudo = installer.resolveInstallCommand('jq', {
+    platform: 'linux',
+    managers: linuxManagersWithBrew,
+    noSudo: false,
+    isRoot: false,
+  });
+  assert.equal(withSudo.manager, 'apt');
+  assert.equal(withSudo.binary, '/usr/bin/sudo');
+  assert.deepEqual(withSudo.args, ['/usr/bin/apt-get', 'install', '-y', 'jq']);
+
+  // With --no-sudo skips apt/dnf/pacman (needsRoot: true) and selects user-space brew
+  const withoutSudo = installer.resolveInstallCommand('jq', {
+    platform: 'linux',
+    managers: linuxManagersWithBrew,
+    noSudo: true,
+    isRoot: false,
+  });
+  assert.equal(withoutSudo.manager, 'brew');
+  assert.equal(withoutSudo.binary, '/usr/local/bin/brew');
+  assert.deepEqual(withoutSudo.args, ['install', 'jq']);
+
+  // When only root managers exist and --no-sudo is set, falls back cleanly to manual-required
+  const onlyRoot = installer.resolveInstallCommand('sqlite3', {
+    platform: 'linux',
+    managers: { apt: '/usr/bin/apt-get', dnf: '/usr/bin/dnf', sudo: '/usr/bin/sudo' },
+    noSudo: true,
+    isRoot: false,
+  });
+  assert.equal(onlyRoot.manager, null);
+  assert.equal(onlyRoot.binary, null);
+  assert.match(onlyRoot.note, /No supported package manager/i);
+
+  // CLI fail-closed exit code 2 for unknown --category, --tools, --platform, or unknown flag
+  const sb = makeSandbox('hh-inst-failclosed-');
+  try {
+    const invalidCases = [
+      ['--category', 'networking', '--json'],
+      ['--tools', 'jq,unknown-tool', '--json'],
+      ['--platform', 'solaris', '--json'],
+      ['--bogus-flag', '--json'],
+      ['--tools'],
+    ];
+
+    for (const args of invalidCases) {
+      const res = sb.runCli(args);
+      assert.equal(res.status, 2, `Expected exit 2 for ${args.join(' ')}, got ${res.status}`);
+      if (args.includes('--json')) {
+        const parsed = JSON.parse(res.stdout);
+        assert.equal(parsed.code, 'INVALID_ARGS');
+      }
+    }
+  } finally {
+    sb.cleanup();
+  }
+});
+
+// ============================================================================
+// 5. Hermetic Read-Only `gh` Readiness Check (Missing / Unauth / Auth, Zero Leak)
+// ============================================================================
+
+test('gh read-only readiness check handles missing, unauthenticated, and authenticated states via injected spawnFn without leaking tokens', () => {
+  const fakeGhToken = 'ghp_SUPER_SECRET_GH_TOKEN_DO_NOT_LEAK_9999';
+  const envWithToken = {
+    PATH: '/usr/bin',
+    GH_TOKEN: fakeGhToken,
+    GITHUB_TOKEN: fakeGhToken,
+    NODE_OPTIONS: '--require /evil.js',
+  };
+
+  // Case A: Missing gh binary (spawnFn must never be called)
+  let missingCalls = 0;
+  const missingRes = installer.checkGhReadiness({
+    ghPath: null,
+    env: envWithToken,
+    platform: 'darwin',
+    spawnFn: () => {
+      missingCalls += 1;
+      return { status: 0, stdout: '', stderr: '' };
+    },
+  });
+  assert.equal(missingCalls, 0);
+  assert.equal(missingRes.installed, false);
+  assert.equal(missingRes.authenticated, false);
+  assert.equal(missingRes.status, 'missing');
+  assert.ok(missingRes.warning);
+  assert.equal(JSON.stringify(missingRes).includes(fakeGhToken), false);
+
+  // Case B: Unauthenticated gh (token leaked into stderr by mock must NOT appear in output)
+  const unauthCalls = [];
+  const unauthRes = installer.checkGhReadiness({
+    ghPath: '/usr/local/bin/gh',
+    env: envWithToken,
+    platform: 'darwin',
+    spawnFn: (bin, args, opts) => {
+      unauthCalls.push({ bin, args, opts });
+      if (args[0] === '--version') {
+        return { status: 0, stdout: 'gh version 2.65.0 (2026-01-15)\n', stderr: '' };
+      }
+      return {
+        status: 1,
+        stdout: '',
+        stderr: `You are not logged into any GitHub hosts. Token ${fakeGhToken} invalid.`,
+      };
+    },
+  });
+  assert.equal(unauthCalls.length, 2);
+  assert.deepEqual(unauthCalls[0].args, ['--version']);
+  assert.deepEqual(unauthCalls[1].args, ['auth', 'status']);
+  for (const call of unauthCalls) {
+    assert.equal(call.opts.shell, false);
+    assert.equal(call.opts.env.NODE_OPTIONS, undefined);
+  }
+  assert.equal(unauthRes.installed, true);
+  assert.equal(unauthRes.version, '2.65.0');
+  assert.equal(unauthRes.authenticated, false);
+  assert.equal(unauthRes.status, 'unauthenticated');
+  assert.match(unauthRes.warning, /missing or unverified/i);
+  assert.equal(JSON.stringify(unauthRes).includes(fakeGhToken), false);
+
+  // Case C: Authenticated gh (token printed in stdout by mock must NOT appear in readiness object)
+  const authCalls = [];
+  const authRes = installer.checkGhReadiness({
+    ghPath: '/usr/local/bin/gh',
+    env: envWithToken,
+    platform: 'darwin',
+    spawnFn: (bin, args, opts) => {
+      authCalls.push({ bin, args, opts });
+      if (args[0] === '--version') {
+        return { status: 0, stdout: 'gh version 2.68.1 (2026-06-01)\n', stderr: '' };
+      }
+      return {
+        status: 0,
+        stdout: `github.com\n  ✓ Logged in to github.com account octocat\n  - Token: ${fakeGhToken}\n`,
+        stderr: '',
+      };
+    },
+  });
+  assert.equal(authCalls.length, 2);
+  assert.deepEqual(authCalls[0].args, ['--version']);
+  assert.deepEqual(authCalls[1].args, ['auth', 'status']);
+  assert.equal(authRes.installed, true);
+  assert.equal(authRes.version, '2.68.1');
+  assert.equal(authRes.authenticated, true);
+  assert.equal(authRes.status, 'ready');
+  assert.equal(authRes.warning, null);
+  assert.equal(JSON.stringify(authRes).includes(fakeGhToken), false);
+
+  // Also verify integration through executeInstallPlan with checkGh: true
+  const plan = {
+    schemaVersion: installer.SCHEMA_VERSION,
+    platform: 'darwin',
+    managers: ['brew'],
+    totalSelected: 1,
+    alreadyInstalled: 1,
+    toInstall: 0,
+    manualRequired: 0,
+    items: [
+      {
+        id: 'gh',
+        category: 'vcs',
+        binaries: ['gh'],
+        purpose: 'GitHub CLI',
+        installed: true,
+        installedPath: '/usr/local/bin/gh',
+        action: 'already-installed',
+        manager: 'brew',
+        binary: '/opt/homebrew/bin/brew',
+        args: ['install', 'gh'],
+        command: 'brew install gh',
+        note: null,
+        homepage: 'https://cli.github.com/',
+        suggestedManagers: [],
+      },
+    ],
+  };
+  const report = installer.executeInstallPlan(plan, {
+    mode: 'check',
+    dryRun: true,
+    checkGh: true,
+    env: envWithToken,
+    spawnFn: (bin, args) => {
+      if (args[0] === '--version') return { status: 0, stdout: 'gh version 2.68.1\n', stderr: '' };
+      return { status: 0, stdout: `Logged in to github.com (token ${fakeGhToken})\n`, stderr: '' };
+    },
+  });
+  assert.equal(report.ghReadiness.status, 'ready');
+  assert.equal(report.ghReadiness.authenticated, true);
+  assert.equal(installer.serializeBoundedJson(report).includes(fakeGhToken), false);
+});
