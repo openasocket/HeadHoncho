@@ -28,6 +28,8 @@ const {
   REGULATED_COMPARTMENTS,
   SAFE_SLUG_RE,
   SENSITIVE_TEXT,
+  stripInvisibleChars,
+  normalizeUnicode,
   findSensitiveMatch,
   sanitizeText,
   sanitizeStringList,
@@ -39,7 +41,7 @@ const PERSONA_ID = 'headhoncho';
 const BUCKETS = Object.freeze(['preferences', 'insights', 'learned-skills', 'dead-ends']);
 
 const UNTRUSTED_PAYLOAD_RE =
-  /<\s*(?:untrusted_external_human_data|untrusted_event_data|untrusted_cross_effort_data)\b[^>]*>/i;
+  /<\s*\/?\s*untrusted_[a-z0-9_-]+(?:\b[^>]*)?>?/i;
 
 const UNTRUSTED_SOURCES = new Set([
   'external-human',
@@ -177,20 +179,41 @@ function assertContainedPath(parentDir, targetPath, label = 'path', allowEqual =
   return resolvedTarget;
 }
 
+function normalizeInspectableText(raw) {
+  if (typeof raw !== 'string') return '';
+  return normalizeUnicode(stripInvisibleChars(raw));
+}
+
 function collectStrings(value, out = [], depth = 0) {
-  if (depth > 8 || value === null || value === undefined) return out;
-  if (typeof value === 'string') {
-    out.push(value);
-    return out;
-  }
-  if (Array.isArray(value)) {
-    for (const item of value) collectStrings(item, out, depth + 1);
-    return out;
-  }
-  if (typeof value === 'object') {
-    for (const key of Object.keys(value)) {
-      out.push(key);
-      collectStrings(value[key], out, depth + 1);
+  if (value === null || value === undefined) return out;
+  const maxDepth = 64;
+  const maxNodes = 20000;
+  const stack = [[value, depth]];
+  const seen = new WeakSet();
+  let visited = 0;
+
+  while (stack.length > 0 && visited < maxNodes) {
+    const [cur, d] = stack.pop();
+    if (cur === null || cur === undefined || d > maxDepth) continue;
+    visited += 1;
+    if (typeof cur === 'string') {
+      out.push(cur);
+      continue;
+    }
+    if (typeof cur !== 'object') continue;
+    if (seen.has(cur)) continue;
+    seen.add(cur);
+    if (Array.isArray(cur)) {
+      for (let i = cur.length - 1; i >= 0; i -= 1) {
+        stack.push([cur[i], d + 1]);
+      }
+    } else {
+      const keys = Object.keys(cur);
+      for (let i = keys.length - 1; i >= 0; i -= 1) {
+        const key = keys[i];
+        out.push(key);
+        stack.push([cur[key], d + 1]);
+      }
     }
   }
   return out;
@@ -199,7 +222,7 @@ function collectStrings(value, out = [], depth = 0) {
 function findUntrustedPayload(value) {
   const strings = collectStrings(value);
   for (const s of strings) {
-    const m = UNTRUSTED_PAYLOAD_RE.exec(s);
+    const m = UNTRUSTED_PAYLOAD_RE.exec(s) || UNTRUSTED_PAYLOAD_RE.exec(normalizeInspectableText(s));
     if (m) return m[0];
   }
   return null;
@@ -208,7 +231,7 @@ function findUntrustedPayload(value) {
 function findRegulatedMarking(value) {
   const strings = collectStrings(value);
   for (const s of strings) {
-    const m = REGULATED_MARKING_RE.exec(s);
+    const m = REGULATED_MARKING_RE.exec(s) || REGULATED_MARKING_RE.exec(normalizeInspectableText(s));
     if (m) return m[0].trim();
   }
   return null;
@@ -519,7 +542,7 @@ function assertMemoryWriteAuthority(bucket, entry = {}, meta = {}) {
 
   // Strict Anti-Memory-Poisoning Gate for preferences and learned-skills
   if (PROTECTED_WRITE_BUCKETS.has(effectiveBucket)) {
-    const metaSource = String(m.source || '').trim().toLowerCase();
+    const metaSource = normalizeInspectableText(String(m.source || '')).trim().toLowerCase();
     if (metaSource && UNTRUSTED_SOURCES.has(metaSource)) {
       return deny(
         `Memory Write Authority blocked untrusted source "${metaSource}" from mutating "${effectiveBucket}".`
@@ -530,7 +553,7 @@ function assertMemoryWriteAuthority(bucket, entry = {}, meta = {}) {
         `Memory Write Authority blocked untrusted write (meta.untrusted=true) to "${effectiveBucket}".`
       );
     }
-    const metaTier = String(m.trustTier || '').trim().toLowerCase();
+    const metaTier = normalizeInspectableText(String(m.trustTier || '')).trim().toLowerCase();
     if (metaTier === 'untrusted') {
       return deny(
         `Memory Write Authority blocked untrusted trustTier (meta.trustTier=untrusted) from mutating "${effectiveBucket}".`
@@ -538,7 +561,7 @@ function assertMemoryWriteAuthority(bucket, entry = {}, meta = {}) {
     }
     const entryTier =
       entry && typeof entry === 'object'
-        ? String(entry.trustTier || '').trim().toLowerCase()
+        ? normalizeInspectableText(String(entry.trustTier || '')).trim().toLowerCase()
         : '';
     if (entryTier === 'untrusted') {
       return deny(
@@ -2410,6 +2433,7 @@ module.exports = {
   TRUST_TIERS,
   GRPO_SIGNAL_DELTAS,
   normalizeBucket,
+  normalizeInspectableText,
   validateStrictSlug,
   assertContainedPath,
   findUntrustedPayload,

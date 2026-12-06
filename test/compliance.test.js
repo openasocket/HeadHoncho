@@ -1026,3 +1026,122 @@ test('oversized rubric bundle stays <= 8192 UTF-8 bytes on stdout, --out writes 
     sb.cleanup();
   }
 });
+
+test('Phase 2 FlashMob checker remediations: fail-closed stores, --out guards, VIBES symlinks/empty, commercial memory buckets, raw-buffer SHA-256', () => {
+  const sb = makeSandbox('hh-compliance-remed-');
+  try {
+    // 1. --out refuses $CREW_CONFIG_DIR, localLedgerFile, and case-varied protected stores on darwin/win32
+    seedCompliantWorkspace(sb.workspace);
+    assert.throws(
+      () =>
+        compliance.runComplianceAudit(
+          sb.workspace,
+          { outPath: path.join(sb.crewDir, 'datasets', 'compliance-rubrics', 'current.json') },
+          sb.env
+        ),
+      /Refusing to (?:overwrite|write --out)/
+    );
+    if (process.platform === 'darwin' || process.platform === 'win32') {
+      assert.throws(
+        () =>
+          compliance.runComplianceAudit(
+            sb.workspace,
+            { outPath: path.join(sb.workspace, '.HEADHONCHO.JSON') },
+            sb.env
+          ),
+        /Refusing to (?:overwrite|write --out)/
+      );
+    }
+
+    // 2. Symlinked .headhoncho.json must FAIL enclave.isolation (CC6.1 / A.2.2) and charter.baselineGovernance
+    const symWs = path.join(sb.root, 'ws-sym-ledger');
+    fs.mkdirSync(symWs, { recursive: true });
+    const realTarget = path.join(sb.root, 'external-ledger.json');
+    writeJson(realTarget, { shared: true, compartment: 'commercial' });
+    fs.symlinkSync(realTarget, path.join(symWs, '.headhoncho.json'));
+    const symRes = compliance.runComplianceAudit(symWs, {}, sb.env);
+    assert.equal(symRes.full.verdict, 'FAIL');
+    const cc61 = symRes.full.controls.find((c) => c.framework === 'soc2' && c.id === 'CC6.1');
+    const a22 = symRes.full.controls.find((c) => c.framework === 'iso-42001' && c.id === 'A.2.2');
+    assert.equal(cc61 && cc61.verdict, 'FAIL', 'symlinked .headhoncho.json must FAIL SOC 2 CC6.1');
+    assert.equal(a22 && a22.verdict, 'FAIL', 'symlinked .headhoncho.json must FAIL ISO 42001 A.2.2');
+
+    // 3. Dangling .ai-audit/manifest.json symlink and empty .ai-audit/ dir must FAIL vibes.integrity
+    const dangWs = path.join(sb.root, 'ws-dangling-vibes');
+    seedCompliantWorkspace(dangWs);
+    fs.unlinkSync(path.join(dangWs, '.ai-audit', 'manifest.json'));
+    fs.symlinkSync(path.join(sb.root, 'does-not-exist.json'), path.join(dangWs, '.ai-audit', 'manifest.json'));
+    const dangRes = compliance.runComplianceAudit(dangWs, {}, sb.env);
+    const dangVibes = dangRes.full.controls.find((c) => c.checkKey === 'vibes.integrity');
+    assert.equal(dangVibes && dangVibes.verdict, 'FAIL', 'dangling .ai-audit/manifest.json symlink must FAIL');
+
+    const emptyVibesWs = path.join(sb.root, 'ws-empty-vibes');
+    seedCompliantWorkspace(emptyVibesWs);
+    fs.unlinkSync(path.join(emptyVibesWs, '.ai-audit', 'manifest.json'));
+    fs.unlinkSync(path.join(emptyVibesWs, '.ai-audit', 'annotations.jsonl'));
+    const emptyVibesRes = compliance.runComplianceAudit(emptyVibesWs, {}, sb.env);
+    const emptyVibesCtrl = emptyVibesRes.full.controls.find((c) => c.checkKey === 'vibes.integrity');
+    assert.equal(emptyVibesCtrl && emptyVibesCtrl.verdict, 'FAIL', 'empty .ai-audit/ directory must FAIL');
+
+    // 4. Commercial bleed in .pacemaker.json and learned-skills/ + asymmetric compartment mismatch + unrecognized compartment
+    const bleedWs = path.join(sb.root, 'ws-pacemaker-bleed');
+    seedCompliantWorkspace(bleedWs, {
+      ledgerOverrides: {
+        decisions: [{ id: 'HH-BYP', vetoCheck: 'bypassed', overrideSafeGate: true }],
+        vvAccepted: 'corrupted-non-array',
+      },
+    });
+    writeJson(path.join(bleedWs, '.pacemaker.json'), { notes: 'CUI//SP-CTI leaked into pacemaker' });
+    const bleedRes = compliance.runComplianceAudit(bleedWs, {}, sb.env);
+    assert.equal(bleedRes.full.verdict, 'FAIL');
+    assert.equal(
+      bleedRes.full.controls.find((c) => c.checkKey === 'enclave.isolation').verdict,
+      'FAIL',
+      '.pacemaker.json CUI// bleed must FAIL enclave.isolation'
+    );
+    assert.equal(
+      bleedRes.full.controls.find((c) => c.checkKey === 'policy.alignment').verdict,
+      'FAIL',
+      'vetoCheck=bypassed must FAIL policy.alignment'
+    );
+    const bleedEv = compliance.collectWorkspaceEvidence(bleedWs, {}, sb.env);
+    const vvCtrl = compliance.evaluateControl(
+      { framework: 'nist-ai-rmf', id: 'MEASURE-2.6', domain: 'MEASURE', title: 'VV proof', severity: 'high', checkKey: 'vetoRails.requireVerifiedVvProof' },
+      bleedEv
+    );
+    assert.equal(vvCtrl.verdict, 'FAIL', 'non-array vvAccepted must FAIL vetoRails.requireVerifiedVvProof');
+
+    const asymWs = path.join(sb.root, 'ws-asym');
+    seedCompliantWorkspace(asymWs, {
+      compartment: 'cmmc',
+      enclaveId: 'cmmc-enclave-1',
+      crewOverrides: { compartment: 'commercial', enclaveId: null },
+    });
+    const asymRes = compliance.runComplianceAudit(asymWs, {}, sb.env);
+    assert.equal(
+      asymRes.full.controls.find((c) => c.checkKey === 'enclave.compartmentConfig').verdict,
+      'FAIL',
+      'regulated .headhoncho.json vs commercial .crew.json must FAIL enclave.compartmentConfig'
+    );
+
+    // 5. Invalid UTF-8 bytes in a SHA-256-matched rubric bundle fail closed via fatal UTF-8 decoder
+    const badUtf8Crew = path.join(sb.root, 'crew-bad-utf8');
+    const dsDir = path.join(badUtf8Crew, 'datasets', 'compliance-rubrics');
+    const verDir = path.join(dsDir, '2026.12.05');
+    fs.mkdirSync(verDir, { recursive: true });
+    const badBytes = Buffer.from([0x7b, 0x22, 0x80, 0x22, 0x7d]); // invalid UTF-8 0x80
+    const badHash = crypto.createHash('sha256').update(badBytes).digest('hex');
+    fs.writeFileSync(path.join(verDir, 'bad.json'), badBytes);
+    writeJson(path.join(dsDir, 'current.json'), {
+      version: '2026.12.05',
+      file: '2026.12.05/bad.json',
+      sha256: badHash,
+    });
+    assert.throws(
+      () => compliance.loadComplianceRubricsDataset({ ...sb.env, CREW_CONFIG_DIR: badUtf8Crew }),
+      (err) => err && err.code === 'DATASET_INTEGRITY_ERROR' && /UTF-8/i.test(err.message)
+    );
+  } finally {
+    sb.cleanup();
+  }
+});

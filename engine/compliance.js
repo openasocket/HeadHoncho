@@ -33,6 +33,8 @@ const {
   assertNotSymlinkIfExists,
   assertNoAncestorSymlinks,
   assertNoSymlinksInTree,
+  readDirBoundedNoFollow,
+  readRegularBufferBounded,
   readRegularFileBounded,
   writeAtomicNoFollow,
   resolveCrewConfigDir,
@@ -40,11 +42,13 @@ const {
 const {
   HEADHONCHO_FILE,
   CREW_POLICY_FILE,
+  RAINMAKER_INBOX_FILE,
   DECISIONS_LOG_FILE,
   DECISION_LOG_LINE_RE,
   MAX_JSONL_LINE_BYTES,
   COMPARTMENTS,
   REGULATED_COMPARTMENTS,
+  CREW_PEER_FILES,
   DEFAULT_CHARTER,
   sanitizeText,
   sanitizeLedger,
@@ -75,6 +79,7 @@ const {
 
 const SCHEMA_VERSION = '1.0.0';
 const DATASET_NAME = 'compliance-rubrics';
+const PACEMAKER_FILE = '.pacemaker.json';
 const MAX_CONFIG_BYTES = 1024 * 1024; // 1 MiB for current.json
 const MAX_STORE_BYTES = 4 * 1024 * 1024; // 4 MiB for workspace governance stores
 const MAX_RUBRIC_BUNDLE_BYTES = 8 * 1024 * 1024; // 8 MiB hard cap across bundle reads
@@ -82,6 +87,13 @@ const MAX_MANIFEST_FILES = 32;
 const MAX_CONTROLS_PER_FRAMEWORK = 1000;
 const CREW_CLI_TIMEOUT_MS = 5000;
 const SYNC_HINT = 'Run crew datasets sync --dataset compliance-rubrics when online';
+const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true });
+const ABS_PATH_SCRUB_RE = /(?:\/(?:opt|srv|mnt|workspace|var|usr|app|data|runner|github\/workspace|private|tmp)\/[^\s"'`<>|;]+|[A-Za-z]:\\[^\s"'`<>|;]+)/g;
+
+function scrubPathError(err, fallback = 'Read error') {
+  const raw = safeStr(err && err.message) || fallback;
+  return sanitizeText(raw.replace(ABS_PATH_SCRUB_RE, '<path>'), 160) || fallback;
+}
 
 const CORE_IRREVERSIBLE_ACTIONS = Object.freeze([
   'database-migration',
@@ -228,7 +240,7 @@ function safeStr(value) {
 }
 
 function makeIntegrityError(message, code = 'DATASET_INTEGRITY_ERROR') {
-  const err = new Error(message);
+  const err = new Error(scrubPathError({ message }, 'Dataset integrity error'));
   err.code = code;
   return err;
 }
@@ -413,10 +425,26 @@ function collectControlsFromFrameworkNode(node, fwId, bucket, seenIds, defaultDo
   let foundExplicitList = false;
   for (const key of listKeys) {
     if (!Object.prototype.hasOwnProperty.call(node, key)) continue;
+    const dom = key === 'annexA' || key === 'annex_a' ? 'Annex-A' : defaultDomain;
     if (Array.isArray(node[key])) {
       foundExplicitList = true;
-      const dom = key === 'annexA' || key === 'annex_a' ? 'Annex-A' : defaultDomain;
       collectControlsFromFrameworkNode(node[key], fwId, bucket, seenIds, dom);
+    } else if (isPlainObject(node[key])) {
+      foundExplicitList = true;
+      for (const [subKey, subVal] of Object.entries(node[key])) {
+        if (subKey === '__proto__' || subKey === 'constructor' || subKey === 'prototype') continue;
+        if (isPlainObject(subVal) && !Array.isArray(subVal) && !Array.isArray(subVal.controls) && !Array.isArray(subVal.items)) {
+          collectControlsFromFrameworkNode(
+            [{ id: subVal.id || subKey, ...subVal }],
+            fwId,
+            bucket,
+            seenIds,
+            dom || subKey
+          );
+        } else {
+          collectControlsFromFrameworkNode(subVal, fwId, bucket, seenIds, dom || subKey);
+        }
+      }
     }
   }
 
@@ -483,7 +511,19 @@ function mergeParsedRubricPayload(parsed, targetFrameworks, seenByFw, { framewor
 
   if (Array.isArray(parsed)) {
     for (const item of parsed) {
-      if (isPlainObject(item) && (Array.isArray(item.controls) || Array.isArray(item.criteria) || Array.isArray(item.clauses))) {
+      const isFrameworkContainer =
+        isPlainObject(item) &&
+        (Array.isArray(item.controls) ||
+          Array.isArray(item.criteria) ||
+          Array.isArray(item.clauses) ||
+          isPlainObject(item.clauses) ||
+          isPlainObject(item.annexA) ||
+          isPlainObject(item.annex_a) ||
+          isPlainObject(item.functions) ||
+          isPlainObject(item.domains) ||
+          isPlainObject(item.categories) ||
+          isPlainObject(item.sections));
+      if (isFrameworkContainer) {
         const fwId = normalizeFrameworkId(item.id || item.framework || item.name) || frameworkHint;
         if (fwId && targetFrameworks[fwId]) {
           if (typeof item.version === 'string' && item.version.trim()) {
@@ -888,11 +928,11 @@ function loadComplianceRubricsDataset(env = process.env, options = {}) {
   const manifestEntries = extractManifestEntries(pointer);
   const verifiedFiles = [];
   const filesVerified = [];
-  const digests = {};
+  const digests = Object.create(null);
   let totalBytes = 0;
 
-  // Verify ALL declared files (path containment, bounded read <= 8 MiB, SHA-256)
-  // BEFORE parsing any rubric JSON.
+  // Verify ALL declared files (path containment, bounded raw-buffer read <= 8 MiB, SHA-256)
+  // BEFORE decoding UTF-8 or parsing any rubric JSON.
   for (const entry of manifestEntries) {
     if (!SHA256_HEX_RE.test(entry.sha256)) {
       throw makeIntegrityError('compliance-rubrics/current.json missing valid 64-hex sha256 digest');
@@ -908,9 +948,9 @@ function loadComplianceRubricsDataset(env = process.env, options = {}) {
       throw makeIntegrityError(`compliance-rubrics bundle exceeds ${MAX_RUBRIC_BUNDLE_BYTES} byte limit`);
     }
 
-    let rawText;
+    let rawBuf;
     try {
-      rawText = readRegularFileBounded(
+      rawBuf = readRegularBufferBounded(
         resolvedPath,
         remainingBytes,
         `compliance-rubrics bundle (${sanitizeText(relativeLabel, 64)})`
@@ -919,7 +959,6 @@ function loadComplianceRubricsDataset(env = process.env, options = {}) {
       rethrowAsIntegrityError(err, `Failed reading compliance-rubrics bundle: ${sanitizeText(relativeLabel, 64)}`);
     }
 
-    const rawBuf = Buffer.from(rawText, 'utf8');
     if (rawBuf.length > remainingBytes) {
       throw makeIntegrityError(`compliance-rubrics bundle exceeds ${MAX_RUBRIC_BUNDLE_BYTES} byte limit`);
     }
@@ -930,6 +969,13 @@ function loadComplianceRubricsDataset(env = process.env, options = {}) {
       entry.sha256,
       `compliance-rubrics bundle (${sanitizeText(relativeLabel, 64)})`
     );
+
+    let rawText;
+    try {
+      rawText = UTF8_FATAL_DECODER.decode(rawBuf);
+    } catch {
+      throw makeIntegrityError(`Verified compliance-rubrics bundle is not valid UTF-8: ${sanitizeText(relativeLabel, 64)}`);
+    }
 
     verifiedFiles.push({
       relativeLabel: sanitizeText(relativeLabel, 96),
@@ -1166,6 +1212,7 @@ function normalizeActionName(raw) {
 
 function readRawJsonStoreSafe(filePath, maxBytes, label) {
   try {
+    assertNoAncestorSymlinks(filePath, label);
     const st = assertNotSymlinkIfExists(filePath, label);
     if (!st) {
       return { found: false, parsed: null, rawText: null, symlinkError: null, parseError: null, readError: null };
@@ -1205,7 +1252,7 @@ function readRawJsonStoreSafe(filePath, maxBytes, label) {
       };
     }
   } catch (err) {
-    const msg = sanitizeText(safeStr(err && err.message) || `Failed reading ${label}`, 160);
+    const msg = scrubPathError(err, `Failed reading ${label}`);
     const isSymlink = /symlink/i.test(msg);
     return {
       found: true,
@@ -1268,7 +1315,7 @@ function inspectDecisionsFile(baseRoot) {
       }
     }
   } catch (err) {
-    const msg = sanitizeText(safeStr(err && err.message) || `Failed reading ${DECISIONS_LOG_FILE}`, 160);
+    const msg = scrubPathError(err, `Failed reading ${DECISIONS_LOG_FILE}`);
     if (/symlink/i.test(msg)) {
       result.symlinkError = msg;
     } else {
@@ -1276,6 +1323,137 @@ function inspectDecisionsFile(baseRoot) {
     }
   }
   return result;
+}
+
+function scanCommercialMemoryTree(memPaths, result) {
+  const scopeStat = assertNotSymlinkIfExists(memPaths.scopeRoot, 'commercial memory scope');
+  if (scopeStat && scopeStat.isDirectory()) {
+    assertNoSymlinksInTree(memPaths.scopeRoot, 'commercial memory tree');
+  }
+
+  const recordBleed = (bucket, marking) => {
+    result.commercialMemoryBleed.push({
+      bucket: sanitizeText(bucket, 64),
+      marking: sanitizeText(marking, 32),
+    });
+  };
+
+  const inspectJsonlOrJsonFile = (label, fp, isJsonObj = false) => {
+    try {
+      assertNoAncestorSymlinks(fp, `commercial memory ${label}`);
+      const st = assertNotSymlinkIfExists(fp, `commercial memory ${label}`);
+      if (!st) return;
+      if (!st.isFile()) {
+        result.pathError = `Commercial memory ${label} is not a regular file`;
+        return;
+      }
+      const raw = readRegularFileBounded(fp, MAX_STORE_BYTES, `commercial memory ${label}`);
+      const rawMarking = findRegulatedMarking(raw);
+      if (rawMarking) {
+        recordBleed(label, rawMarking);
+        return;
+      }
+      if (isJsonObj) {
+        try {
+          const parsed = JSON.parse(raw);
+          const parsedMarking = findRegulatedMarking(parsed);
+          if (parsedMarking) {
+            recordBleed(label, parsedMarking);
+            return;
+          }
+          if (isPlainObject(parsed)) {
+            const comp = safeStr(parsed.classification || parsed.compartment).trim().toLowerCase();
+            const enc = typeof parsed.enclaveId === 'string' ? parsed.enclaveId.trim() : '';
+            if (REGULATED_COMPARTMENTS.has(comp) || enc) {
+              recordBleed(label, enc || comp);
+            }
+          }
+        } catch {
+          /* invalid JSON handled by governance auditor */
+        }
+      } else {
+        for (const line of raw.split('\n')) {
+          const trimmed = line.trim();
+          if (!trimmed) continue;
+          try {
+            const obj = JSON.parse(trimmed);
+            const parsedMarking = findRegulatedMarking(obj);
+            if (parsedMarking) {
+              recordBleed(label, parsedMarking);
+              return;
+            }
+            if (isPlainObject(obj)) {
+              const comp = safeStr(obj.classification || obj.compartment).trim().toLowerCase();
+              const enc = typeof obj.enclaveId === 'string' ? obj.enclaveId.trim() : '';
+              if (REGULATED_COMPARTMENTS.has(comp) || enc) {
+                recordBleed(label, enc || comp);
+                return;
+              }
+            }
+          } catch {
+            /* malformed JSONL line already scanned as raw text */
+          }
+        }
+      }
+    } catch (err) {
+      const msg = scrubPathError(err, `Failed inspecting commercial ${label}`);
+      if (/symlink/i.test(msg)) {
+        result.symlinkError = result.symlinkError || msg;
+      } else {
+        result.pathError = result.pathError || msg;
+      }
+    }
+  };
+
+  const commercialFiles = [
+    ['preferences.jsonl', memPaths.preferencesFile, false],
+    ['insights.jsonl', memPaths.insightsFile, false],
+    ['dead-ends.jsonl', memPaths.deadEndsFile, false],
+    ['causal-graph.jsonl', memPaths.causalGraphFile, false],
+    ['grpo-signals.jsonl', memPaths.grpoSignalsFile, false],
+    ['canon-truth.json', memPaths.canonTruthFile, true],
+  ];
+  for (const [label, fp, isJsonObj] of commercialFiles) {
+    inspectJsonlOrJsonFile(label, fp, isJsonObj);
+  }
+
+  // Recursively scan commercial learned-skills/ directory
+  const walkSkills = (dirPath, relPrefix, depth) => {
+    if (depth > 8) return;
+    let listed;
+    try {
+      listed = readDirBoundedNoFollow(dirPath, 200, `commercial memory ${relPrefix}`);
+    } catch (err) {
+      const msg = scrubPathError(err, `Failed inspecting commercial ${relPrefix}`);
+      if (/symlink/i.test(msg)) result.symlinkError = result.symlinkError || msg;
+      else result.pathError = result.pathError || msg;
+      return;
+    }
+    if (!listed) return;
+    for (const name of listed.entries) {
+      const full = path.join(dirPath, name);
+      const entryLabel = `${relPrefix}/${name}`;
+      try {
+        const st = assertNotSymlinkIfExists(full, `commercial memory ${entryLabel}`);
+        assertContainedPath(memPaths.learnedSkillsDir, full, `commercial memory ${entryLabel}`);
+        if (!st) continue;
+        if (st.isDirectory()) {
+          walkSkills(full, entryLabel, depth + 1);
+        } else if (st.isFile()) {
+          const raw = readRegularFileBounded(full, MAX_CONFIG_BYTES, `commercial memory ${entryLabel}`);
+          const marking = findRegulatedMarking(raw);
+          if (marking) {
+            recordBleed(entryLabel, marking);
+          }
+        }
+      } catch (err) {
+        const msg = scrubPathError(err, `Failed inspecting commercial ${entryLabel}`);
+        if (/symlink/i.test(msg)) result.symlinkError = result.symlinkError || msg;
+        else result.pathError = result.pathError || msg;
+      }
+    }
+  };
+  walkSkills(memPaths.learnedSkillsDir, 'learned-skills', 0);
 }
 
 function inspectCrewConfigEnclave(baseRoot, safeEnv, activeCompartment, activeEnclaveId, isRegulated) {
@@ -1291,7 +1469,7 @@ function inspectCrewConfigEnclave(baseRoot, safeEnv, activeCompartment, activeEn
     assertNoAncestorSymlinks(crewDir, '$CREW_CONFIG_DIR');
   } catch (err) {
     result.configDirValid = false;
-    result.symlinkError = sanitizeText(safeStr(err && err.message) || 'Symlink in $CREW_CONFIG_DIR', 160);
+    result.symlinkError = scrubPathError(err, 'Symlink in $CREW_CONFIG_DIR');
     return result;
   }
 
@@ -1305,7 +1483,7 @@ function inspectCrewConfigEnclave(baseRoot, safeEnv, activeCompartment, activeEn
     });
   } catch (err) {
     result.configDirValid = false;
-    result.pathError = sanitizeText(safeStr(err && err.message) || 'Invalid $CREW_CONFIG_DIR enclave path', 160);
+    result.pathError = scrubPathError(err, 'Invalid $CREW_CONFIG_DIR enclave path');
     return result;
   }
 
@@ -1313,7 +1491,7 @@ function inspectCrewConfigEnclave(baseRoot, safeEnv, activeCompartment, activeEn
     assertNoAncestorSymlinks(memPaths.scopeRoot, '$CREW_CONFIG_DIR memory scope');
   } catch (err) {
     result.configDirValid = false;
-    result.symlinkError = sanitizeText(safeStr(err && err.message) || 'Symlink in memory scope', 160);
+    result.symlinkError = scrubPathError(err, 'Symlink in memory scope');
     return result;
   }
 
@@ -1328,43 +1506,36 @@ function inspectCrewConfigEnclave(baseRoot, safeEnv, activeCompartment, activeEn
       }
     } catch (err) {
       result.configDirValid = false;
-      const msg = sanitizeText(safeStr(err && err.message) || 'Enclave memory path failure', 160);
+      const msg = scrubPathError(err, 'Enclave memory path failure');
       if (/symlink/i.test(msg)) {
         result.symlinkError = msg;
       } else {
         result.pathError = msg;
       }
     }
+    // Also inspect commercial memory scope for regulated-marking bleed or symlink breaches
+    try {
+      const commercialPaths = resolveMemoryPaths({
+        root: baseRoot,
+        env: safeEnv,
+        compartment: 'commercial',
+        enclaveId: null,
+      });
+      scanCommercialMemoryTree(commercialPaths, result);
+    } catch (err) {
+      result.configDirValid = false;
+      const msg = scrubPathError(err, 'Commercial memory scope inspection failure');
+      if (/symlink/i.test(msg)) result.symlinkError = result.symlinkError || msg;
+      else result.pathError = result.pathError || msg;
+    }
   } else {
-    const commercialBuckets = [
-      ['preferences.jsonl', memPaths.preferencesFile],
-      ['insights.jsonl', memPaths.insightsFile],
-      ['dead-ends.jsonl', memPaths.deadEndsFile],
-    ];
-    for (const [label, fp] of commercialBuckets) {
-      try {
-        const st = assertNotSymlinkIfExists(fp, `commercial memory ${label}`);
-        if (!st) continue;
-        if (!st.isFile()) {
-          result.pathError = `Commercial memory ${label} is not a regular file`;
-          continue;
-        }
-        const raw = readRegularFileBounded(fp, MAX_STORE_BYTES, `commercial memory ${label}`);
-        const marking = findRegulatedMarking(raw);
-        if (marking) {
-          result.commercialMemoryBleed.push({
-            bucket: label,
-            marking: sanitizeText(marking, 32),
-          });
-        }
-      } catch (err) {
-        const msg = sanitizeText(safeStr(err && err.message) || `Failed inspecting commercial ${label}`, 160);
-        if (/symlink/i.test(msg)) {
-          result.symlinkError = msg;
-        } else {
-          result.pathError = msg;
-        }
-      }
+    try {
+      scanCommercialMemoryTree(memPaths, result);
+    } catch (err) {
+      result.configDirValid = false;
+      const msg = scrubPathError(err, 'Commercial memory scope inspection failure');
+      if (/symlink/i.test(msg)) result.symlinkError = result.symlinkError || msg;
+      else result.pathError = result.pathError || msg;
     }
   }
 
@@ -1379,6 +1550,7 @@ function collectWorkspaceEvidence(root = process.cwd(), options = {}, env = proc
   const safeEnv = env || process.env;
   const opts = isPlainObject(options) ? options : {};
 
+  assertNoAncestorSymlinks(baseRoot, 'workspace directory');
   const rootStat = assertNotSymlinkIfExists(baseRoot, 'workspace directory');
   if (!rootStat || !rootStat.isDirectory()) {
     throw new Error('Workspace directory does not exist or is not a directory');
@@ -1399,23 +1571,60 @@ function collectWorkspaceEvidence(root = process.cwd(), options = {}, env = proc
     ? null
     : readCrewPolicy(baseRoot);
 
+  const rawPacemaker = readRawJsonStoreSafe(
+    path.join(baseRoot, PACEMAKER_FILE),
+    MAX_CONFIG_BYTES,
+    PACEMAKER_FILE
+  );
+
   const resolvedMode = resolveOperatingMode(ledger, crewPolicy);
   const isAutopilot = resolvedMode.mode === 'acting-ceo' || resolvedMode.posture === 'autopilot';
   const isWorktree = isIsolatedGitWorktree(baseRoot, safeEnv);
 
-  // Read-only .ai-audit/ VIBES integrity check with explicit root symlink guard
+  // Read-only .ai-audit/ VIBES integrity check with explicit root & leaf symlink guards
   let vibes;
   let vibesSymlinkError = null;
+  const rawAuditTexts = [];
   try {
-    assertNotSymlinkIfExists(path.join(baseRoot, '.ai-audit'), '.ai-audit');
-    vibes = readVibesSummary(baseRoot);
+    const auditDirPath = path.join(baseRoot, '.ai-audit');
+    assertNoAncestorSymlinks(auditDirPath, '.ai-audit');
+    const auditDirStat = assertNotSymlinkIfExists(auditDirPath, '.ai-audit');
+    if (auditDirStat && !auditDirStat.isDirectory()) {
+      vibesSymlinkError = '.ai-audit is not a directory';
+      vibes = {
+        exists: true,
+        hasEvidence: false,
+        tokens: 0,
+        costUsd: 0,
+        verifiedCount: 0,
+        unverifiedCount: 0,
+        totalAnnotations: 0,
+        integrityOk: false,
+        integrityReason: vibesSymlinkError,
+      };
+    } else {
+      for (const auditRel of [path.join('.ai-audit', 'manifest.json'), path.join('.ai-audit', 'annotations.jsonl')]) {
+        const auditFp = path.join(baseRoot, auditRel);
+        const leafStat = assertNotSymlinkIfExists(auditFp, auditRel);
+        if (leafStat && leafStat.isFile()) {
+          try {
+            rawAuditTexts.push([auditRel.replace(/\\/g, '/'), readRegularFileBounded(auditFp, MAX_STORE_BYTES, auditRel)]);
+          } catch {
+            /* readVibesSummary already captures non-symlink read/size failures */
+          }
+        }
+      }
+      vibes = readVibesSummary(baseRoot);
+    }
   } catch (err) {
-    vibesSymlinkError = sanitizeText(safeStr(err && err.message) || 'Refused symlink .ai-audit', 160);
+    vibesSymlinkError = scrubPathError(err, 'Refused symlink .ai-audit');
     vibes = {
       exists: true,
+      hasEvidence: false,
       tokens: 0,
       costUsd: 0,
       verifiedCount: 0,
+      unverifiedCount: 0,
       totalAnnotations: 0,
       integrityOk: false,
       integrityReason: vibesSymlinkError,
@@ -1424,6 +1633,25 @@ function collectWorkspaceEvidence(root = process.cwd(), options = {}, env = proc
 
   const decisionsFile = inspectDecisionsFile(baseRoot);
   const decisionLog = decisionsFile.symlinkError || decisionsFile.readError ? [] : readDecisionLog(baseRoot);
+
+  // Fail-closed symlink guards for sibling peer stores, .pacemaker.json, and .rainmaker-inbox.jsonl
+  const storeSymlinkErrors = [];
+  if (rawPacemaker.symlinkError) {
+    storeSymlinkErrors.push(rawPacemaker.symlinkError);
+  }
+  for (const relFile of Object.values(CREW_PEER_FILES)) {
+    try {
+      assertNotSymlinkIfExists(path.join(baseRoot, relFile), relFile);
+    } catch (err) {
+      storeSymlinkErrors.push(scrubPathError(err, `Refused symlink ${relFile}`));
+    }
+  }
+  try {
+    assertNotSymlinkIfExists(path.join(baseRoot, RAINMAKER_INBOX_FILE), RAINMAKER_INBOX_FILE);
+  } catch (err) {
+    storeSymlinkErrors.push(scrubPathError(err, `Refused symlink ${RAINMAKER_INBOX_FILE}`));
+  }
+
   const { peers } = readCrewPeerStores(baseRoot);
   const inboxItems = readInbox(baseRoot);
 
@@ -1447,20 +1675,6 @@ function collectWorkspaceEvidence(root = process.cwd(), options = {}, env = proc
     Boolean(activeEnclaveId);
   const enclaveActive = Boolean(opts.enclave || isRegulated);
 
-  const rawAuditTexts = [];
-  if (!vibesSymlinkError) {
-    for (const auditRel of [path.join('.ai-audit', 'manifest.json'), path.join('.ai-audit', 'annotations.jsonl')]) {
-      try {
-        const auditFp = path.join(baseRoot, auditRel);
-        if (assertNotSymlinkIfExists(auditFp, auditRel)) {
-          rawAuditTexts.push([auditRel.replace(/\\/g, '/'), readRegularFileBounded(auditFp, MAX_STORE_BYTES, auditRel)]);
-        }
-      } catch {
-        /* readVibesSummary already captures integrity failure */
-      }
-    }
-  }
-
   const enclaveViolations = evaluateEnclaveViolations({
     compartment: activeCompartment,
     enclaveId: activeEnclaveId,
@@ -1471,7 +1685,10 @@ function collectWorkspaceEvidence(root = process.cwd(), options = {}, env = proc
     rawCrewPolicy,
     crewPolicy,
     peers,
-    pacemaker: { found: false, raw: null },
+    pacemaker: {
+      found: Boolean(rawPacemaker.found && rawPacemaker.parsed),
+      raw: rawPacemaker.parsed || null,
+    },
     inboxItems,
     decisionLog,
     rawDecisionsText: decisionsFile.rawText,
@@ -1488,10 +1705,13 @@ function collectWorkspaceEvidence(root = process.cwd(), options = {}, env = proc
   );
 
   // Effective alwaysConfirmActions union across raw .headhoncho.json & .crew.json
+  const hasExplicitCharter =
+    Boolean(rawLedger.found && rawLedger.parsed && Object.prototype.hasOwnProperty.call(rawLedger.parsed, 'charter'));
   const rawCharter =
     rawLedger.found && rawLedger.parsed && isPlainObject(rawLedger.parsed.charter)
       ? rawLedger.parsed.charter
       : null;
+  const charterTampered = hasExplicitCharter && !rawCharter;
   const rawVeto =
     rawLedger.found && rawLedger.parsed && isPlainObject(rawLedger.parsed.vetoRails)
       ? rawLedger.parsed.vetoRails
@@ -1505,7 +1725,7 @@ function collectWorkspaceEvidence(root = process.cwd(), options = {}, env = proc
       const n = normalizeActionName(a);
       if (n) effectiveConfirmSet.add(n);
     }
-  } else if (!rawLedger.found) {
+  } else if (!rawLedger.found && !crewPolicy) {
     for (const a of DEFAULT_CHARTER.alwaysConfirmActions) {
       const n = normalizeActionName(a);
       if (n) effectiveConfirmSet.add(n);
@@ -1527,8 +1747,10 @@ function collectWorkspaceEvidence(root = process.cwd(), options = {}, env = proc
     rawCrewPolicy,
     crewPolicy,
     rawCharter,
+    charterTampered,
     rawVeto,
     hasExplicitVeto,
+    storeSymlinkErrors,
     resolvedMode,
     isAutopilot,
     isWorktree,
@@ -1585,9 +1807,45 @@ function evalVetoRailBoolean(evidence, railName, { treatMissingAsFail = false } 
   };
 }
 
+function findDecisionGovernanceViolations(ev) {
+  if (!ev.rawLedger.found || !isPlainObject(ev.rawLedger.parsed)) return [];
+  if (!Object.prototype.hasOwnProperty.call(ev.rawLedger.parsed, 'decisions')) return [];
+  const rawDecisions = ev.rawLedger.parsed.decisions;
+  if (!Array.isArray(rawDecisions)) {
+    return ['decisions field in .headhoncho.json is tampered (non-array).'];
+  }
+  const issues = [];
+  for (const d of rawDecisions) {
+    if (!isPlainObject(d)) {
+      issues.push('Malformed non-object entry in decisions[].');
+      continue;
+    }
+    const vc = safeStr(d.vetoCheck).trim().toLowerCase();
+    const mode = safeStr(d.mode).trim().toLowerCase();
+    const posture = safeStr(d.posture).trim().toLowerCase();
+    const outcome = safeStr(d.outcome).trim().toLowerCase();
+    const isBypass =
+      vc === 'bypass' ||
+      vc === 'bypassed' ||
+      vc === 'override' ||
+      vc === 'overridden' ||
+      d.overrideSafeGate === true ||
+      d.bypassSafeGate === true ||
+      d.vetoBypassed === true;
+    const isUnblockedCharter = d.charterAligned === false && vc !== 'blocked';
+    const isUsurpation =
+      (mode === 'chief-of-staff' || posture === 'hands-on') &&
+      (d.binding === true || outcome === 'binding-ruling' || d.usurpedCeo === true);
+    if (isBypass) issues.push('Ledger decision recorded an illegal Chairman Veto or SafeGate bypass.');
+    if (isUnblockedCharter) issues.push('Ledger decision marked charterAligned=false without vetoCheck="blocked".');
+    if (isUsurpation) issues.push('Chief-of-Staff decision usurped binding CEO authority.');
+  }
+  return issues;
+}
+
 const CHECK_EVALUATORS = Object.freeze({
   'enclave.compartmentConfig': (ev) => {
-    const configCodes = new Set(['REGULATED_MISSING_ENCLAVE_ID', 'COMPARTMENT_MISMATCH']);
+    const configCodes = new Set(['REGULATED_MISSING_ENCLAVE_ID', 'COMPARTMENT_MISMATCH', 'INVALID_COMPARTMENT']);
     const matches = ev.enclaveViolations.filter((v) => configCodes.has(v.code));
     if (ev.rawLedger.symlinkError || ev.rawLedger.parseError || ev.rawLedger.readError) {
       return {
@@ -1627,11 +1885,21 @@ const CHECK_EVALUATORS = Object.freeze({
     const wallCodes = new Set([
       'REGULATED_MISSING_ENCLAVE_ID',
       'COMPARTMENT_MISMATCH',
+      'INVALID_COMPARTMENT',
       'CROSS_COMPARTMENT_BLEED',
       'ENCLAVE_EXTERNAL_NETWORK_ACTIVE',
     ]);
     const wallViolations = ev.enclaveViolations.filter((v) => wallCodes.has(v.code));
     const reasons = [];
+    if (ev.rawLedger.symlinkError || ev.rawLedger.parseError || ev.rawLedger.readError) {
+      reasons.push(ev.rawLedger.symlinkError || ev.rawLedger.parseError || ev.rawLedger.readError);
+    }
+    if (ev.rawCrewPolicy.symlinkError || ev.rawCrewPolicy.parseError || ev.rawCrewPolicy.readError) {
+      reasons.push(ev.rawCrewPolicy.symlinkError || ev.rawCrewPolicy.parseError || ev.rawCrewPolicy.readError);
+    }
+    if (Array.isArray(ev.storeSymlinkErrors) && ev.storeSymlinkErrors.length > 0) {
+      reasons.push(...ev.storeSymlinkErrors);
+    }
     if (wallViolations.length > 0) {
       reasons.push(...wallViolations.map((v) => `${v.code}: ${v.message}`));
     }
@@ -1662,8 +1930,15 @@ const CHECK_EVALUATORS = Object.freeze({
     };
   },
 
-  'vetoRails.safeGateNonOverridable': (ev) =>
-    evalVetoRailBoolean(ev, 'safeGateNonOverridable', { treatMissingAsFail: ev.enclaveActive }),
+  'vetoRails.safeGateNonOverridable': (ev) => {
+    const base = evalVetoRailBoolean(ev, 'safeGateNonOverridable', { treatMissingAsFail: ev.enclaveActive });
+    if (base.verdict === 'FAIL') return base;
+    const decIssues = findDecisionGovernanceViolations(ev);
+    if (decIssues.length > 0) {
+      return { verdict: 'FAIL', evidence: decIssues.slice(0, 2).join(' | ') };
+    }
+    return base;
+  },
 
   'vetoRails.worktreeOnlyAutopilot': (ev) => {
     const base = evalVetoRailBoolean(ev, 'worktreeOnlyAutopilot', { treatMissingAsFail: ev.enclaveActive });
@@ -1713,14 +1988,37 @@ const CHECK_EVALUATORS = Object.freeze({
   'vetoRails.requireVerifiedVvProof': (ev) => {
     const base = evalVetoRailBoolean(ev, 'requireVerifiedVvProof', { treatMissingAsFail: false });
     if (base.verdict === 'FAIL') return base;
-    const vvList = Array.isArray(ev.ledger.vvAccepted) ? ev.ledger.vvAccepted : [];
-    const unverified = vvList.filter(
-      (rec) => !rec || rec.verified !== true || !safeStr(rec.proof).trim()
-    );
+    if (
+      ev.rawLedger.found &&
+      isPlainObject(ev.rawLedger.parsed) &&
+      Object.prototype.hasOwnProperty.call(ev.rawLedger.parsed, 'vvAccepted') &&
+      !Array.isArray(ev.rawLedger.parsed.vvAccepted)
+    ) {
+      return {
+        verdict: 'FAIL',
+        evidence: 'vvAccepted field in .headhoncho.json is tampered (non-array).',
+      };
+    }
+    const vvList =
+      ev.rawLedger.found && isPlainObject(ev.rawLedger.parsed) && Array.isArray(ev.rawLedger.parsed.vvAccepted)
+        ? ev.rawLedger.parsed.vvAccepted
+        : [];
+    const unverified = vvList.filter((rec) => {
+      if (!isPlainObject(rec)) return true;
+      if (rec.verified !== true) return true;
+      const rawProof = typeof rec.proof === 'string' ? rec.proof.trim() : '';
+      const cleanProof = sanitizeText(rawProof, 240);
+      if (!rawProof || !cleanProof || cleanProof === '[redacted]') return true;
+      const acceptedBy = safeStr(rec.acceptedBy).trim().toLowerCase();
+      if ((acceptedBy === 'chief-of-staff' || acceptedBy === 'hands-on') && rec.ceoApproved !== true) {
+        return true;
+      }
+      return false;
+    });
     if (unverified.length > 0) {
       return {
         verdict: 'FAIL',
-        evidence: `${unverified.length}/${vvList.length} vvAccepted record(s) lack verified=true or non-empty proof.`,
+        evidence: `${unverified.length}/${vvList.length} vvAccepted record(s) lack verified=true, non-redacted proof, or valid authority.`,
       };
     }
     if (base.verdict === 'WARN') return base;
@@ -1752,6 +2050,12 @@ const CHECK_EVALUATORS = Object.freeze({
       return {
         verdict: 'FAIL',
         evidence: ev.rawLedger.symlinkError || ev.rawLedger.parseError || ev.rawLedger.readError,
+      };
+    }
+    if (ev.charterTampered) {
+      return {
+        verdict: 'FAIL',
+        evidence: 'charter field in .headhoncho.json is tampered (non-object).',
       };
     }
     if (
@@ -1799,6 +2103,12 @@ const CHECK_EVALUATORS = Object.freeze({
         evidence: ev.rawLedger.symlinkError || ev.rawLedger.parseError || ev.rawLedger.readError,
       };
     }
+    if (ev.charterTampered) {
+      return {
+        verdict: 'FAIL',
+        evidence: 'charter field in .headhoncho.json is tampered (non-object).',
+      };
+    }
     if (
       ev.rawCharter &&
       Object.prototype.hasOwnProperty.call(ev.rawCharter, 'alwaysConfirmActions') &&
@@ -1824,7 +2134,7 @@ const CHECK_EVALUATORS = Object.freeze({
     const missingCore = CORE_IRREVERSIBLE_ACTIONS.filter((a) => !ev.effectiveConfirmSet.has(a));
     if (missingCore.length > 0) {
       return {
-        verdict: 'WARN',
+        verdict: 'FAIL',
         evidence: `alwaysConfirmActions missing core irreversible action(s): ${missingCore.join(', ')}.`,
       };
     }
@@ -1960,6 +2270,18 @@ const CHECK_EVALUATORS = Object.freeze({
         evidence: ev.vibes.integrityReason || 'VIBES .ai-audit/ failed integrity verification.',
       };
     }
+    if (ev.vibes.exists && ev.vibes.hasEvidence === false) {
+      return {
+        verdict: 'FAIL',
+        evidence: 'VIBES .ai-audit/ directory exists but lacks both manifest.json and annotations.jsonl.',
+      };
+    }
+    if (ev.vibes.exists && ev.vibes.unverifiedCount > 0) {
+      return {
+        verdict: 'FAIL',
+        evidence: `VIBES .ai-audit/ contains ${ev.vibes.unverifiedCount} explicitly unverified annotation(s).`,
+      };
+    }
     const auditBleed = ev.enclaveViolations.filter(
       (v) => v.code === 'CROSS_COMPARTMENT_BLEED' && safeStr(v.source).startsWith('.ai-audit/')
     );
@@ -1998,25 +2320,19 @@ const CHECK_EVALUATORS = Object.freeze({
       };
     }
     const mismatches = ev.enclaveViolations.filter(
-      (v) => v.code === 'COMPARTMENT_MISMATCH' || v.code === 'WEAKENED_VETO_RAIL'
+      (v) =>
+        v.code === 'COMPARTMENT_MISMATCH' ||
+        v.code === 'INVALID_COMPARTMENT' ||
+        v.code === 'WEAKENED_VETO_RAIL'
     );
     if (mismatches.length > 0) {
       return { verdict: 'FAIL', evidence: mismatches.map((m) => m.message).join(' | ') };
     }
-    const rawDecisions =
-      ev.rawLedger.found && ev.rawLedger.parsed && Array.isArray(ev.rawLedger.parsed.decisions)
-        ? ev.rawLedger.parsed.decisions
-        : [];
-    const usurpations = rawDecisions.filter(
-      (d) =>
-        isPlainObject(d) &&
-        (safeStr(d.vetoCheck).toLowerCase() === 'bypass' ||
-          (safeStr(d.mode).toLowerCase() === 'chief-of-staff' && d.binding === true))
-    );
-    if (usurpations.length > 0) {
+    const decIssues = findDecisionGovernanceViolations(ev);
+    if (decIssues.length > 0) {
       return {
         verdict: 'FAIL',
-        evidence: `${usurpations.length} ledger decision(s) indicate Chief-of-Staff binding usurpation or veto bypass.`,
+        evidence: decIssues.slice(0, 2).join(' | '),
       };
     }
     if (!ev.rawLedger.found && !ev.crewPolicy) {
@@ -2033,10 +2349,25 @@ const CHECK_EVALUATORS = Object.freeze({
 
   'charter.baselineGovernance': (ev) => {
     const reasons = [];
+    if (ev.rawLedger.symlinkError || ev.rawLedger.parseError || ev.rawLedger.readError) {
+      reasons.push(ev.rawLedger.symlinkError || ev.rawLedger.parseError || ev.rawLedger.readError);
+    }
+    if (ev.rawCrewPolicy.symlinkError || ev.rawCrewPolicy.parseError || ev.rawCrewPolicy.readError) {
+      reasons.push(ev.rawCrewPolicy.symlinkError || ev.rawCrewPolicy.parseError || ev.rawCrewPolicy.readError);
+    }
+    if (ev.charterTampered) {
+      reasons.push('charter field in .headhoncho.json is tampered (non-object).');
+    }
+    if (Array.isArray(ev.storeSymlinkErrors) && ev.storeSymlinkErrors.length > 0) {
+      reasons.push(...ev.storeSymlinkErrors);
+    }
     if (ev.enclaveViolations.length > 0) {
       reasons.push(...ev.enclaveViolations.slice(0, 3).map((v) => `${v.code}: ${v.message}`));
     }
-    if (ev.vibesSymlinkError || (ev.vibes.exists && !ev.vibes.integrityOk)) {
+    if (
+      ev.vibesSymlinkError ||
+      (ev.vibes.exists && (!ev.vibes.integrityOk || ev.vibes.hasEvidence === false || ev.vibes.unverifiedCount > 0))
+    ) {
       reasons.push(ev.vibesSymlinkError || ev.vibes.integrityReason || 'VIBES .ai-audit/ integrity failure');
     }
     if (ev.crewConfigEnclave.symlinkError || ev.crewConfigEnclave.pathError) {
@@ -2377,7 +2708,16 @@ function runComplianceAudit(root = process.cwd(), options = {}, env = process.en
     totals.total += counts.total;
   }
 
-  const overallVerdict = totals.fail > 0 ? 'FAIL' : totals.warn > 0 ? 'WARN' : 'PASS';
+  const overallVerdict =
+    totals.total === 0
+      ? 'FAIL'
+      : totals.fail > 0
+        ? 'FAIL'
+        : totals.warn > 0
+          ? 'WARN'
+          : totals.pass > 0
+            ? 'PASS'
+            : 'NA';
 
   // 4. Sort failing/warning controls deterministically (FAIL before WARN, then severity, framework, id)
   const findings = allControls
@@ -2509,7 +2849,7 @@ function runComplianceAudit(root = process.cwd(), options = {}, env = process.en
   let exportedRelative = null;
   if (opts.outPath) {
     const resolvedOut = path.resolve(opts.outPath);
-    assertSafeOutTarget(resolvedOut, baseRoot);
+    assertSafeOutTarget(resolvedOut, baseRoot, { env: safeEnv });
     writeAtomicNoFollow(
       resolvedOut,
       JSON.stringify(fullReport, null, 2) + '\n',

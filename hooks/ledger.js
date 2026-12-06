@@ -9,6 +9,7 @@ const path = require('path');
 const { createHash } = require('crypto');
 const { execFileSync } = require('child_process');
 const {
+  assertNotSymlinkIfExists,
   readRegularFileBounded,
   writeAtomicNoFollow,
   appendFileNoFollow,
@@ -2231,10 +2232,29 @@ function recordDecision(root = process.cwd(), decision = {}, env = process.env) 
 // Strictly read-only .ai-audit/ VIBES provenance reader.
 function readVibesSummary(root = process.cwd()) {
   const auditDir = path.join(root || process.cwd(), '.ai-audit');
-  const exists = fs.existsSync(auditDir);
+  let dirStat = null;
+  try {
+    dirStat = assertNotSymlinkIfExists(auditDir, '.ai-audit');
+  } catch {
+    return {
+      exists: true,
+      hasEvidence: false,
+      tokens: 0,
+      costUsd: 0,
+      verifiedCount: 0,
+      unverifiedCount: 0,
+      totalAnnotations: 0,
+      integrityOk: false,
+      integrityReason: 'VIBES .ai-audit/ symlink refused',
+    };
+  }
+  const exists = Boolean(dirStat);
+  let hasManifest = false;
+  let hasAnnotations = false;
   let tokens = 0;
   let costUsd = 0;
   let verifiedCount = 0;
+  let unverifiedCount = 0;
   let totalAnnotations = 0;
   let integrityOk = true;
   let integrityReason = null;
@@ -2242,25 +2262,57 @@ function readVibesSummary(root = process.cwd()) {
   if (!exists) {
     return {
       exists: false,
+      hasEvidence: false,
       tokens: 0,
       costUsd: 0,
       verifiedCount: 0,
+      unverifiedCount: 0,
       totalAnnotations: 0,
       integrityOk: true,
       integrityReason: null,
     };
   }
 
+  if (!dirStat.isDirectory()) {
+    return {
+      exists: true,
+      hasEvidence: false,
+      tokens: 0,
+      costUsd: 0,
+      verifiedCount: 0,
+      unverifiedCount: 0,
+      totalAnnotations: 0,
+      integrityOk: false,
+      integrityReason: 'VIBES .ai-audit is not a directory',
+    };
+  }
+
+  const PASSING_INTEGRITY_RE = /^(?:pass|passed|ok|valid|verified)$/i;
+  const FAILING_STATUS_RE = /^(?:tampered|fail|failed|corrupted|invalid|error)$/i;
+
   const manifestFile = path.join(auditDir, 'manifest.json');
-  if (fs.existsSync(manifestFile)) {
+  let manifestStat = null;
+  try {
+    manifestStat = assertNotSymlinkIfExists(manifestFile, '.ai-audit/manifest.json');
+  } catch {
+    integrityOk = false;
+    integrityReason = 'VIBES .ai-audit/manifest.json symlink refused';
+  }
+  if (manifestStat) {
+    hasManifest = true;
     try {
       const m = JSON.parse(readRegularFileBounded(manifestFile, MAX_CONFIG_BYTES, '.ai-audit/manifest.json'));
-      if (
-        !isPlainObject(m) ||
-        String(m.integrity || '').toUpperCase() === 'FAIL' ||
-        m.tampered === true ||
-        String(m.status || '').toLowerCase() === 'tampered'
-      ) {
+      const badIntegrityField =
+        m &&
+        (m.integrity === false ||
+          (typeof m.integrity === 'string' &&
+            m.integrity.trim() !== '' &&
+            !PASSING_INTEGRITY_RE.test(m.integrity.trim())));
+      const badStatusField =
+        m &&
+        typeof m.status === 'string' &&
+        FAILING_STATUS_RE.test(m.status.trim());
+      if (!isPlainObject(m) || m.tampered === true || badIntegrityField || badStatusField) {
         integrityOk = false;
         integrityReason = 'VIBES .ai-audit/manifest.json failed integrity check';
       }
@@ -2271,7 +2323,15 @@ function readVibesSummary(root = process.cwd()) {
   }
 
   const annFile = path.join(auditDir, 'annotations.jsonl');
-  if (fs.existsSync(annFile)) {
+  let annStat = null;
+  try {
+    annStat = assertNotSymlinkIfExists(annFile, '.ai-audit/annotations.jsonl');
+  } catch {
+    integrityOk = false;
+    integrityReason = 'VIBES .ai-audit/annotations.jsonl symlink refused';
+  }
+  if (annStat) {
+    hasAnnotations = true;
     try {
       const lines = readRegularFileBounded(annFile, MAX_STORE_BYTES, '.ai-audit/annotations.jsonl').split('\n');
       for (const line of lines) {
@@ -2308,14 +2368,17 @@ function readVibesSummary(root = process.cwd()) {
           costUsd = Math.min(1e12, costUsd + costVal);
         }
         if (row.verified === true) verifiedCount += 1;
-        const integrityStr = typeof row.integrity === 'string' ? row.integrity.toUpperCase() : '';
-        const auditIntegrityStr =
-          typeof row.auditIntegrity === 'string' ? row.auditIntegrity.toUpperCase() : '';
-        if (
-          row.tampered === true ||
-          integrityStr === 'FAIL' ||
-          auditIntegrityStr === 'FAIL'
-        ) {
+        else if (row.verified === false) unverifiedCount += 1;
+        const badRowIntegrity =
+          row.integrity === false ||
+          row.auditIntegrity === false ||
+          (typeof row.integrity === 'string' &&
+            row.integrity.trim() !== '' &&
+            !PASSING_INTEGRITY_RE.test(row.integrity.trim())) ||
+          (typeof row.auditIntegrity === 'string' &&
+            row.auditIntegrity.trim() !== '' &&
+            !PASSING_INTEGRITY_RE.test(row.auditIntegrity.trim()));
+        if (row.tampered === true || badRowIntegrity) {
           integrityOk = false;
           integrityReason = 'VIBES .ai-audit/annotations.jsonl reported integrity failure';
         }
@@ -2328,9 +2391,11 @@ function readVibesSummary(root = process.cwd()) {
 
   return {
     exists: true,
+    hasEvidence: hasManifest || hasAnnotations,
     tokens,
     costUsd: +costUsd.toFixed(2),
     verifiedCount,
+    unverifiedCount,
     totalAnnotations,
     integrityOk,
     integrityReason,

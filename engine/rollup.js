@@ -1000,6 +1000,52 @@ function evaluateEnclaveViolations({
   const isRegulated = isRegulatedComp || Boolean(enclaveId) || Boolean(crewPolicy && crewPolicy.enclaveId);
   const enclaveActive = Boolean(enclaveFlag || isRegulated);
 
+  // 1a. Reject unrecognized compartment strings in raw .headhoncho.json or .crew.json (never silently coerce)
+  if (rawLedger && rawLedger.found && isPlainObject(rawLedger.parsed)) {
+    const rawCompVal = rawLedger.parsed.compartment;
+    if (rawCompVal !== undefined && rawCompVal !== null && rawCompVal !== '') {
+      const normComp = typeof rawCompVal === 'string' ? rawCompVal.trim().toLowerCase() : '';
+      if (!COMPARTMENTS.includes(normComp)) {
+        add(
+          'INVALID_COMPARTMENT',
+          'critical',
+          rawLedger.source || HEADHONCHO_FILE,
+          `Unrecognized compartment "${sanitizeText(safeStr(rawCompVal), 32)}" in ${rawLedger.source || HEADHONCHO_FILE}; expected one of ${COMPARTMENTS.join(', ')}.`
+        );
+      }
+      if (normComp === 'commercial' && typeof rawLedger.parsed.enclaveId === 'string' && rawLedger.parsed.enclaveId.trim()) {
+        add(
+          'COMPARTMENT_MISMATCH',
+          'critical',
+          rawLedger.source || HEADHONCHO_FILE,
+          `Ledger declares commercial compartment with non-null enclaveId "${sanitizeText(rawLedger.parsed.enclaveId.trim(), 32)}".`
+        );
+      }
+    }
+  }
+  if (rawCrewPolicy && rawCrewPolicy.found && isPlainObject(rawCrewPolicy.parsed)) {
+    const rawCrewCompVal = rawCrewPolicy.parsed.compartment;
+    if (rawCrewCompVal !== undefined && rawCrewCompVal !== null && rawCrewCompVal !== '') {
+      const normCrewComp = typeof rawCrewCompVal === 'string' ? rawCrewCompVal.trim().toLowerCase() : '';
+      if (!COMPARTMENTS.includes(normCrewComp)) {
+        add(
+          'INVALID_COMPARTMENT',
+          'critical',
+          CREW_POLICY_FILE,
+          `Unrecognized compartment "${sanitizeText(safeStr(rawCrewCompVal), 32)}" in ${CREW_POLICY_FILE}; expected one of ${COMPARTMENTS.join(', ')}.`
+        );
+      }
+      if (normCrewComp === 'commercial' && typeof rawCrewPolicy.parsed.enclaveId === 'string' && rawCrewPolicy.parsed.enclaveId.trim()) {
+        add(
+          'COMPARTMENT_MISMATCH',
+          'critical',
+          CREW_POLICY_FILE,
+          `Policy .crew.json declares commercial compartment with non-null enclaveId "${sanitizeText(rawCrewPolicy.parsed.enclaveId.trim(), 32)}".`
+        );
+      }
+    }
+  }
+
   // 1. Regulated compartment without enclaveId (also catch missing enclaveId in .headhoncho.json even when .crew.json sets one)
   if (isRegulatedComp && (!enclaveId || (rawLedger && rawLedger.found && !ledgerEnclaveId))) {
     add(
@@ -1043,14 +1089,26 @@ function evaluateEnclaveViolations({
     }
   }
 
-  // 3. Compartment / enclave mismatch between .headhoncho.json and .crew.json
+  // 3. Compartment / enclave mismatch between .headhoncho.json and .crew.json (symmetric)
   if (crewPolicy && crewPolicy.compartment) {
+    const rawLedgerComp =
+      rawLedger && rawLedger.found && isPlainObject(rawLedger.parsed) && typeof rawLedger.parsed.compartment === 'string'
+        ? rawLedger.parsed.compartment.trim().toLowerCase()
+        : null;
+    const validLedgerComp = rawLedgerComp && COMPARTMENTS.includes(rawLedgerComp) ? rawLedgerComp : null;
     if (crewRegulatedComp && compartment !== crewPolicy.compartment) {
       add(
         'COMPARTMENT_MISMATCH',
         'critical',
         CREW_POLICY_FILE,
         `Policy .crew.json requires compartment "${crewPolicy.compartment}" but HeadHoncho ledger is "${compartment}".`
+      );
+    } else if (validLedgerComp && validLedgerComp !== crewPolicy.compartment) {
+      add(
+        'COMPARTMENT_MISMATCH',
+        'critical',
+        CREW_POLICY_FILE,
+        `HeadHoncho ledger compartment "${validLedgerComp}" conflicts with .crew.json compartment "${crewPolicy.compartment}".`
       );
     }
   }
@@ -1114,13 +1172,27 @@ function evaluateEnclaveViolations({
           `Store ${storeName} declares enclaveId "${sanitizeText(peerEnclave, 32)}" inside commercial workspace.`
         );
       }
-    } else if (effectiveRegComp && REGULATED_COMPARTMENTS.has(peerComp) && peerComp !== effectiveRegComp) {
-      add(
-        'CROSS_COMPARTMENT_BLEED',
-        'critical',
-        storeName,
-        `Store ${storeName} declares conflicting regulated compartment "${peerComp}" inside "${effectiveRegComp}" enclave.`
-      );
+    } else {
+      if (effectiveRegComp && REGULATED_COMPARTMENTS.has(peerComp) && peerComp !== effectiveRegComp) {
+        add(
+          'CROSS_COMPARTMENT_BLEED',
+          'critical',
+          storeName,
+          `Store ${storeName} declares conflicting regulated compartment "${peerComp}" inside "${effectiveRegComp}" enclave.`
+        );
+      }
+      if (
+        peerEnclave &&
+        enclaveId &&
+        peerEnclave.toLowerCase() !== String(enclaveId).trim().toLowerCase()
+      ) {
+        add(
+          'CROSS_COMPARTMENT_BLEED',
+          'critical',
+          storeName,
+          `Store ${storeName} declares conflicting enclaveId "${sanitizeText(peerEnclave, 32)}" inside enclave "${sanitizeText(String(enclaveId), 32)}".`
+        );
+      }
     }
   };
 
@@ -1897,6 +1969,7 @@ function buildExecutiveRollup(root = process.cwd(), options = {}, env = process.
     const resolvedOut = path.resolve(opts.outPath);
     assertSafeOutTarget(resolvedOut, baseRoot, {
       sqliteDbPath: sqlite.dbPath || (opts.dbPath ? path.resolve(opts.dbPath) : null),
+      env: safeEnv,
     });
     writeAtomicNoFollow(
       resolvedOut,
@@ -1931,29 +2004,48 @@ function buildExecutiveRollup(root = process.cwd(), options = {}, env = process.
   };
 }
 
-function assertSafeOutTarget(resolvedOut, baseRoot, { sqliteDbPath = null } = {}) {
+function normalizePathForGuard(targetPath) {
+  const resolved = path.resolve(targetPath);
+  return process.platform === 'darwin' || process.platform === 'win32'
+    ? resolved.toLowerCase()
+    : resolved;
+}
+
+function assertSafeOutTarget(resolvedOut, baseRoot, { sqliteDbPath = null, env = process.env } = {}) {
   const normOut = path.resolve(resolvedOut);
+  const outKey = normalizePathForGuard(normOut);
   const protectedFiles = new Set([
-    path.resolve(baseRoot, HEADHONCHO_FILE),
-    path.resolve(baseRoot, CREW_POLICY_FILE),
-    path.resolve(baseRoot, PACEMAKER_FILE),
-    path.resolve(baseRoot, RAINMAKER_INBOX_FILE),
-    path.resolve(baseRoot, DECISIONS_LOG_FILE),
-    ...Object.values(CREW_PEER_FILES).map((rel) => path.resolve(baseRoot, rel)),
+    normalizePathForGuard(path.resolve(baseRoot, HEADHONCHO_FILE)),
+    normalizePathForGuard(path.resolve(baseRoot, CREW_POLICY_FILE)),
+    normalizePathForGuard(path.resolve(baseRoot, PACEMAKER_FILE)),
+    normalizePathForGuard(path.resolve(baseRoot, RAINMAKER_INBOX_FILE)),
+    normalizePathForGuard(path.resolve(baseRoot, DECISIONS_LOG_FILE)),
+    ...Object.values(CREW_PEER_FILES).map((rel) => normalizePathForGuard(path.resolve(baseRoot, rel))),
   ]);
   if (sqliteDbPath) {
-    protectedFiles.add(path.resolve(sqliteDbPath));
+    protectedFiles.add(normalizePathForGuard(path.resolve(sqliteDbPath)));
   }
-  if (protectedFiles.has(normOut)) {
+  if (env) {
+    protectedFiles.add(normalizePathForGuard(path.resolve(localLedgerFile(baseRoot, env))));
+  }
+  if (protectedFiles.has(outKey)) {
     const err = new Error(`Refusing to overwrite protected store via --out: ${path.basename(normOut)}`);
     err.code = 'PROTECTED_STORE_WRITE_REFUSED';
     throw err;
   }
-  const auditDir = path.resolve(baseRoot, '.ai-audit');
-  if (normOut === auditDir || normOut.startsWith(auditDir + path.sep)) {
+  const auditDirKey = normalizePathForGuard(path.resolve(baseRoot, '.ai-audit'));
+  if (outKey === auditDirKey || outKey.startsWith(auditDirKey + path.sep)) {
     const err = new Error('Refusing to write --out inside read-only .ai-audit directory');
     err.code = 'PROTECTED_STORE_WRITE_REFUSED';
     throw err;
+  }
+  if (env) {
+    const crewDirKey = normalizePathForGuard(path.resolve(resolveCrewConfigDir(env)));
+    if (outKey === crewDirKey || outKey.startsWith(crewDirKey + path.sep)) {
+      const err = new Error('Refusing to write --out inside read-only $CREW_CONFIG_DIR');
+      err.code = 'PROTECTED_STORE_WRITE_REFUSED';
+      throw err;
+    }
   }
 }
 

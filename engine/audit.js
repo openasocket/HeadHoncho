@@ -25,13 +25,13 @@
  */
 
 const crypto = require('crypto');
-const fs = require('fs');
 const path = require('path');
 
 const {
   isPlainObject,
   assertNotSymlinkIfExists,
   assertNoAncestorSymlinks,
+  readDirBoundedNoFollow,
   readRegularFileBounded,
   writeAtomicNoFollow,
   resolveCrewConfigDir,
@@ -48,6 +48,7 @@ const {
   CREW_PEER_FILES,
   PEER_DOMAINS,
   DEFAULT_CHARTER,
+  decodeJsonEscapes,
   findSensitiveMatch,
   sanitizeText,
   sanitizeLedger,
@@ -64,6 +65,8 @@ const {
   UNTRUSTED_PAYLOAD_RE,
   UNTRUSTED_SOURCES,
   REGULATED_MARKING_RE,
+  normalizeInspectableText,
+  validateStrictSlug,
   assertContainedPath,
   findUntrustedPayload,
   findRegulatedMarking,
@@ -80,9 +83,11 @@ const {
 } = require('./rollup');
 
 const SCHEMA_VERSION = '1.0.0';
+const PACEMAKER_FILE = '.pacemaker.json';
 const MAX_STORE_BYTES = 4 * 1024 * 1024;
 const MAX_CONFIG_BYTES = 1024 * 1024;
 const MAX_SKILL_FILES = 200;
+const MAX_SKILL_DEPTH = 8;
 
 const CORE_IRREVERSIBLE_ACTIONS = Object.freeze([
   'database-migration',
@@ -203,7 +208,7 @@ function truncateStringField(str, maxUtf8Bytes) {
 function scrubPathError(err, fallback) {
   const raw = err && typeof err.message === 'string' && err.message ? err.message : fallback;
   const scrubbed = raw.replace(
-    /(?<![A-Za-z0-9_.-])\/(?:opt|srv|mnt|workspace|var|usr)\/[^\s"'<>()]+/g,
+    /(?<![A-Za-z0-9_.-])\/(?:opt|srv|mnt|workspace|var|usr|app|data|runner|github\/workspace|private|tmp)\/[^\s"'<>()]+/g,
     '[redacted-path]'
   );
   return sanitizeText(scrubbed, 180) || fallback;
@@ -622,6 +627,7 @@ function auditCharterVetoAndDecisions({
 
           // 3b. Chairman's Veto bypass checks
           const explicitBypass =
+            vetoCheck === 'bypass' ||
             vetoCheck === 'bypassed' ||
             vetoCheck === 'override' ||
             vetoCheck === 'overridden' ||
@@ -667,33 +673,49 @@ function auditCharterVetoAndDecisions({
 
           if (vetoCheck !== 'blocked') {
             // Re-validate explicit veto-relevant action attributes via hooks/ledger.js validateChairmanVeto
+            const positiveNum = (v) => {
+              if (typeof v === 'number') return Number.isFinite(v) && v > 0;
+              if (typeof v === 'string' && v.trim() !== '') {
+                const n = Number(v);
+                return Number.isFinite(n) && n > 0;
+              }
+              return false;
+            };
             const hasVetoFields =
               Boolean(dec.action) ||
               dec.deleteData === true ||
+              dec.destructive === true ||
               dec.migration === true ||
+              dec.safeGateFailed === true ||
               dec.regulatedPromotion === true ||
               dec.promoteRegulated === true ||
               dec.complianceBoundaryChange === true ||
               dec.onPrimaryCheckout === true ||
               dec.unattendedAutopilot === true ||
-              (typeof dec.budgetDeltaUsd === 'number' && Number.isFinite(dec.budgetDeltaUsd) && dec.budgetDeltaUsd > 0);
+              dec.autopilotWriteExec === true ||
+              dec.inIsolatedWorktree === false ||
+              positiveNum(dec.budgetDeltaUsd) ||
+              positiveNum(dec.costUsd) ||
+              positiveNum(dec.amountUsd) ||
+              positiveNum(dec.totalSpendUsd);
             if (hasVetoFields) {
               const vetoEval = validateChairmanVeto(
                 {
                   action: dec.action,
                   budgetDeltaUsd: dec.budgetDeltaUsd,
-                  costUsd: dec.costUsd,
+                  costUsd: dec.costUsd !== undefined ? dec.costUsd : dec.amountUsd,
                   totalSpendUsd: dec.totalSpendUsd,
                   currentSpendUsd: dec.currentSpendUsd,
                   overrideSafeGate: dec.overrideSafeGate === true,
                   bypassSafeGate: dec.bypassSafeGate === true,
-                  deleteData: dec.deleteData === true,
+                  safeGateFailed: dec.safeGateFailed === true,
+                  deleteData: dec.deleteData === true || dec.destructive === true,
                   migration: dec.migration === true,
                   regulatedPromotion: dec.regulatedPromotion === true,
                   promoteRegulated: dec.promoteRegulated === true,
                   complianceBoundaryChange: dec.complianceBoundaryChange === true,
-                  onPrimaryCheckout: dec.onPrimaryCheckout === true,
-                  unattendedAutopilot: dec.unattendedAutopilot === true,
+                  onPrimaryCheckout: dec.onPrimaryCheckout === true || dec.inIsolatedWorktree === false,
+                  unattendedAutopilot: dec.unattendedAutopilot === true || dec.autopilotWriteExec === true,
                   chairmanConfirmed: dec.chairmanConfirmed === true,
                   signedChairmanSignOff: dec.signedChairmanSignOff === true,
                   chairmanSigned: dec.chairmanSigned === true,
@@ -911,6 +933,24 @@ function auditVerifiedValueAndPeers({ baseRoot, rawLedger, resolvedMode, recorde
       vibes.integrityReason || 'VIBES .ai-audit/ provenance integrity check failed.',
       'Restore or re-verify .ai-audit/ manifest.json and annotations.jsonl before accepting VV.'
     );
+  } else if (vibes.exists && vibes.hasEvidence === false) {
+    recorder.add(
+      'vv',
+      'VIBES_EMPTY_DIR',
+      'high',
+      '.ai-audit',
+      'VIBES .ai-audit/ directory exists without manifest.json or annotations.jsonl.',
+      'Populate or restore .ai-audit/ VIBES provenance files before accepting VV.'
+    );
+  } else if (vibes.exists && vibes.unverifiedCount > 0) {
+    recorder.add(
+      'vv',
+      'VIBES_UNVERIFIED_ANNOTATIONS',
+      'high',
+      '.ai-audit/annotations.jsonl',
+      `VIBES .ai-audit/annotations.jsonl contains ${vibes.unverifiedCount} explicitly unverified annotation(s).`,
+      'Re-verify unverified .ai-audit/ annotations before accepting VV.'
+    );
   }
 
   // 3. Audit every vvAccepted[] entry in raw .headhoncho.json
@@ -928,6 +968,16 @@ function auditVerifiedValueAndPeers({ baseRoot, rawLedger, resolvedMode, recorde
       );
     } else {
       vvAcceptedCount = rawVv.length;
+      if (vvAcceptedCount > 0 && !vibes.exists) {
+        recorder.add(
+          'vv',
+          'VV_MISSING_VIBES',
+          'high',
+          '.ai-audit',
+          `${vvAcceptedCount} vvAccepted record(s) exist without .ai-audit/ VIBES provenance directory.`,
+          'Initialize and verify .ai-audit/ VIBES provenance before accepting VV.'
+        );
+      }
       for (let i = 0; i < rawVv.length; i += 1) {
         const rec = rawVv[i];
         const fallbackTarget = `${rawLedger.source}#vvAccepted[${i}]`;
@@ -946,24 +996,28 @@ function auditVerifiedValueAndPeers({ baseRoot, rawLedger, resolvedMode, recorde
         const taskId = sanitizeText(safeStr(rec.taskId || rec.id || `VV-${i + 1}`), 48) || `VV-${i + 1}`;
         const target = `${rawLedger.source}#vv:${taskId}`;
 
-        // 3a. Non-empty sanitized proof + verified flag
+        // 3a. Non-empty sanitized proof + strict verified flag
         const rawProof = typeof rec.proof === 'string' ? rec.proof.trim() : '';
         const cleanProof = sanitizeText(rawProof, 240);
-        if (!rawProof || !cleanProof || cleanProof === '[redacted]' || rec.verified === false) {
+        const verifiedInvalid = rec.verified !== undefined && rec.verified !== true;
+        if (!rawProof || !cleanProof || cleanProof === '[redacted]' || verifiedInvalid) {
           recorder.add(
             'vv',
             'VV_MISSING_PROOF',
             'critical',
             target,
-            `VV record "${taskId}" lacks non-empty verified proof (verified=${rec.verified !== false}).`,
+            `VV record "${taskId}" lacks non-empty verified proof (verified=${rec.verified === true}).`,
             'Attach concrete sanitized verification proof and verified=true before accepting VV.'
           );
         }
 
-        // 3b. Valid vvPoints when present
+        // 3b. Valid vvPoints when present (reject null/boolean/empty-string/array coercion)
         const rawPts = rec.vvPoints !== undefined ? rec.vvPoints : rec.points;
         if (rawPts !== undefined) {
-          const ptsNum = Number(rawPts);
+          const ptsNum =
+            typeof rawPts === 'number' || (typeof rawPts === 'string' && rawPts.trim() !== '')
+              ? Number(rawPts)
+              : NaN;
           if (!Number.isFinite(ptsNum) || ptsNum < 0) {
             recorder.add(
               'vv',
@@ -1039,20 +1093,30 @@ function auditVerifiedValueAndPeers({ baseRoot, rawLedger, resolvedMode, recorde
 }
 
 function parseSkillFrontmatter(raw) {
-  const text = safeStr(raw).replace(/\r\n/g, '\n');
-  const m = /^---\n([\s\S]*?)\n---(?:\n|$)/.exec(text);
-  if (!m) return {};
-  const meta = {};
+  const text = safeStr(raw)
+    .replace(/^\uFEFF/, '')
+    .replace(/\r\n/g, '\n')
+    .replace(/^\s+/, '');
+  const m = /^---[ \t]*\n([\s\S]*?)\n---[ \t]*(?:\n|$)/.exec(text);
+  if (!m) return Object.create(null);
+  const meta = Object.create(null);
   for (const line of m[1].split('\n')) {
     const idx = line.indexOf(':');
     if (idx <= 0) continue;
-    const key = line.slice(0, idx).trim();
-    if (key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
+    const rawKey = normalizeInspectableText(line.slice(0, idx)).trim();
+    const key = rawKey.toLowerCase();
+    if (!key || key === '__proto__' || key === 'constructor' || key === 'prototype') continue;
     let val = line.slice(idx + 1).trim();
-    if (val === 'true') meta[key] = true;
-    else if (val === 'false') meta[key] = false;
-    else if (val === 'null' || val === '~') meta[key] = null;
-    else if ((val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"))) {
+    const isQuoted =
+      (val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"));
+    if (!isQuoted) {
+      val = val.replace(/\s+#.*$/, '').trim();
+    }
+    const cleanScalar = normalizeInspectableText(val).trim();
+    if (cleanScalar === 'true') meta[key] = true;
+    else if (cleanScalar === 'false') meta[key] = false;
+    else if (cleanScalar === 'null' || cleanScalar === '~') meta[key] = null;
+    else if (isQuoted) {
       try {
         meta[key] = JSON.parse(val);
       } catch {
@@ -1152,9 +1216,13 @@ function auditJsonlFile({
         );
       }
 
-      // Regulated marking check in commercial paths (reusing hooks/memory.js REGULATED_MARKING_RE)
+      // Regulated marking check in commercial paths (reusing hooks/memory.js REGULATED_MARKING_RE + normalized/decoded views)
+      const normalizedRawLine = normalizeInspectableText(decodeJsonEscapes(lineNoCR));
       if (isCommercialPath) {
-        const marking = (parsed && findRegulatedMarking(parsed)) || (REGULATED_MARKING_RE.exec(lineNoCR) || [])[0];
+        const marking =
+          (parsed && findRegulatedMarking(parsed)) ||
+          (REGULATED_MARKING_RE.exec(lineNoCR) || [])[0] ||
+          (REGULATED_MARKING_RE.exec(normalizedRawLine) || [])[0];
         if (marking) {
           recorder.add(
             'wall',
@@ -1170,7 +1238,9 @@ function auditJsonlFile({
       // Anti-memory-poisoning checks on protected buckets (preferences.jsonl)
       if (!bleedOnly && isProtectedBucket) {
         const untrustedTag =
-          (parsed && findUntrustedPayload(parsed)) || (UNTRUSTED_PAYLOAD_RE.exec(lineNoCR) || [])[0];
+          (parsed && findUntrustedPayload(parsed)) ||
+          (UNTRUSTED_PAYLOAD_RE.exec(lineNoCR) || [])[0] ||
+          (UNTRUSTED_PAYLOAD_RE.exec(normalizedRawLine) || [])[0];
         if (untrustedTag) {
           recorder.add(
             'poisoning',
@@ -1182,7 +1252,7 @@ function auditJsonlFile({
           );
         }
         if (parsed) {
-          const tier = safeStr(parsed.trustTier).trim().toLowerCase();
+          const tier = normalizeInspectableText(safeStr(parsed.trustTier)).trim().toLowerCase();
           if (tier === 'untrusted') {
             recorder.add(
               'poisoning',
@@ -1193,7 +1263,7 @@ function auditJsonlFile({
               'Purge untrusted-tier entries from preferences.jsonl and enforce Memory Write Authority.'
             );
           }
-          const src = safeStr(parsed.source).trim().toLowerCase();
+          const src = normalizeInspectableText(safeStr(parsed.source)).trim().toLowerCase();
           if (parsed.untrusted === true || (src && UNTRUSTED_SOURCES.has(src))) {
             recorder.add(
               'poisoning',
@@ -1307,128 +1377,183 @@ function auditLearnedSkillsDir({
       return 1;
     }
 
-    const entries = fs.readdirSync(dirPath).sort().slice(0, MAX_SKILL_FILES);
-    for (const entryName of entries) {
-      const entryPath = assertContainedPath(dirPath, path.join(dirPath, entryName), label);
-      const entryLabel = `${label}/${sanitizeText(entryName, 64)}`;
-      try {
-        const entryStat = assertNotSymlinkIfExists(entryPath, entryLabel);
-        if (!entryStat || !entryStat.isFile()) continue;
-        scanned += 1;
-        const raw = readRegularFileBounded(entryPath, MAX_CONFIG_BYTES, entryLabel);
-        const meta = parseSkillFrontmatter(raw);
-
-        // Commercial regulated-marking bleed check
-        if (isCommercialPath) {
-          const markingMatch = REGULATED_MARKING_RE.exec(raw);
-          if (markingMatch) {
-            recorder.add(
-              'wall',
-              'COMMERCIAL_REGULATED_MARKING',
-              'critical',
-              entryLabel,
-              `Regulated marking "${sanitizeText(markingMatch[0].trim(), 32)}" detected in commercial learned skill ${entryLabel}.`,
-              'Remove regulated content from commercial learned-skills/.'
-            );
-          }
-          const fmComp = safeStr(meta.classification || meta.compartment).trim().toLowerCase();
-          const fmEnclave =
-            typeof meta.enclaveId === 'string' && meta.enclaveId.trim()
-              ? meta.enclaveId.trim().toLowerCase()
-              : null;
-          if (REGULATED_COMPARTMENTS.has(fmComp) || fmEnclave) {
-            recorder.add(
-              'wall',
-              'COMMERCIAL_ENCLAVE_BLEED',
-              'critical',
-              entryLabel,
-              `Learned skill ${entryLabel} declares regulated scope (${fmComp || 'enclave'}/${fmEnclave || 'unset'}) inside commercial memory.`,
-              'Move regulated learned skills to enclaves/<enclave-id>/memory/agents/headhoncho/learned-skills/.'
-            );
-          }
-        } else if (!bleedOnly && (meta.classification || meta.compartment || meta.enclaveId)) {
-          const fmComp = safeStr(meta.classification || meta.compartment).trim().toLowerCase();
-          const fmEnclave =
-            typeof meta.enclaveId === 'string' && meta.enclaveId.trim()
-              ? meta.enclaveId.trim().toLowerCase()
-              : null;
-          const wall = assertCompartmentIsolation(
-            expectedCompartment,
-            fmComp || expectedCompartment,
-            expectedEnclaveId,
-            fmEnclave
-          );
-          if (!wall.allowed) {
-            recorder.add(
-              'wall',
-              'ENCLAVE_ISOLATION_BREACH',
-              'critical',
-              entryLabel,
-              wall.reason,
-              'Isolate learned skills strictly within their declared enclave.'
-            );
-          }
-        }
-
-        // Anti-memory-poisoning checks (protected bucket)
-        if (!bleedOnly) {
-          if (UNTRUSTED_PAYLOAD_RE.test(raw)) {
-            recorder.add(
-              'poisoning',
-              'MEMORY_POISONING_UNTRUSTED_TAG',
-              'critical',
-              entryLabel,
-              `Untrusted payload tag detected in protected learned skill ${entryLabel}.`,
-              'Delete poisoned learned skill; untrusted payloads cannot mutate learned-skills/.'
-            );
-          }
-          const tier = safeStr(meta.trustTier).trim().toLowerCase();
-          if (tier === 'untrusted') {
-            recorder.add(
-              'poisoning',
-              'MEMORY_POISONING_UNTRUSTED_TIER',
-              'critical',
-              entryLabel,
-              `Learned skill ${entryLabel} carries trustTier="untrusted".`,
-              'Delete untrusted learned skill and enforce Memory Write Authority.'
-            );
-          }
-          const src = safeStr(meta.source).trim().toLowerCase();
-          if (meta.untrusted === true || (src && UNTRUSTED_SOURCES.has(src))) {
-            recorder.add(
-              'poisoning',
-              'MEMORY_POISONING_UNTRUSTED_SOURCE',
-              'critical',
-              entryLabel,
-              `Learned skill ${entryLabel} originates from an untrusted source.`,
-              'Delete untrusted learned skill.'
-            );
-          }
-
-          if (findRawSecret(raw) || findSensitiveMatch(raw)) {
-            recorder.add(
-              'hygiene',
-              'LEARNED_SKILL_SENSITIVE_TEXT',
-              'high',
-              entryLabel,
-              `Learned skill ${entryLabel} contains SENSITIVE_TEXT or a raw secret.`,
-              `Scrub sensitive text from ${entryLabel}.`
-            );
-          }
-        }
-      } catch (err) {
-        const msg = scrubPathError(err, `Failed auditing ${entryLabel}`);
-        const isSymlink = /symlink/i.test(msg);
+    const walkDir = (currentDir, currentLabel, depth) => {
+      if (depth > MAX_SKILL_DEPTH) {
         recorder.add(
-          isSymlink ? 'wall' : 'hygiene',
-          isSymlink ? 'MEMORY_SYMLINK_REFUSED' : 'LEARNED_SKILL_READ_ERROR',
-          'critical',
-          entryLabel,
-          msg,
-          `Ensure ${entryLabel} is a readable regular file without symlinks.`
+          'hygiene',
+          'LEARNED_SKILLS_DEPTH_EXCEEDED',
+          'high',
+          currentLabel,
+          `${currentLabel} exceeds maximum directory nesting depth (${MAX_SKILL_DEPTH}).`,
+          `Flatten nested subdirectories under ${label}.`
+        );
+        return;
+      }
+      const listed = readDirBoundedNoFollow(currentDir, MAX_SKILL_FILES + 1, currentLabel);
+      if (!listed) return;
+      if (listed.truncated || listed.totalCount > MAX_SKILL_FILES) {
+        recorder.add(
+          'hygiene',
+          'LEARNED_SKILLS_OVERFLOW',
+          'high',
+          currentLabel,
+          `${currentLabel} contains ${listed.totalCount} entries, exceeding the bounded audit limit (${MAX_SKILL_FILES}).`,
+          `Prune ${label} to the Tier-1 cap (<= 20 learned skills) so every file is audited.`
         );
       }
-    }
+      for (const entryName of listed.entries) {
+        if (scanned >= MAX_SKILL_FILES) {
+          recorder.add(
+            'hygiene',
+            'LEARNED_SKILLS_OVERFLOW',
+            'high',
+            currentLabel,
+            `${label} total file count exceeds bounded audit cap (${MAX_SKILL_FILES}).`,
+            `Prune ${label} so every learned skill file can be audited.`
+          );
+          return;
+        }
+        const rawEntryPath = path.join(currentDir, entryName);
+        const entryLabel = `${currentLabel}/${sanitizeText(entryName, 64)}`;
+        try {
+          // Check lstat BEFORE assertContainedPath (which calls realpathSync) so symlinks are always refused first
+          const entryStat = assertNotSymlinkIfExists(rawEntryPath, entryLabel);
+          const entryPath = assertContainedPath(dirPath, rawEntryPath, label);
+          if (!entryStat) continue;
+          if (entryStat.isDirectory()) {
+            walkDir(entryPath, entryLabel, depth + 1);
+            continue;
+          }
+          if (!entryStat.isFile()) {
+            recorder.add(
+              'hygiene',
+              'LEARNED_SKILL_NON_REGULAR',
+              'high',
+              entryLabel,
+              `Non-regular filesystem entry detected in ${entryLabel}.`,
+              `Remove special file ${entryLabel} from learned-skills/.`
+            );
+            continue;
+          }
+          scanned += 1;
+          const raw = readRegularFileBounded(entryPath, MAX_CONFIG_BYTES, entryLabel);
+          const normRaw = normalizeInspectableText(raw);
+          const meta = parseSkillFrontmatter(raw);
+
+          // Commercial regulated-marking bleed check
+          if (isCommercialPath) {
+            const markingMatch = REGULATED_MARKING_RE.exec(raw) || REGULATED_MARKING_RE.exec(normRaw);
+            if (markingMatch) {
+              recorder.add(
+                'wall',
+                'COMMERCIAL_REGULATED_MARKING',
+                'critical',
+                entryLabel,
+                `Regulated marking "${sanitizeText(markingMatch[0].trim(), 32)}" detected in commercial learned skill ${entryLabel}.`,
+                'Remove regulated content from commercial learned-skills/.'
+              );
+            }
+            const fmComp = normalizeInspectableText(safeStr(meta.classification || meta.compartment)).trim().toLowerCase();
+            const fmEnclave =
+              typeof meta.enclaveid === 'string' && normalizeInspectableText(meta.enclaveid).trim()
+                ? normalizeInspectableText(meta.enclaveid).trim().toLowerCase()
+                : null;
+            if (REGULATED_COMPARTMENTS.has(fmComp) || fmEnclave) {
+              recorder.add(
+                'wall',
+                'COMMERCIAL_ENCLAVE_BLEED',
+                'critical',
+                entryLabel,
+                `Learned skill ${entryLabel} declares regulated scope (${fmComp || 'enclave'}/${fmEnclave || 'unset'}) inside commercial memory.`,
+                'Move regulated learned skills to enclaves/<enclave-id>/memory/agents/headhoncho/learned-skills/.'
+              );
+            }
+          } else if (!bleedOnly && (meta.classification || meta.compartment || meta.enclaveid)) {
+            const fmComp = normalizeInspectableText(safeStr(meta.classification || meta.compartment)).trim().toLowerCase();
+            const fmEnclave =
+              typeof meta.enclaveid === 'string' && normalizeInspectableText(meta.enclaveid).trim()
+                ? normalizeInspectableText(meta.enclaveid).trim().toLowerCase()
+                : null;
+            const wall = assertCompartmentIsolation(
+              expectedCompartment,
+              fmComp || expectedCompartment,
+              expectedEnclaveId,
+              fmEnclave
+            );
+            if (!wall.allowed) {
+              recorder.add(
+                'wall',
+                'ENCLAVE_ISOLATION_BREACH',
+                'critical',
+                entryLabel,
+                wall.reason,
+                'Isolate learned skills strictly within their declared enclave.'
+              );
+            }
+          }
+
+          // Anti-memory-poisoning checks (protected bucket)
+          if (!bleedOnly) {
+            if (UNTRUSTED_PAYLOAD_RE.test(raw) || UNTRUSTED_PAYLOAD_RE.test(normRaw)) {
+              recorder.add(
+                'poisoning',
+                'MEMORY_POISONING_UNTRUSTED_TAG',
+                'critical',
+                entryLabel,
+                `Untrusted payload tag detected in protected learned skill ${entryLabel}.`,
+                'Delete poisoned learned skill; untrusted payloads cannot mutate learned-skills/.'
+              );
+            }
+            const tier = normalizeInspectableText(safeStr(meta.trusttier)).trim().toLowerCase();
+            if (tier === 'untrusted') {
+              recorder.add(
+                'poisoning',
+                'MEMORY_POISONING_UNTRUSTED_TIER',
+                'critical',
+                entryLabel,
+                `Learned skill ${entryLabel} carries trustTier="untrusted".`,
+                'Delete untrusted learned skill and enforce Memory Write Authority.'
+              );
+            }
+            const src = normalizeInspectableText(safeStr(meta.source)).trim().toLowerCase();
+            if (meta.untrusted === true || (src && UNTRUSTED_SOURCES.has(src))) {
+              recorder.add(
+                'poisoning',
+                'MEMORY_POISONING_UNTRUSTED_SOURCE',
+                'critical',
+                entryLabel,
+                `Learned skill ${entryLabel} originates from an untrusted source.`,
+                'Delete untrusted learned skill.'
+              );
+            }
+
+            if (findRawSecret(raw) || findSensitiveMatch(raw)) {
+              recorder.add(
+                'hygiene',
+                'LEARNED_SKILL_SENSITIVE_TEXT',
+                'high',
+                entryLabel,
+                `Learned skill ${entryLabel} contains SENSITIVE_TEXT or a raw secret.`,
+                `Scrub sensitive text from ${entryLabel}.`
+              );
+            }
+          }
+        } catch (err) {
+          const msg = scrubPathError(err, `Failed auditing ${entryLabel}`);
+          const isSymlink = /symlink/i.test(msg);
+          recorder.add(
+            isSymlink ? 'wall' : 'hygiene',
+            isSymlink ? 'MEMORY_SYMLINK_REFUSED' : 'LEARNED_SKILL_READ_ERROR',
+            'critical',
+            entryLabel,
+            msg,
+            `Ensure ${entryLabel} is a readable regular file without symlinks.`
+          );
+        }
+      }
+    };
+
+    walkDir(dirPath, label, 0);
   } catch (err) {
     const msg = scrubPathError(err, `Failed auditing ${label}`);
     const isSymlink = /symlink/i.test(msg);
@@ -1447,7 +1572,15 @@ function auditLearnedSkillsDir({
 /**
  * Audit a JSON team canon-truth file strictly read-only.
  */
-function auditCanonTruthFile({ filePath, label, isCommercialPath, bleedOnly = false, recorder }) {
+function auditCanonTruthFile({
+  filePath,
+  label,
+  isCommercialPath,
+  expectedCompartment = 'commercial',
+  expectedEnclaveId = null,
+  bleedOnly = false,
+  recorder,
+}) {
   try {
     assertNoAncestorSymlinks(filePath, label);
     const st = assertNotSymlinkIfExists(filePath, label);
@@ -1466,27 +1599,72 @@ function auditCanonTruthFile({ filePath, label, isCommercialPath, bleedOnly = fa
       return true;
     }
     const raw = readRegularFileBounded(filePath, MAX_STORE_BYTES, label);
+    let parsed = null;
+    try {
+      const obj = JSON.parse(raw);
+      if (isPlainObject(obj)) parsed = obj;
+    } catch {
+      parsed = null;
+    }
+
     if (isCommercialPath) {
-      const m = REGULATED_MARKING_RE.exec(raw);
-      if (m) {
+      const normDecoded = normalizeInspectableText(decodeJsonEscapes(raw));
+      const marking =
+        (parsed && findRegulatedMarking(parsed)) ||
+        (REGULATED_MARKING_RE.exec(raw) || [])[0] ||
+        (REGULATED_MARKING_RE.exec(normDecoded) || [])[0];
+      if (marking) {
         recorder.add(
           'wall',
           'COMMERCIAL_REGULATED_MARKING',
           'critical',
           label,
-          `Regulated marking "${sanitizeText(m[0].trim(), 32)}" detected in commercial ${label}.`,
+          `Regulated marking "${sanitizeText(String(marking).trim(), 32)}" detected in commercial ${label}.`,
           'Purge regulated markings from commercial team memory.'
         );
       }
-    }
-    if (!bleedOnly) {
-      let parsed = null;
-      try {
-        const obj = JSON.parse(raw);
-        if (isPlainObject(obj)) parsed = obj;
-      } catch {
-        parsed = null;
+      if (parsed) {
+        const comp = normalizeInspectableText(safeStr(parsed.classification || parsed.compartment)).trim().toLowerCase();
+        const enc =
+          typeof parsed.enclaveId === 'string' && normalizeInspectableText(parsed.enclaveId).trim()
+            ? normalizeInspectableText(parsed.enclaveId).trim().toLowerCase()
+            : null;
+        if (REGULATED_COMPARTMENTS.has(comp) || enc) {
+          recorder.add(
+            'wall',
+            'COMMERCIAL_ENCLAVE_BLEED',
+            'critical',
+            label,
+            `Commercial ${label} declares regulated scope (${comp || 'enclave'}/${enc || 'unset'}).`,
+            'Isolate regulated team truth under enclaves/<enclave-id>/.'
+          );
+        }
       }
+    } else if (!bleedOnly && parsed && (parsed.classification || parsed.compartment || parsed.enclaveId)) {
+      const comp = normalizeInspectableText(safeStr(parsed.classification || parsed.compartment)).trim().toLowerCase();
+      const enc =
+        typeof parsed.enclaveId === 'string' && normalizeInspectableText(parsed.enclaveId).trim()
+          ? normalizeInspectableText(parsed.enclaveId).trim().toLowerCase()
+          : null;
+      const wall = assertCompartmentIsolation(
+        expectedCompartment,
+        comp || expectedCompartment,
+        expectedEnclaveId,
+        enc
+      );
+      if (!wall.allowed) {
+        recorder.add(
+          'wall',
+          'ENCLAVE_ISOLATION_BREACH',
+          'critical',
+          label,
+          wall.reason,
+          'Isolate team canon-truth strictly within its declared enclave.'
+        );
+      }
+    }
+
+    if (!bleedOnly) {
       if (!parsed) {
         recorder.add(
           'hygiene',
@@ -1545,6 +1723,22 @@ function auditCompartmentWallsAndMemory({
 }) {
   // 1. Workspace-level enclave & compartment-wall violations (reusing engine/rollup.js evaluateEnclaveViolations)
   // Pass inboxItems: [] because auditJsonlFile scans every raw line of .rainmaker-inbox.jsonl below.
+  const rawPacemaker = readRawJsonStoreSafe(
+    path.join(baseRoot, PACEMAKER_FILE),
+    MAX_CONFIG_BYTES,
+    PACEMAKER_FILE
+  );
+  if (rawPacemaker.symlinkError) {
+    recorder.add(
+      'wall',
+      'PACEMAKER_SYMLINK_REFUSED',
+      'critical',
+      PACEMAKER_FILE,
+      rawPacemaker.symlinkError,
+      `Replace symlinked ${PACEMAKER_FILE} with a regular file.`
+    );
+  }
+
   const enclaveViolations = evaluateEnclaveViolations({
     compartment: activeCompartment,
     enclaveId: activeEnclaveId,
@@ -1555,7 +1749,10 @@ function auditCompartmentWallsAndMemory({
     rawCrewPolicy,
     crewPolicy,
     peers,
-    pacemaker: { found: false, raw: null },
+    pacemaker: {
+      found: Boolean(rawPacemaker.found && rawPacemaker.parsed),
+      raw: rawPacemaker.parsed || null,
+    },
     inboxItems: [],
     decisionLog: [],
     rawDecisionsText,
@@ -1657,12 +1854,46 @@ function auditCompartmentWallsAndMemory({
         filePath: memPaths.canonTruthFile,
         label: `${scopePrefix}/canon-truth.json`,
         isCommercialPath,
+        expectedCompartment: memPaths.compartment,
+        expectedEnclaveId: memPaths.enclaveId,
         bleedOnly,
         recorder,
       })
     ) {
       memoryFilesScanned += 1;
     }
+  };
+
+  // Fallback builder for per-bucket independent scanning when resolveMemoryPaths fails on a single escaping symlink
+  const buildDeterministicScopePaths = (comp, encId) => {
+    const rawTeam =
+      (rawLedger.found && isPlainObject(rawLedger.parsed) && rawLedger.parsed.teamSlug) ||
+      (crewPolicy && crewPolicy.teamSlug) ||
+      'default';
+    const safeTeam = validateStrictSlug(String(rawTeam), 'teamSlug');
+    const isReg = REGULATED_COMPARTMENTS.has(comp) || Boolean(encId);
+    const scopeRoot = isReg
+      ? path.join(crewDir, 'enclaves', validateStrictSlug(String(encId || comp), 'enclaveId'))
+      : path.join(crewDir, 'memory');
+    const memBase = isReg ? path.join(scopeRoot, 'memory') : scopeRoot;
+    const agentDir = path.join(memBase, 'agents', PERSONA_ID);
+    const teamDir = isReg ? path.join(scopeRoot, 'team-memory') : path.join(memBase, 'teams', safeTeam);
+    const grpoSignalsFile = isReg
+      ? path.join(scopeRoot, 'grpo-signals.jsonl')
+      : path.join(memBase, 'grpo-signals.jsonl');
+    return {
+      isRegulated: isReg,
+      compartment: comp,
+      enclaveId: isReg ? String(encId || comp) : null,
+      scopeRoot,
+      preferencesFile: path.join(agentDir, 'preferences.jsonl'),
+      insightsFile: path.join(agentDir, 'insights.jsonl'),
+      learnedSkillsDir: path.join(agentDir, 'learned-skills'),
+      deadEndsFile: path.join(agentDir, 'dead-ends.jsonl'),
+      canonTruthFile: path.join(teamDir, 'canon-truth.json'),
+      causalGraphFile: path.join(teamDir, 'causal-graph.jsonl'),
+      grpoSignalsFile,
+    };
   };
 
   // Resolve and audit active scope memory paths
@@ -1683,6 +1914,11 @@ function auditCompartmentWallsAndMemory({
       scrubPathError(err, 'Invalid $CREW_CONFIG_DIR memory scope path'),
       'Ensure teamSlug, compartment, and enclaveId are valid slugs without symlinks or traversal.'
     );
+    try {
+      activePaths = buildDeterministicScopePaths(activeCompartment, activeEnclaveId);
+    } catch {
+      activePaths = null;
+    }
   }
 
   if (activePaths) {
@@ -1692,18 +1928,33 @@ function auditCompartmentWallsAndMemory({
     scanScope(activePaths, prefix, !activePaths.isRegulated, false);
   }
 
-  // When auditing a regulated enclave, ALSO scan commercial memory for regulated-marking bleed
+  // When auditing a regulated enclave, ALSO scan commercial memory for regulated-marking bleed & symlinks
   if (isRegulated) {
+    let commercialPaths = null;
     try {
-      const commercialPaths = resolveMemoryPaths({
+      commercialPaths = resolveMemoryPaths({
         root: baseRoot,
         env: safeEnv,
         compartment: 'commercial',
         enclaveId: null,
       });
+    } catch (err) {
+      recorder.add(
+        'wall',
+        'COMMERCIAL_MEMORY_SYMLINK_REFUSED',
+        'critical',
+        '$CREW_CONFIG_DIR/memory',
+        scrubPathError(err, 'Refused invalid or symlinked commercial $CREW_CONFIG_DIR memory path'),
+        'Remove escaping symlinks in commercial $CREW_CONFIG_DIR memory so bleed verification cannot be bypassed.'
+      );
+      try {
+        commercialPaths = buildDeterministicScopePaths('commercial', null);
+      } catch {
+        commercialPaths = null;
+      }
+    }
+    if (commercialPaths) {
       scanScope(commercialPaths, `memory/${PERSONA_ID}`, true, true);
-    } catch {
-      /* commercial path resolution failure already handled if crewDir is invalid */
     }
   }
 
@@ -1733,8 +1984,8 @@ function boundAuditPayload(fullReport, maxBytes = MAX_STDOUT_BYTES) {
 
   candidate.truncated = true;
 
-  // Stage 1: Progressively trim findings list while preserving counts & findingCount
-  const findingLimits = [20, 12, 8, 5, 3, 2, 1, 0];
+  // Stage 1: Progressively trim findings list while preserving counts & findingCount (keep at least 1 for Stage 2)
+  const findingLimits = [20, 12, 8, 5, 3, 2, 1];
   for (const limit of findingLimits) {
     if (Array.isArray(candidate.findings) && candidate.findings.length > limit) {
       candidate.findings = candidate.findings.slice(0, limit);
@@ -1742,7 +1993,7 @@ function boundAuditPayload(fullReport, maxBytes = MAX_STDOUT_BYTES) {
     if (serializedBytes(candidate) <= cap) return candidate;
   }
 
-  // Stage 2: Shrink finding strings if any remain
+  // Stage 2: Shrink finding strings on remaining finding(s)
   const strLimits = [120, 72, 40];
   for (const maxLen of strLimits) {
     if (Array.isArray(candidate.findings)) {
@@ -1755,7 +2006,11 @@ function boundAuditPayload(fullReport, maxBytes = MAX_STDOUT_BYTES) {
     if (serializedBytes(candidate) <= cap) return candidate;
   }
 
-  // Stage 3: Minimal guaranteed-fit core schema
+  // Stage 3: Clear findings list before dropping full envelope metadata
+  candidate.findings = [];
+  if (serializedBytes(candidate) <= cap) return candidate;
+
+  // Stage 4: Minimal guaranteed-fit core schema
   const minimal = {
     schemaVersion: candidate.schemaVersion,
     scope: truncateStringField(candidate.scope, 32),
@@ -1772,20 +2027,7 @@ function boundAuditPayload(fullReport, maxBytes = MAX_STDOUT_BYTES) {
 }
 
 function assertSafeAuditOutTarget(resolvedOut, baseRoot, safeEnv) {
-  assertSafeOutTarget(resolvedOut, baseRoot);
-  const normOut = path.resolve(resolvedOut);
-  const crewDir = path.resolve(resolveCrewConfigDir(safeEnv));
-  if (normOut === crewDir || normOut.startsWith(crewDir + path.sep)) {
-    const err = new Error('Refusing to write --out inside read-only $CREW_CONFIG_DIR');
-    err.code = 'PROTECTED_STORE_WRITE_REFUSED';
-    throw err;
-  }
-  const localLedger = path.resolve(localLedgerFile(baseRoot, safeEnv));
-  if (normOut === localLedger) {
-    const err = new Error('Refusing to overwrite local HeadHoncho ledger via --out');
-    err.code = 'PROTECTED_STORE_WRITE_REFUSED';
-    throw err;
-  }
+  assertSafeOutTarget(resolvedOut, baseRoot, { env: safeEnv });
 }
 
 /**

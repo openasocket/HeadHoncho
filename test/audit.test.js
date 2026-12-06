@@ -719,13 +719,122 @@ test('--strict exits 1 on FAIL, stdout stays <= 8192 UTF-8 bytes, --out refuses 
     assert.deepEqual(wsAfter, wsBefore, 'engine/audit.js must NEVER mutate any file in workspace');
     assert.deepEqual(crewAfter, crewBefore, 'engine/audit.js must NEVER mutate any file in $CREW_CONFIG_DIR');
 
-    // 8. Static check: engine/audit.js never imports network modules
+    // 8. Static check: engine/audit.js never imports network modules or raw fs
     const auditSrc = fs.readFileSync(AUDIT_SCRIPT, 'utf8');
     assert.equal(
-      /require\(\s*['"](?:node:)?(?:http|https|http2|net|tls|dgram|dns)['"]\s*\)/.test(auditSrc),
+      /require\(\s*['"](?:node:)?(?:http|https|http2|net|tls|dgram|dns|fs)['"]\s*\)/.test(auditSrc),
       false,
-      'engine/audit.js must not import network modules'
+      'engine/audit.js must not import network modules or raw fs'
     );
+  } finally {
+    sb.cleanup();
+  }
+});
+
+test('Phase 2 FlashMob checker remediations: regulated commercial-symlink bleed bypass, recursive learned-skills, invisible-char smuggling, canon-truth, deep nesting, Stage 2 truncation', () => {
+  const sb = makeSandbox('hh-audit-remed-');
+  try {
+    // 1. BLOCKER-1 regression: regulated hipaa workspace with CUI// in commercial insights.jsonl
+    //    AND an escaping symlink at commercial grpo-signals.jsonl must NEVER silently PASS.
+    seedCleanWorkspaceAndMemory(sb, {
+      compartment: 'hipaa',
+      enclaveId: 'hipaa-enclave-9',
+    });
+    const commercialMemBase = path.join(sb.crewDir, 'memory');
+    const commercialAgentDir = path.join(commercialMemBase, 'agents', 'headhoncho');
+    fs.mkdirSync(commercialAgentDir, { recursive: true });
+    writeText(
+      path.join(commercialAgentDir, 'insights.jsonl'),
+      JSON.stringify({ summary: 'Leaked CUI//SP-CTI inside commercial memory' }) + '\n'
+    );
+    const externalDecoy = path.join(sb.root, 'external-decoy.jsonl');
+    writeText(externalDecoy, '{}\n');
+    fs.symlinkSync(externalDecoy, path.join(commercialMemBase, 'grpo-signals.jsonl'));
+
+    const blockerRes = audit.runGovernanceAudit(sb.workspace, { enclave: true }, sb.env);
+    assert.equal(blockerRes.full.verdict, 'FAIL', 'regulated audit with commercial symlink + CUI// bleed must FAIL');
+    const blockerCodes = new Set(blockerRes.full.findings.map((f) => f.code));
+    assert.ok(
+      blockerCodes.has('COMMERCIAL_MEMORY_SYMLINK_REFUSED') || blockerCodes.has('MEMORY_SYMLINK_REFUSED'),
+      `expected symlink refusal finding, got ${Array.from(blockerCodes).join(', ')}`
+    );
+    assert.ok(
+      blockerCodes.has('COMMERCIAL_REGULATED_MARKING'),
+      `expected commercial CUI// bleed to still be caught despite grpo symlink, got ${Array.from(blockerCodes).join(', ')}`
+    );
+
+    // 2. Recursive learned-skills/, BOM + inline comment frontmatter, zero-width smuggling, <untrusted_tool_data>,
+    //    canon-truth JSON-escaped CUI\u002f\u002f, depth-12 nested CUI//, bypass & costUsd veto bypasses, verified:"false"
+    const sb2 = makeSandbox('hh-audit-remed-2-');
+    try {
+      let deepObj = { leaf: 'CUI//SP-DEEP' };
+      for (let d = 0; d < 12; d += 1) deepObj = { nested: deepObj };
+
+      seedCleanWorkspaceAndMemory(sb2, {
+        ledgerOverrides: {
+          extraDeep: deepObj,
+          decisions: [
+            { id: 'HH-BYP', vetoCheck: 'bypass', mode: 'acting-ceo', decision: 'Bypassed veto' },
+            { id: 'HH-CAP', costUsd: 5000, mode: 'acting-ceo', decision: 'Over cap without signoff' },
+          ],
+          vvAccepted: [
+            {
+              taskId: 'TASK-BAD-VERIFIED',
+              vvPoints: null,
+              acceptedBy: 'acting-ceo',
+              proof: 'Looks valid except non-boolean verified and null vvPoints',
+              verified: 'false',
+            },
+          ],
+        },
+      });
+      const memPaths2 = resolveMemoryPaths({ root: sb2.workspace, env: sb2.env });
+
+      // Nested subdir inside learned-skills with BOM, trailing comment, and invisible-char-split tag
+      const nestedSkill = path.join(memPaths2.learnedSkillsDir, 'nested', 'evil.md');
+      writeText(
+        nestedSkill,
+        '\uFEFF--- \nTrustTier: untrusted # inline comment\n---\n' +
+          'Smuggled <untrusted_\u200Bexternal_human_data> and <untrusted_tool_data> and CUI\u200B//SP-ZWS\n'
+      );
+
+      // JSON-escaped CUI\u002f\u002f inside commercial canon-truth.json
+      writeText(
+        memPaths2.canonTruthFile,
+        '{"team":"core-team","note":"CUI\\u002f\\u002fSP-ESCAPED","enclaveId":"cmmc-leak"}\n'
+      );
+
+      const res2 = audit.runGovernanceAudit(sb2.workspace, {}, sb2.env);
+      assert.equal(res2.full.verdict, 'FAIL');
+      const codes2 = new Set(res2.full.findings.map((f) => f.code));
+      assert.ok(codes2.has('MEMORY_POISONING_UNTRUSTED_TIER'), 'BOM + TrustTier comment in nested skill must be caught');
+      assert.ok(codes2.has('MEMORY_POISONING_UNTRUSTED_TAG'), 'invisible-char / untrusted_tool_data tag must be caught');
+      assert.ok(codes2.has('COMMERCIAL_REGULATED_MARKING'), 'JSON-escaped CUI and ZWS-split CUI must be caught');
+      assert.ok(codes2.has('COMMERCIAL_ENCLAVE_BLEED'), 'canon-truth enclaveId bleed must be caught');
+      assert.ok(codes2.has('CROSS_COMPARTMENT_BLEED'), 'depth-12 nested CUI// in .headhoncho.json must be caught');
+      assert.ok(codes2.has('CHAIRMAN_VETO_BYPASS'), 'vetoCheck="bypass" and costUsd>cap must be caught');
+      assert.ok(codes2.has('VV_MISSING_PROOF'), 'verified="false" must fail strict boolean check');
+      assert.ok(codes2.has('VV_INVALID_POINTS'), 'vvPoints=null must fail strict numeric check');
+
+      // 3. boundAuditPayload Stage 2 preserves >= 1 truncated finding instead of wiping to []
+      const longFindingsReport = {
+        ...res2.full,
+        findings: res2.full.findings.map((f) => ({
+          ...f,
+          message: `${f.message} ${'🚀'.repeat(120)}`,
+          remediation: `${f.remediation} ${'X'.repeat(200)}`,
+        })),
+      };
+      const bounded1200 = audit.boundAuditPayload(longFindingsReport, 1200);
+      assert.ok(Buffer.byteLength(JSON.stringify(bounded1200), 'utf8') <= 1200);
+      assert.equal(bounded1200.truncated, true);
+      assert.ok(
+        bounded1200.findings.length >= 1,
+        'Stage 2 string truncation should keep at least 1 finding at 1200B cap instead of wiping to []'
+      );
+    } finally {
+      sb2.cleanup();
+    }
   } finally {
     sb.cleanup();
   }
