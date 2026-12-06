@@ -464,4 +464,171 @@ test('engine/arbitrate.js enforces zero raw fs imports and zero network module i
   assert.equal(/require\s*\(\s*['"](?:node:)?(?:http|https|http2|net|tls|dgram|child_process)['"]\s*\)/.test(src), false, 'Must not import network or child_process modules');
   assert.equal(typeof arbitrate.runPreflightAutopilot, 'function');
   assert.equal(typeof arbitrate.runPushbackArbitration, 'function');
+  for (const rel of ['hooks/session-start.js', 'hooks/prompt.js', 'hooks/subagent-start.js', 'hooks/guard.js', 'engine/rollup.js']) {
+    const content = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
+    assert.equal(content.includes('engine/arbitrate'), false, `${rel} must never load engine/arbitrate.js`);
+  }
+});
+
+// ============================================================================
+// 4. Phase 3 FlashMob Checker Remediations (BLOCKER / MAJOR / MINOR)
+// ============================================================================
+
+test('Phase 3 checker remediations: .crew.json regulated compartment precedence, fail-closed stores, isolation env validation, --severity/--action/budget bypasses, and 512 B Stage 2 cap', () => {
+  const sb = makeSandbox('hh-arb-remed-');
+  try {
+    sb.makeIsolatedWorktree();
+    const validIsoEnv = {
+      CREW_PORT_BASE: '43210',
+      CREW_DB_PATH: '/tmp/isolated-remed.db',
+      CREW_TMP_DIR: '/tmp/isolated-remed-tmp',
+    };
+
+    // 1. Regulated .crew.json compartment must NOT be shadowed by default commercial ledger or downgraded by --compartment commercial
+    writeJson(path.join(sb.workspace, '.crew.json'), { compartment: 'finsec' });
+    const regPre = sb.runCli(
+      ['--preflight-autopilot', '--compartment', 'commercial', '--strict', '--cwd', sb.workspace, '--json'],
+      validIsoEnv
+    );
+    assert.equal(regPre.status, 1, 'Regulated .crew.json must block unattended Autopilot even with --compartment commercial');
+    const regPreJson = JSON.parse(regPre.stdout);
+    assert.equal(regPreJson.allowed, false);
+    assert.equal(regPreJson.compartment, 'finsec');
+    assert.equal(regPreJson.regulated, true);
+    assert.ok(regPreJson.blockedRails.includes('regulatedStageAndPropose'));
+
+    // Also verify pushback arbitration cannot be downgraded from regulated .crew.json via --compartment commercial
+    const regArb = arbitrate.runPushbackArbitration('neckbeard vs rainmaker: Promote model', {
+      cwd: sb.workspace,
+      env: sb.env,
+      mode: 'acting-ceo',
+      compartment: 'commercial',
+      action: 'regulated-promote',
+    });
+    assert.equal(regArb.vetoCheck, 'blocked');
+    assert.equal(regArb.outcome, 'escalate-to-chairman');
+
+    // 2. Malformed .crew.json and corrupted peer gate stores must fail closed
+    fs.writeFileSync(path.join(sb.workspace, '.crew.json'), '{not-valid-json', 'utf8');
+    const badCrew = sb.runCli(['--preflight-autopilot', '--strict', '--cwd', sb.workspace, '--json'], validIsoEnv);
+    assert.equal(badCrew.status, 1);
+    const badCrewJson = JSON.parse(badCrew.stdout);
+    assert.equal(badCrewJson.allowed, false);
+    assert.ok(badCrewJson.blockedRails.includes('PolicyIntegrity'));
+
+    // Clean .crew.json, corrupt .edgelord.json -> fail closed with SafeGateNonOverridable
+    writeJson(path.join(sb.workspace, '.crew.json'), { compartment: 'commercial' });
+    fs.writeFileSync(path.join(sb.workspace, '.edgelord.json'), '{corrupted', 'utf8');
+    const badPeer = sb.runCli(['--preflight-autopilot', '--strict', '--cwd', sb.workspace, '--json'], validIsoEnv);
+    assert.equal(badPeer.status, 1);
+    const badPeerJson = JSON.parse(badPeer.stdout);
+    assert.equal(badPeerJson.allowed, false);
+    assert.ok(badPeerJson.failingPeers.some((p) => p.peerId === 'edgelord'));
+    assert.ok(badPeerJson.blockedRails.includes('SafeGateNonOverridable'));
+    fs.unlinkSync(path.join(sb.workspace, '.edgelord.json'));
+
+    // 3. Invalid isolation env values (non-numeric port, root path, null byte) must fail closed
+    const bogusIso = arbitrate.runPreflightAutopilot({
+      cwd: sb.workspace,
+      env: { ...sb.env, CREW_PORT_BASE: 'not-a-port', CREW_DB_PATH: '/', CREW_TMP_DIR: '/\0bad' },
+    });
+    assert.equal(bogusIso.allowed, false);
+    assert.deepEqual(bogusIso.missingIsolationEnv, ['CREW_PORT_BASE', 'CREW_DB_PATH', 'CREW_TMP_DIR']);
+
+    // Env enclave flag CREW_ENCLAVE=1 must block unattended Autopilot
+    const envEnc = arbitrate.runPreflightAutopilot({
+      cwd: sb.workspace,
+      env: { ...sb.env, ...validIsoEnv, CREW_ENCLAVE: '1' },
+    });
+    assert.equal(envEnc.allowed, false);
+    assert.equal(envEnc.regulated, true);
+
+    // 4. Cannot downgrade severity=hard-block via --severity strategic
+    assert.throws(
+      () =>
+        arbitrate.runPushbackArbitration(
+          '[CREW-PUSHBACK id=PB-42 from=edgelord vs=rainmaker severity=hard-block]\nConflict: Authz bypass\n[/CREW-PUSHBACK]',
+          { cwd: sb.workspace, env: sb.env, mode: 'acting-ceo', severity: 'strategic' }
+        ),
+      /Cannot downgrade severity=hard-block/i
+    );
+
+    // 5. Unicode-hyphen action names (`delete\u2010data`, `override\u2010safe\u2010gate`) and comma-formatted budget (`$1,500`) must trigger Chairman Veto
+    const uniDel = arbitrate.runPushbackArbitration('neckbeard vs rainmaker: Clean tables', {
+      cwd: sb.workspace,
+      env: sb.env,
+      mode: 'acting-ceo',
+      action: 'delete\u2010data',
+    });
+    assert.equal(uniDel.vetoCheck, 'blocked');
+    assert.equal(uniDel.outcome, 'escalate-to-chairman');
+
+    const uniSafeGate = arbitrate.runPushbackArbitration(
+      '[CREW-PUSHBACK from=neckbeard vs=rainmaker severity=strategic action=override\u2010safe\u2010gate]\nConflict: ship anyway\n[/CREW-PUSHBACK]',
+      { cwd: sb.workspace, env: sb.env, mode: 'acting-ceo' }
+    );
+    assert.equal(uniSafeGate.vetoCheck, 'blocked');
+    assert.equal(uniSafeGate.outcome, 'escalate-to-chairman');
+
+    const commaBudget = arbitrate.runPushbackArbitration(
+      '[CREW-PUSHBACK from=neckbeard vs=rainmaker severity=strategic budget=$1,500]\nConflict: Provision GPU\n[/CREW-PUSHBACK]',
+      { cwd: sb.workspace, env: sb.env, mode: 'acting-ceo' }
+    );
+    assert.equal(commaBudget.vetoCheck, 'blocked');
+    assert.equal(commaBudget.outcome, 'escalate-to-chairman');
+
+    // 6. Prototype-key peer names and empty --budget-delta fail closed with exit 2
+    assert.throws(
+      () => arbitrate.runPushbackArbitration('constructor vs rainmaker: test', { cwd: sb.workspace, env: sb.env }),
+      /Invalid peer identifier/i
+    );
+    const emptyBudgetCli = sb.runCli(['--preflight-autopilot', '--budget-delta', '', '--json']);
+    assert.equal(emptyBudgetCli.status, 2);
+
+    // 7. Worst-case Stage 2 boundJsonPayload stays strictly <= 512 B for both preflight and arbitrate
+    const bigPre = arbitrate.boundJsonPayload(
+      {
+        action: 'preflight-autopilot',
+        allowed: false,
+        mode: 'chief-of-staff',
+        posture: 'hands-on',
+        compartment: 'commercial',
+        worktreeIsolated: false,
+        missingIsolationEnv: ['CREW_PORT_BASE', 'CREW_DB_PATH', 'CREW_TMP_DIR'],
+        blockedRails: ['WorktreeOnlyAutopilot', 'WorktreeResourceIsolation', 'SafeGateNonOverridable', 'regulatedStageAndPropose'],
+        failingPeers: [
+          { peerId: 'edgelord', reason: 'x'.repeat(100) },
+          { peerId: 'neckbeard', reason: 'y'.repeat(100) },
+          { peerId: 'redline', reason: 'z'.repeat(100) },
+        ],
+        mobilePing: 'A'.repeat(150),
+      },
+      512
+    );
+    assert.ok(utf8Bytes(JSON.stringify(bigPre) + '\n') <= 512);
+    assert.equal(arbitrate.formatTextOutput(bigPre).includes('undefined'), false);
+
+    const bigArb = arbitrate.boundJsonPayload(
+      {
+        action: 'arbitrate',
+        dryRun: true,
+        recorded: false,
+        outcome: 'escalate-to-chairman',
+        binding: false,
+        vetoCheck: 'blocked',
+        decision: {
+          id: 'HH-DECISION-VERY-LONG-IDENTIFIER-999999',
+          mode: 'acting-ceo',
+          vetoCheck: 'blocked',
+          nextOwner: 'chairman-approval-board-escalation-owner',
+        },
+        envelope: '[HEADHONCHO-DECISION] ' + '"quoted" '.repeat(40),
+        mobilePing: 'B'.repeat(150),
+      },
+      512
+    );
+    assert.ok(utf8Bytes(JSON.stringify(bigArb) + '\n') <= 512);
+  } finally {
+    sb.cleanup();
+  }
 });

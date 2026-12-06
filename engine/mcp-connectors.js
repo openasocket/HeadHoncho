@@ -46,8 +46,11 @@ const {
   COMPARTMENTS,
   REGULATED_COMPARTMENTS,
   SENSITIVE_TEXT,
+  localLedgerFile,
   stripInvisibleChars,
   normalizeUnicode,
+  decodeUrlPercent,
+  isPureBase64Line,
   buildInspectionViews,
   findSensitiveMatch,
   sanitizeText,
@@ -131,7 +134,47 @@ const INLINE_ASSIGN_SECRET_REDACT_RE =
   /(\b(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|db[_-]?password|database[_-]?password|password|passwd|secret)\b\s*[:=]\s*["'`]?)([^"'`\s]{8,})(["'`]?)/gi;
 
 const SECRET_KEY_NAME_RE =
-  /(?:^|[_-])(?:token|secret|api[_-]?key|access[_-]?key|private[_-]?key|pass(?:word|wd|phrase)?|auth(?:orization)?|credential|credentials|cookie|bearer|jwt|session[_-]?id|signing[_-]?key|x-api-key)(?:$|[_-])/i;
+  /(?:^|[_-])(?:token|secret|pat|api[_-]?key|access[_-]?key|private[_-]?key|pass(?:word|wd|phrase)?|auth(?:orization)?|credential|credentials|cookie|bearer|jwt|session[_-]?id|signing[_-]?key|x-api-key)(?:$|[_-])/i;
+
+const PEM_PRIVATE_KEY_BLOCK_RE =
+  /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|$)/gi;
+
+const TOOL_LIST_KEYS = Object.freeze([
+  'allowedTools',
+  'tools',
+  'alwaysAllow',
+  'autoApprove',
+  'enabledTools',
+  'permittedTools',
+  'toolAllowlist',
+]);
+
+const SINGLE_CONNECTOR_ROOT_KEYS = Object.freeze([
+  'env',
+  'allowedTools',
+  'tools',
+  'alwaysAllow',
+  'autoApprove',
+  'enabledTools',
+  'permittedTools',
+  'toolAllowlist',
+  'command',
+  'args',
+  'headers',
+  'auth',
+  'credentials',
+  'secrets',
+  'url',
+  'endpoint',
+  'baseUrl',
+  'base_url',
+]);
+
+function isSecretKeyName(keyName) {
+  if (!keyName || typeof keyName !== 'string') return false;
+  const snake = keyName.replace(/([a-z0-9])([A-Z])/g, '$1_$2');
+  return SECRET_KEY_NAME_RE.test(keyName) || SECRET_KEY_NAME_RE.test(snake);
+}
 
 const MUTATING_TOOL_VERBS = new Set([
   'create',
@@ -258,6 +301,24 @@ const ALWAYS_FORBIDDEN_TOOL_TOKENS = new Set([
   'disable',
   'enable',
   'unlock',
+  'deploy',
+  'commit',
+  'apply',
+  'send',
+  'close',
+  'release',
+  'fork',
+  'move',
+  'import',
+  'set',
+  'lock',
+  'add',
+  'tag',
+  'label',
+  'copy',
+  'sync',
+  'comment',
+  'reply',
 ]);
 
 const READONLY_TOOL_PREFIXES = new Set([
@@ -590,21 +651,58 @@ function findConnectorSecret(value) {
   return null;
 }
 
+function redactForMessage(text, maxLen = 180) {
+  let s = String(text || '');
+  CONNECTOR_SECRET_REDACT_RE.lastIndex = 0;
+  s = s.replace(CONNECTOR_SECRET_REDACT_RE, '[redacted-secret]');
+  CONNECTOR_SECRET_REDACT_RE.lastIndex = 0;
+  SENSITIVE_TEXT.lastIndex = 0;
+  s = s.replace(SENSITIVE_TEXT, '[redacted]');
+  SENSITIVE_TEXT.lastIndex = 0;
+  const cleaned = sanitizeText(s, maxLen);
+  if (findConnectorSecret(cleaned) || findSensitiveMatch(cleaned) || findSecret(cleaned, 'full')) {
+    return '[redacted-secret]';
+  }
+  return cleaned;
+}
+
 function normalizeToolSegment(rawTool) {
   const cleaned = normalizeUnicode(String(rawTool || ''))
     .trim()
     .replace(/([a-z0-9])([A-Z])/g, '$1_$2')
     .toLowerCase();
-  const tail = cleaned.split(/[:./]/).pop() || cleaned;
-  return { cleaned, tail };
+  const segments = cleaned.split(/[:.]/);
+  const tail = segments[segments.length - 1] || cleaned;
+  return { cleaned, tail, segments };
 }
 
 function isMutatingToolName(rawTool) {
-  const { cleaned, tail } = normalizeToolSegment(rawTool);
+  const { cleaned, tail, segments } = normalizeToolSegment(rawTool);
   if (!cleaned) return true;
-  if (cleaned === '*' || cleaned.includes('*') || cleaned === 'all' || cleaned === 'any') {
+  if (
+    cleaned === '*' ||
+    cleaned.includes('*') ||
+    cleaned === 'all' ||
+    cleaned === 'any' ||
+    cleaned.includes('/') ||
+    cleaned.includes('\\') ||
+    cleaned.includes('..')
+  ) {
     return true;
   }
+  if (segments.some((seg) => !seg)) return true;
+
+  // Prefix namespace segments must never contain mutating verbs.
+  for (let s = 0; s < segments.length - 1; s += 1) {
+    const prefixTokens = segments[s].split(/[_-]+/).filter(Boolean);
+    if (prefixTokens.length === 0) return true;
+    for (const tok of prefixTokens) {
+      if (MUTATING_TOOL_VERBS.has(tok) || ALWAYS_FORBIDDEN_TOOL_TOKENS.has(tok)) {
+        return true;
+      }
+    }
+  }
+
   const tokens = tail.split(/[_-]+/).filter(Boolean);
   if (tokens.length === 0) return true;
   if (MUTATING_TOOL_VERBS.has(tokens[0])) {
@@ -693,11 +791,13 @@ function resolveEnclaveStatus(options = {}) {
 
   if (typeof opts.cwd === 'string' && opts.cwd.trim()) {
     const absCwd = path.resolve(opts.cwd.trim());
-    for (const [fileName, label] of [
-      [HEADHONCHO_FILE, HEADHONCHO_FILE],
-      [CREW_POLICY_FILE, CREW_POLICY_FILE],
+    const localPath = localLedgerFile(absCwd, env);
+    for (const [storePath, label] of [
+      [localPath, 'local headhoncho ledger'],
+      [path.join(absCwd, HEADHONCHO_FILE), HEADHONCHO_FILE],
+      [path.join(absCwd, CREW_POLICY_FILE), CREW_POLICY_FILE],
     ]) {
-      const res = readJsonStoreFailClosed(path.join(absCwd, fileName), label);
+      const res = readJsonStoreFailClosed(storePath, label);
       if (res.error) {
         reasons.push(`Fail-closed: unreadable or unsafe ${label}`);
         continue;
@@ -745,8 +845,8 @@ function validateSingleConnectorConfig(config, options = {}, pathPrefix = '') {
   const addViolation = (code, field, message) => {
     violations.push({
       code,
-      field: field ? sanitizeText(field, 96) : '(root)',
-      message: sanitizeText(message, 180),
+      field: field ? redactForMessage(field, 96) : '(root)',
+      message: redactForMessage(message, 180),
     });
   };
 
@@ -769,10 +869,11 @@ function validateSingleConnectorConfig(config, options = {}, pathPrefix = '') {
       if (Object.prototype.hasOwnProperty.call(MCP_CONNECTOR_RECIPES, normId)) {
         recipe = MCP_CONNECTOR_RECIPES[normId];
       } else {
+        connectorId = redactForMessage(normId, 48);
         addViolation(
           'UNKNOWN_CONNECTOR_RECIPE',
           `${prefix}id`,
-          `Unknown MCP connector recipe "${sanitizeText(normId, 48)}"; allowed: ${RECIPE_IDS.join(', ')}`
+          `Unknown MCP connector recipe "${redactForMessage(normId, 48)}"; allowed: ${RECIPE_IDS.join(', ')}`
         );
       }
     }
@@ -819,12 +920,14 @@ function validateSingleConnectorConfig(config, options = {}, pathPrefix = '') {
     }
   }
 
-  // Validate command/args for shell wrappers or curl|sh execution
+  // Validate command/args for shell wrappers, curl|sh, or literal credential flags
   if (config.command !== undefined) {
     if (typeof config.command !== 'string' || !config.command.trim()) {
       addViolation('INVALID_COMMAND', `${prefix}command`, 'command must be a non-empty string');
     } else {
-      const baseCmd = path.basename(config.command.trim()).toLowerCase();
+      const baseCmd = (config.command.trim().split(/[\\/]/).pop() || '')
+        .replace(/[. ]+$/, '')
+        .toLowerCase();
       if (UNSAFE_SHELL_BINARIES.has(baseCmd) || /[|;&`$<>]/.test(config.command)) {
         addViolation(
           'UNSAFE_COMMAND_FORBIDDEN',
@@ -839,10 +942,11 @@ function validateSingleConnectorConfig(config, options = {}, pathPrefix = '') {
     if (!Array.isArray(config.args)) {
       addViolation('INVALID_ARGS', `${prefix}args`, 'args must be an array of strings');
     } else {
-      config.args.forEach((arg, idx) => {
+      for (let idx = 0; idx < config.args.length; idx += 1) {
+        const arg = config.args[idx];
         if (typeof arg !== 'string') {
           addViolation('INVALID_ARGS', `${prefix}args[${idx}]`, 'Each arg must be a string');
-          return;
+          continue;
         }
         if (/\b(?:curl|wget)\b[^|;\n]*\|\s*(?:sudo\s+)?(?:ba|z|da|k|a)?sh\b/i.test(arg)) {
           addViolation(
@@ -851,11 +955,35 @@ function validateSingleConnectorConfig(config, options = {}, pathPrefix = '') {
             'Remote pipe-to-shell execution is forbidden in MCP connector args'
           );
         }
-      });
+        // Reject `--token=<literal>` / `-p=<literal>` and `["--password", "<literal>"]`
+        const eqMatch = /^--?([A-Za-z][A-Za-z0-9_-]{1,63})=(.*)$/.exec(arg);
+        if (eqMatch && isSecretKeyName(eqMatch[1])) {
+          const val = eqMatch[2];
+          if (!ENV_VAR_REF_RE.test(val) && !AUTH_HEADER_REF_RE.test(val)) {
+            addViolation(
+              'EMBEDDED_SECRET_LITERAL',
+              `${prefix}args[${idx}]`,
+              `INV-16 violation: secret-bearing CLI flag "--${redactForMessage(eqMatch[1], 32)}" must use \${ENV_VAR} reference only`
+            );
+          }
+        } else {
+          const flagMatch = /^--?([A-Za-z][A-Za-z0-9_-]{1,63})$/.exec(arg);
+          if (flagMatch && isSecretKeyName(flagMatch[1]) && idx + 1 < config.args.length) {
+            const nextVal = config.args[idx + 1];
+            if (typeof nextVal === 'string' && !ENV_VAR_REF_RE.test(nextVal) && !AUTH_HEADER_REF_RE.test(nextVal)) {
+              addViolation(
+                'EMBEDDED_SECRET_LITERAL',
+                `${prefix}args[${idx + 1}]`,
+                `INV-16 violation: value for CLI flag "--${redactForMessage(flagMatch[1], 32)}" must use \${ENV_VAR} reference only`
+              );
+            }
+          }
+        }
+      }
     }
   }
 
-  // Validate URL / endpoint fields (no cleartext http://, file://, or embedded user:pass@)
+  // Validate URL / endpoint fields (no cleartext http://, file://, embedded user:pass@, or secret query/fragment params)
   for (const urlField of ['url', 'endpoint', 'baseUrl', 'base_url']) {
     if (config[urlField] !== undefined) {
       const val = config[urlField];
@@ -868,12 +996,32 @@ function validateSingleConnectorConfig(config, options = {}, pathPrefix = '') {
             `${prefix}${urlField}`,
             'Endpoint URL must not embed credentials; use ${ENV_VAR} references'
           );
-        } else if (!/^https:\/\/[A-Za-z0-9.-]+(?:\/[^\s]*)?$/.test(val)) {
+        } else if (!/^https:\/\/[A-Za-z0-9.-]+(?::\d{1,5})?(?:\/[^\s]*)?$/.test(val)) {
           addViolation(
             'ENV_VAR_REF_REQUIRED',
             `${prefix}${urlField}`,
             `${urlField} must be an \${ENV_VAR} reference or credential-free https:// URL`
           );
+        } else {
+          // Inspect query & fragment params for secret-bearing keys (e.g. ?token=..., #api_key=...)
+          const qIdx = val.search(/[?#]/);
+          if (qIdx >= 0) {
+            const tail = val.slice(qIdx + 1);
+            for (const pair of tail.split(/[&#?]/)) {
+              const eq = pair.indexOf('=');
+              if (eq <= 0) continue;
+              const paramKey = decodeUrlPercent(pair.slice(0, eq).trim());
+              const paramVal = pair.slice(eq + 1).trim();
+              if (isSecretKeyName(paramKey) && !ENV_VAR_REF_RE.test(paramVal)) {
+                addViolation(
+                  'EMBEDDED_SECRET_LITERAL',
+                  `${prefix}${urlField}`,
+                  `INV-16 violation: secret-bearing URL parameter "${redactForMessage(paramKey, 32)}" must not embed literal credentials`
+                );
+                break;
+              }
+            }
+          }
         }
       }
     }
@@ -949,7 +1097,7 @@ function validateSingleConnectorConfig(config, options = {}, pathPrefix = '') {
       const fieldPath = `${prefix}${containerKey}.${key}`;
       const val = container[key];
       const isAuthField =
-        containerKey !== 'headers' || SECRET_KEY_NAME_RE.test(key) || /^authorization$/i.test(key);
+        containerKey !== 'headers' || isSecretKeyName(key) || /^authorization$/i.test(key);
       if (typeof val === 'string') {
         const secretHit = findConnectorSecret(val);
         if (secretHit) {
@@ -997,13 +1145,17 @@ function validateSingleConnectorConfig(config, options = {}, pathPrefix = '') {
     }
   }
 
-  // Validate read-only tool allowlist (`allowedTools` and/or `tools`)
-  for (const toolListKey of ['allowedTools', 'tools']) {
+  // Validate read-only tool allowlist (`allowedTools`, `tools`, and client alias keys)
+  let hasExplicitToolList = false;
+  for (const toolListKey of TOOL_LIST_KEYS) {
     if (config[toolListKey] === undefined) continue;
     const list = config[toolListKey];
     if (!Array.isArray(list)) {
       addViolation('INVALID_TOOL_LIST', `${prefix}${toolListKey}`, `${toolListKey} must be an array of tool names`);
       continue;
+    }
+    if ((toolListKey === 'allowedTools' || toolListKey === 'tools') && list.length > 0) {
+      hasExplicitToolList = true;
     }
     const recipeAllowSet = recipe ? new Set(recipe.allowedTools.map((t) => t.toLowerCase())) : null;
     list.forEach((toolName, idx) => {
@@ -1025,26 +1177,36 @@ function validateSingleConnectorConfig(config, options = {}, pathPrefix = '') {
         addViolation(
           'MUTATING_TOOL_FORBIDDEN',
           fieldPath,
-          `Mutating tool "${sanitizeText(toolName, 64)}" is forbidden on read-only MCP connectors`
+          `Mutating tool "${redactForMessage(toolName, 64)}" is forbidden on read-only MCP connectors`
         );
         return;
       }
       if (recipeAllowSet) {
-        if (!recipeAllowSet.has(cleaned) && !recipeAllowSet.has(tail)) {
+        const singleSafeNamespaceMatch =
+          /^[a-z0-9_-]+:[a-z0-9_-]+$/.test(cleaned) && recipeAllowSet.has(tail);
+        if (!recipeAllowSet.has(cleaned) && !singleSafeNamespaceMatch) {
           addViolation(
             'TOOL_NOT_IN_ALLOWLIST',
             fieldPath,
-            `Tool "${sanitizeText(toolName, 64)}" is outside "${recipe.id}" read-only allowlist`
+            `Tool "${redactForMessage(toolName, 64)}" is outside "${recipe.id}" read-only allowlist`
           );
         }
       } else if (!hasReadOnlyToolPrefix(toolName)) {
         addViolation(
           'TOOL_NOT_IN_ALLOWLIST',
           fieldPath,
-          `Tool "${sanitizeText(toolName, 64)}" does not match an explicit read-only tool verb`
+          `Tool "${redactForMessage(toolName, 64)}" does not match an explicit read-only tool verb`
         );
       }
     });
+  }
+
+  if (!hasExplicitToolList) {
+    addViolation(
+      'MISSING_TOOL_ALLOWLIST',
+      `${prefix}allowedTools`,
+      'Read-only MCP connector configs must declare a non-empty allowedTools (or tools) array'
+    );
   }
 
   // Deep recursive INV-16 scan across ALL config values (catches secrets anywhere in object)
@@ -1076,7 +1238,7 @@ function validateSingleConnectorConfig(config, options = {}, pathPrefix = '') {
       }
       if (
         keyName &&
-        SECRET_KEY_NAME_RE.test(keyName) &&
+        isSecretKeyName(keyName) &&
         !ENV_VAR_REF_RE.test(node) &&
         !AUTH_HEADER_REF_RE.test(node) &&
         !recordedEnvRefFields.has(fieldPath)
@@ -1085,19 +1247,19 @@ function validateSingleConnectorConfig(config, options = {}, pathPrefix = '') {
         addViolation(
           'ENV_VAR_REF_REQUIRED',
           fieldPath,
-          `INV-16 violation: secret-bearing field "${sanitizeText(keyName, 48)}" must use \${ENV_VAR} reference only`
+          `INV-16 violation: secret-bearing field "${redactForMessage(keyName, 48)}" must use \${ENV_VAR} reference only`
         );
       }
       return;
     }
 
     if (node === null || typeof node !== 'object') {
-      if (keyName && SECRET_KEY_NAME_RE.test(keyName) && !recordedEnvRefFields.has(fieldPath)) {
+      if (keyName && isSecretKeyName(keyName) && !recordedEnvRefFields.has(fieldPath)) {
         recordedEnvRefFields.add(fieldPath);
         addViolation(
           'ENV_VAR_REF_REQUIRED',
           fieldPath,
-          `INV-16 violation: secret-bearing field "${sanitizeText(keyName, 48)}" must be an \${ENV_VAR} string reference`
+          `INV-16 violation: secret-bearing field "${redactForMessage(keyName, 48)}" must be an \${ENV_VAR} string reference`
         );
       }
       return;
@@ -1122,6 +1284,14 @@ function validateSingleConnectorConfig(config, options = {}, pathPrefix = '') {
         continue;
       }
       const nextPath = fieldPath ? `${fieldPath}.${k}` : k;
+      const keySecretHit = findConnectorSecret(k);
+      if (keySecretHit) {
+        addViolation(
+          'EMBEDDED_SECRET_LITERAL',
+          fieldPath || '(root)',
+          `INV-16 violation: ${keySecretHit} (found in object key)`
+        );
+      }
       scanValue(node[k], nextPath, k, depth + 1);
     }
   }
@@ -1165,37 +1335,173 @@ function validateConnectorConfig(config, options = {}) {
       field: '(root)',
       message: 'Connector config must be a plain JSON object',
     });
-  } else if (isPlainObject(config.mcpServers) && !config.env && !config.allowedTools && !config.tools) {
-    const serverNames = Object.keys(config.mcpServers);
-    if (serverNames.length === 0) {
+  } else if (Object.prototype.hasOwnProperty.call(config, 'mcpServers')) {
+    if (!isPlainObject(config.mcpServers)) {
       violations.push({
-        code: 'EMPTY_MCP_SERVERS',
+        code: 'INVALID_CONFIG',
         field: 'mcpServers',
-        message: 'mcpServers map must contain at least one connector entry',
+        message: 'mcpServers must be a plain JSON object mapping server names to connector configs',
       });
     } else {
-      connector = serverNames.join(',');
-      for (const name of serverNames) {
-        if (FORBIDDEN_OBJECT_KEYS.has(name)) {
-          violations.push({
-            code: 'FORBIDDEN_KEY',
-            field: `mcpServers.${name}`,
-            message: 'Prototype-polluting key is forbidden',
-          });
-          continue;
+      const serverNames = Object.keys(config.mcpServers);
+      if (serverNames.length === 0) {
+        violations.push({
+          code: 'EMPTY_MCP_SERVERS',
+          field: 'mcpServers',
+          message: 'mcpServers map must contain at least one connector entry',
+        });
+      } else {
+        connector = serverNames.map((n) => redactForMessage(n, 48)).join(',');
+        for (const name of serverNames) {
+          if (FORBIDDEN_OBJECT_KEYS.has(name)) {
+            violations.push({
+              code: 'FORBIDDEN_KEY',
+              field: `mcpServers.${name}`,
+              message: 'Prototype-polluting key is forbidden',
+            });
+            continue;
+          }
+          const keySecret = findConnectorSecret(name);
+          if (keySecret) {
+            violations.push({
+              code: 'EMBEDDED_SECRET_LITERAL',
+              field: 'mcpServers',
+              message: `INV-16 violation: ${keySecret} (found in mcpServers key)`,
+            });
+          }
+          const entry = config.mcpServers[name];
+          const inferredRecipe = Object.prototype.hasOwnProperty.call(MCP_CONNECTOR_RECIPES, name)
+            ? name
+            : undefined;
+          const res = validateSingleConnectorConfig(
+            entry,
+            { ...opts, recipeId: opts.recipeId || inferredRecipe },
+            `mcpServers.${redactForMessage(name, 48)}`
+          );
+          violations.push(...res.violations);
+          warnings.push(...res.warnings);
         }
-        const entry = config.mcpServers[name];
-        const inferredRecipe = Object.prototype.hasOwnProperty.call(MCP_CONNECTOR_RECIPES, name)
-          ? name
-          : undefined;
-        const res = validateSingleConnectorConfig(
-          entry,
-          { ...opts, recipeId: opts.recipeId || inferredRecipe },
-          `mcpServers.${name}`
-        );
-        violations.push(...res.violations);
-        warnings.push(...res.warnings);
       }
+    }
+
+    // Reject mixed root single-connector fields alongside `mcpServers` and scan ALL sibling root keys
+    if (config.enclaveAllowed === true) {
+      violations.push({
+        code: 'ENCLAVE_POLICY_VIOLATION',
+        field: 'enclaveAllowed',
+        message: 'External MCP connectors must keep enclaveAllowed: false',
+      });
+    }
+    if (config.accessMode !== undefined) {
+      const mode = String(config.accessMode || '').trim().toLowerCase();
+      if (mode !== 'read-only' && mode !== 'readonly') {
+        violations.push({
+          code: 'NON_READONLY_ACCESS_MODE',
+          field: 'accessMode',
+          message: 'External MCP connectors must enforce accessMode "read-only"',
+        });
+      }
+    }
+    for (const rootKey of SINGLE_CONNECTOR_ROOT_KEYS) {
+      if (Object.prototype.hasOwnProperty.call(config, rootKey)) {
+        violations.push({
+          code: 'MIXED_CONNECTOR_SCHEMA',
+          field: rootKey,
+          message: `Root field "${rootKey}" cannot be combined with mcpServers map`,
+        });
+      }
+    }
+    const siblingRoot = {};
+    for (const k of Object.keys(config)) {
+      if (k === 'mcpServers') continue;
+      if (FORBIDDEN_OBJECT_KEYS.has(k)) {
+        violations.push({
+          code: 'FORBIDDEN_KEY',
+          field: k,
+          message: 'Prototype-polluting key is forbidden',
+        });
+        continue;
+      }
+      siblingRoot[k] = config[k];
+    }
+    if (Object.keys(siblingRoot).length > 0) {
+      // Scan sibling root keys recursively for INV-16 secrets, secret-bearing fields, and prototype keys
+      const seenSiblings = new Set();
+      let siblingNodes = 0;
+      const scanSibling = (node, fp, kName, depth) => {
+        if (depth > MAX_TRAVERSE_DEPTH || siblingNodes >= MAX_TRAVERSE_NODES) {
+          violations.push({
+            code: 'CONFIG_COMPLEXITY_LIMIT',
+            field: redactForMessage(fp || '(root)', 96),
+            message: 'Connector config exceeds maximum nesting depth or node count',
+          });
+          return;
+        }
+        siblingNodes += 1;
+        if (typeof node === 'string') {
+          const hit = findConnectorSecret(node);
+          if (hit) {
+            violations.push({
+              code: 'EMBEDDED_SECRET_LITERAL',
+              field: redactForMessage(fp, 96),
+              message: `INV-16 violation: ${redactForMessage(hit, 140)}`,
+            });
+          }
+          if (kName && isSecretKeyName(kName) && !ENV_VAR_REF_RE.test(node) && !AUTH_HEADER_REF_RE.test(node)) {
+            violations.push({
+              code: 'ENV_VAR_REF_REQUIRED',
+              field: redactForMessage(fp, 96),
+              message: `INV-16 violation: secret-bearing field "${redactForMessage(kName, 48)}" must use \${ENV_VAR} reference only`,
+            });
+          }
+          return;
+        }
+        if (node === null || typeof node !== 'object') {
+          if (kName && isSecretKeyName(kName)) {
+            violations.push({
+              code: 'ENV_VAR_REF_REQUIRED',
+              field: redactForMessage(fp, 96),
+              message: `INV-16 violation: secret-bearing field "${redactForMessage(kName, 48)}" must be an \${ENV_VAR} string reference`,
+            });
+          }
+          return;
+        }
+        if (seenSiblings.has(node)) {
+          violations.push({
+            code: 'CIRCULAR_CONFIG',
+            field: redactForMessage(fp || '(root)', 96),
+            message: 'Circular reference in connector config',
+          });
+          return;
+        }
+        seenSiblings.add(node);
+        if (Array.isArray(node)) {
+          for (let i = 0; i < node.length; i += 1) {
+            scanSibling(node[i], `${fp}[${i}]`, null, depth + 1);
+          }
+          return;
+        }
+        for (const key of Object.keys(node)) {
+          if (FORBIDDEN_OBJECT_KEYS.has(key)) {
+            violations.push({
+              code: 'FORBIDDEN_KEY',
+              field: redactForMessage(fp ? `${fp}.${key}` : key, 96),
+              message: 'Prototype-polluting key is forbidden',
+            });
+            continue;
+          }
+          const kHit = findConnectorSecret(key);
+          if (kHit) {
+            violations.push({
+              code: 'EMBEDDED_SECRET_LITERAL',
+              field: redactForMessage(fp || '(root)', 96),
+              message: `INV-16 violation: ${redactForMessage(kHit, 140)} (found in object key)`,
+            });
+          }
+          scanSibling(node[key], fp ? `${fp}.${key}` : key, key, depth + 1);
+        }
+      };
+      scanSibling(siblingRoot, '', null, 0);
     }
   } else {
     const res = validateSingleConnectorConfig(config, opts, '');
@@ -1232,7 +1538,7 @@ function redactPayloadLine(line) {
 
   INLINE_ASSIGN_SECRET_REDACT_RE.lastIndex = 0;
   current = current.replace(INLINE_ASSIGN_SECRET_REDACT_RE, (full, prefix, val, suffix) => {
-    if (ENV_VAR_REF_RE.test(val) || /\[redacted/i.test(val)) return full;
+    if (ENV_VAR_REF_RE.test(val) || /^\[redacted[^\]]*\]$/i.test(val)) return full;
     redactedCount += 1;
     return `${prefix}[redacted-secret]${suffix}`;
   });
@@ -1341,18 +1647,23 @@ function fenceExternalMcpPayload(source, rawPayload, options = {}) {
   const originalBytes = utf8Bytes(rawStr);
   let truncated = false;
   if (rawStr.length > MAX_RAW_PAYLOAD_CHARS) {
-    rawStr = rawStr.slice(0, MAX_RAW_PAYLOAD_CHARS);
+    let sliceEnd = MAX_RAW_PAYLOAD_CHARS;
+    const lastCode = rawStr.charCodeAt(sliceEnd - 1);
+    if (lastCode >= 0xd800 && lastCode <= 0xdbff) {
+      sliceEnd -= 1;
+    }
+    rawStr = rawStr.slice(0, sliceEnd);
     truncated = true;
   }
 
-  // 1. Strip ANSI escapes, invisible/bidi control chars, and normalize line endings
+  // 1. Strip ANSI escapes, normalize line endings, fold NFKC/invisible/lookalike chars, and strip bidi/C0/C1 controls
   ANSI_ESCAPE_RE.lastIndex = 0;
   let cleaned = rawStr
     .replace(ANSI_ESCAPE_RE, '')
     .replace(/\r\n?/g, '\n');
   ANSI_ESCAPE_RE.lastIndex = 0;
 
-  cleaned = stripInvisibleChars(cleaned);
+  cleaned = normalizeUnicode(cleaned);
   CONTROL_AND_BIDI_RE.lastIndex = 0;
   cleaned = cleaned.replace(CONTROL_AND_BIDI_RE, '');
   CONTROL_AND_BIDI_RE.lastIndex = 0;
@@ -1362,9 +1673,44 @@ function fenceExternalMcpPayload(source, rawPayload, options = {}) {
   let neutralizedTags = pass1.neutralizedTags;
   let neutralizedWireTags = pass1.neutralizedWireTags;
 
-  // 3. Redact sensitive secrets line-by-line (hooks/ledger.js + hooks/guard.js + provider rules)
+  // 3. Redact multi-line PEM private keys and multi-line Base64-obfuscated secrets before line splitting
   let redactedSecrets = 0;
-  const lines = pass1.text.split('\n');
+  PEM_PRIVATE_KEY_BLOCK_RE.lastIndex = 0;
+  let preRedacted = pass1.text.replace(PEM_PRIVATE_KEY_BLOCK_RE, () => {
+    redactedSecrets += 1;
+    return '[redacted-private-key]';
+  });
+  PEM_PRIVATE_KEY_BLOCK_RE.lastIndex = 0;
+
+  const rawLines = preRedacted.split('\n');
+  const lines = [];
+  for (let i = 0; i < rawLines.length; ) {
+    if (isPureBase64Line(rawLines[i])) {
+      let j = i;
+      let joined = '';
+      while (j < rawLines.length && isPureBase64Line(rawLines[j]) && joined.length < 16384) {
+        joined += rawLines[j].trim();
+        j += 1;
+      }
+      if (
+        j - i >= 2 &&
+        joined.length >= 12 &&
+        (findSensitiveMatch(joined) || findSecret(joined, 'full') || findConnectorSecret(joined))
+      ) {
+        redactedSecrets += 1;
+        lines.push('[redacted-secret]');
+        i = j;
+        continue;
+      }
+      for (let k = i; k < j; k += 1) lines.push(rawLines[k]);
+      i = j;
+      continue;
+    }
+    lines.push(rawLines[i]);
+    i += 1;
+  }
+
+  // 4. Redact sensitive secrets line-by-line (hooks/ledger.js + hooks/guard.js + provider rules)
   const safeLines = [];
   for (const line of lines) {
     const res = redactPayloadLine(line);
@@ -1444,12 +1790,13 @@ function checkConnectorEnv(options = {}) {
   const connectors = [];
 
   for (const id of targetIds) {
-    const recipe = MCP_CONNECTOR_RECIPES[id];
-    if (!recipe) {
-      const err = new Error(`Unknown MCP connector recipe: ${sanitizeText(String(id), 48)}`);
+    const normId = String(id || '').trim().toLowerCase();
+    if (!Object.prototype.hasOwnProperty.call(MCP_CONNECTOR_RECIPES, normId)) {
+      const err = new Error(`Unknown MCP connector recipe: ${redactForMessage(normId, 48)}`);
       err.code = 'UNKNOWN_RECIPE';
       throw err;
     }
+    const recipe = MCP_CONNECTOR_RECIPES[normId];
 
     const isPresent = (varName) =>
       Object.prototype.hasOwnProperty.call(env, varName) &&
@@ -1518,7 +1865,7 @@ function getConnectorRecipe(recipeId, options = {}) {
   const normId = String(recipeId || '').trim().toLowerCase();
   if (!Object.prototype.hasOwnProperty.call(MCP_CONNECTOR_RECIPES, normId)) {
     const err = new Error(
-      `Unknown MCP connector recipe "${sanitizeText(normId, 48)}". Valid recipes: ${RECIPE_IDS.join(', ')}`
+      `Unknown MCP connector recipe "${redactForMessage(normId, 48)}". Valid recipes: ${RECIPE_IDS.join(', ')}`
     );
     err.code = 'UNKNOWN_RECIPE';
     throw err;
@@ -1542,7 +1889,7 @@ function validateConnectorFile(filePath, options = {}) {
   let parsed;
   try {
     parsed = JSON.parse(raw);
-  } catch (err) {
+  } catch {
     const enclaveStatus = resolveEnclaveStatus(options);
     return {
       schemaVersion: SCHEMA_VERSION,
@@ -1558,7 +1905,7 @@ function validateConnectorFile(filePath, options = {}) {
         {
           code: 'INVALID_JSON',
           field: '(root)',
-          message: `Invalid connector JSON: ${sanitizeText(err && err.message ? err.message : 'parse error', 140)}`,
+          message: 'Invalid connector JSON syntax',
         },
       ],
       warnings: [],
@@ -1649,6 +1996,7 @@ function boundJsonPayload(payload, maxBytes = MAX_STDOUT_BYTES) {
   const minimal = {
     schemaVersion: SCHEMA_VERSION,
     action: candidate.action || 'summary',
+    compartment: candidate.compartment || 'commercial',
     enclaveActive: Boolean(candidate.enclaveActive || candidate.enclaveBlocked),
     valid: typeof candidate.valid === 'boolean' ? candidate.valid : undefined,
     violationCount: typeof candidate.violationCount === 'number' ? candidate.violationCount : undefined,
@@ -1659,10 +2007,13 @@ function boundJsonPayload(payload, maxBytes = MAX_STDOUT_BYTES) {
 }
 
 function formatTextOutput(result) {
+  const comp = result.compartment || 'unknown';
   if (result.action === 'list') {
+    const defaultCap = result.defaultMaxPayloadBytes || DEFAULT_FENCE_MAX_BYTES;
+    const hardCap = result.hardMaxPayloadBytes || HARD_FENCE_MAX_BYTES;
     const lines = [
-      `HeadHoncho Read-Only MCP Connectors (${result.count}) | compartment=${result.compartment} | enclave=${result.enclaveActive ? 'BLOCKED' : 'off'}`,
-      `Payload fence: <untrusted_external_human_data> (default <= ${result.defaultMaxPayloadBytes}B, hard cap <= ${result.hardMaxPayloadBytes}B)`,
+      `HeadHoncho Read-Only MCP Connectors (${result.count ?? 0}) | compartment=${comp} | enclave=${result.enclaveActive ? 'BLOCKED' : 'off'}`,
+      `Payload fence: <untrusted_external_human_data> (default <= ${defaultCap}B, hard cap <= ${hardCap}B)`,
       '',
     ];
     for (const r of result.recipes || []) {
@@ -1670,6 +2021,7 @@ function formatTextOutput(result) {
         `- ${r.id} [${r.accessMode}, enclaveAllowed=${r.enclaveAllowed}]: ${r.purpose} | env: ${(r.requiredEnvVars || []).join(', ')} (${r.allowedToolCount} read-only tools)`
       );
     }
+    if (result.truncated) lines.push('...[truncated]');
     return lines.join('\n') + '\n';
   }
 
@@ -1687,7 +2039,7 @@ function formatTextOutput(result) {
 
   if (result.action === 'check-env') {
     const lines = [
-      `HeadHoncho MCP Env Check | compartment=${result.compartment} | enclave=${result.enclaveActive ? 'BLOCKED' : 'off'}`,
+      `HeadHoncho MCP Env Check | compartment=${comp} | enclave=${result.enclaveActive ? 'BLOCKED' : 'off'}`,
     ];
     for (const c of result.connectors || []) {
       const vars = [
@@ -1698,12 +2050,13 @@ function formatTextOutput(result) {
         .join(', ');
       lines.push(`- ${c.id}: ready=${c.ready} | blockedByEnclave=${c.blockedByEnclave} | ${vars}`);
     }
+    if (result.truncated) lines.push('...[truncated]');
     return lines.join('\n') + '\n';
   }
 
   if (result.action === 'validate') {
     const lines = [
-      `HeadHoncho MCP Config Validation: ${result.valid ? 'VALID' : 'INVALID'} | connector=${result.connector || 'unspecified'} | enclaveBlocked=${result.enclaveBlocked}`,
+      `HeadHoncho MCP Config Validation: ${result.valid ? 'VALID' : 'INVALID'} | connector=${result.connector || 'unspecified'} | enclaveBlocked=${Boolean(result.enclaveBlocked || result.enclaveActive)}`,
     ];
     for (const v of result.violations || []) {
       lines.push(`  [FAIL] ${v.code} (${v.field}): ${v.message}`);
@@ -1711,6 +2064,7 @@ function formatTextOutput(result) {
     for (const w of result.warnings || []) {
       lines.push(`  [WARN] ${w}`);
     }
+    if (result.truncated) lines.push('  ...[truncated]');
     return lines.join('\n') + '\n';
   }
 
@@ -1899,7 +2253,12 @@ function main(argv = process.argv.slice(2)) {
     if (opts.asJson) {
       process.stdout.write(JSON.stringify(bounded) + '\n');
     } else {
-      process.stdout.write(formatTextOutput(bounded));
+      const rawTextOut = formatTextOutput(bounded);
+      const cappedText =
+        utf8Bytes(rawTextOut) <= opts.maxBytes
+          ? rawTextOut
+          : truncateUtf8Safe(rawTextOut, Math.max(0, opts.maxBytes - 1)) + '\n';
+      process.stdout.write(cappedText);
     }
 
     if (opts.action === 'validate' && !result.valid) {
@@ -1907,7 +2266,7 @@ function main(argv = process.argv.slice(2)) {
     }
   } catch (err) {
     const code = (err && err.code) || 'MCP_CONNECTOR_ERROR';
-    const cleanMsg = sanitizeText(err && err.message ? err.message : 'MCP connector command failed', 200);
+    const cleanMsg = redactForMessage(err && err.message ? err.message : 'MCP connector command failed', 200);
     if (opts.asJson) {
       process.stdout.write(JSON.stringify({ error: cleanMsg, code }) + '\n');
     } else {

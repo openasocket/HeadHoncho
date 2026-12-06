@@ -195,10 +195,13 @@ function invalidArgsError(message) {
   return err;
 }
 
+const FORBIDDEN_ENV_KEYS = new Set(['__proto__', 'constructor', 'prototype']);
+
 function scrubChildEnv(env = process.env) {
   const clean = {};
   for (const [k, v] of Object.entries(env || {})) {
     if (v === undefined) continue;
+    if (FORBIDDEN_ENV_KEYS.has(k)) continue;
     if (!SCRUBBED_ENV_KEYS.has(k.toUpperCase())) {
       clean[k] = v;
     }
@@ -281,8 +284,10 @@ function detectPackageManagers(env = process.env, options = {}) {
 }
 
 function detectToolBinary(toolId, env = process.env, options = {}) {
+  if (typeof toolId !== 'string' || !Object.prototype.hasOwnProperty.call(HEADHONCHO_TOOLS, toolId)) {
+    return null;
+  }
   const spec = HEADHONCHO_TOOLS[toolId];
-  if (!spec) return null;
   for (const bin of spec.binaries) {
     const found = findExecutable(bin, env, options);
     if (found) return found;
@@ -302,6 +307,18 @@ function normalizePlatform(rawPlatform) {
 
 function selectTargetTools({ tools = [], categories = [] } = {}) {
   const allIds = Object.keys(HEADHONCHO_TOOLS);
+
+  // Always validate EVERY provided category and tool ID fail-closed before any short-circuit.
+  const wantedCats = new Set();
+  for (const cat of categories) {
+    if (!VALID_CATEGORIES.has(cat)) {
+      throw invalidArgsError(
+        `Unknown category "${sanitizeText(cat, 32)}". Valid categories: json, ledger, vcs, all`
+      );
+    }
+    wantedCats.add(cat);
+  }
+
   if (tools.length > 0) {
     const unknown = tools.filter((id) => !Object.prototype.hasOwnProperty.call(HEADHONCHO_TOOLS, id));
     if (unknown.length > 0) {
@@ -311,17 +328,8 @@ function selectTargetTools({ tools = [], categories = [] } = {}) {
     }
     return [...new Set(tools)];
   }
-  if (categories.length === 0 || categories.includes('all')) {
+  if (categories.length === 0 || wantedCats.has('all')) {
     return allIds;
-  }
-  const wantedCats = new Set();
-  for (const cat of categories) {
-    if (!VALID_CATEGORIES.has(cat)) {
-      throw invalidArgsError(
-        `Unknown category "${sanitizeText(cat, 32)}". Valid categories: json, ledger, vcs, all`
-      );
-    }
-    wantedCats.add(cat);
   }
   return allIds.filter((id) => wantedCats.has(HEADHONCHO_TOOLS[id].category));
 }
@@ -333,8 +341,10 @@ function resolveInstallCommand(toolId, {
   isRoot = (typeof process.getuid === 'function' ? process.getuid() === 0 : false),
 } = {}) {
   const plat = normalizePlatform(platform);
+  if (typeof toolId !== 'string' || !Object.prototype.hasOwnProperty.call(TOOL_INSTALL_RECIPES, toolId)) {
+    return null;
+  }
   const recipe = TOOL_INSTALL_RECIPES[toolId];
-  if (!recipe) return null;
   const strategies = recipe[plat] || [];
 
   for (const strat of strategies) {
@@ -346,8 +356,8 @@ function resolveInstallCommand(toolId, {
       return {
         manager: strat.manager,
         binary: managers.sudo,
-        args: [mgrBin, ...strat.args],
-        display: `sudo ${path.basename(mgrBin)} ${strat.args.join(' ')}`,
+        args: ['--', mgrBin, ...strat.args],
+        display: `sudo -- ${path.basename(mgrBin)} ${strat.args.join(' ')}`,
         note: strat.note || null,
         homepage: recipe.homepage,
       };
@@ -392,9 +402,9 @@ function resolveWindowsSafeInvocation(binary, args = [], env = process.env, opti
   if (!lower.endsWith('.cmd') && !lower.endsWith('.bat')) {
     return { binary: trimmed, args: safeArgs, resolvedFromShim: false };
   }
-  // Prefer sibling .ps1 executed directly by pwsh/powershell with shell: false
+  // Prefer sibling .ps1 executed directly by pwsh.exe/powershell.exe with shell: false
   // (avoids cmd.exe /c and Node.js CVE-2024-27980 EINVAL on .cmd/.bat).
-  const siblingPs1 = trimmed.slice(0, -4) + '.ps1';
+  const siblingPs1 = path.resolve(trimmed.slice(0, -4) + '.ps1');
   let hasRegularPs1 = false;
   try {
     const st = fs.lstatSync(siblingPs1);
@@ -403,9 +413,10 @@ function resolveWindowsSafeInvocation(binary, args = [], env = process.env, opti
     hasRegularPs1 = false;
   }
   if (hasRegularPs1) {
+    const exeOnlyEnv = { ...(env || process.env), PATHEXT: '.exe' };
     const pwsh =
-      findExecutable('pwsh', env, { platform, includeDefaultDirs: options.includeDefaultDirs }) ||
-      findExecutable('powershell', env, { platform, includeDefaultDirs: options.includeDefaultDirs }) ||
+      findExecutable('pwsh', exeOnlyEnv, { platform, includeDefaultDirs: options.includeDefaultDirs }) ||
+      findExecutable('powershell', exeOnlyEnv, { platform, includeDefaultDirs: options.includeDefaultDirs }) ||
       'powershell.exe';
     return {
       binary: pwsh,
@@ -1020,7 +1031,7 @@ function main(argv = process.argv.slice(2)) {
     );
   }
 
-  if (!opts.dryRun && report.summary.failed > 0) {
+  if (!opts.dryRun && (report.summary.failed > 0 || report.summary.manualRequired > 0)) {
     process.exitCode = 1;
   }
 }

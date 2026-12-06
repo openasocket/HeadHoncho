@@ -306,7 +306,7 @@ test('--no-sudo skips needsRoot Linux package managers cleanly and unknown CLI o
     brew: '/usr/local/bin/brew',
   };
 
-  // Without --no-sudo (non-root) selects sudo + apt-get
+  // Without --no-sudo (non-root) selects sudo -- + apt-get
   const withSudo = installer.resolveInstallCommand('jq', {
     platform: 'linux',
     managers: linuxManagersWithBrew,
@@ -315,7 +315,7 @@ test('--no-sudo skips needsRoot Linux package managers cleanly and unknown CLI o
   });
   assert.equal(withSudo.manager, 'apt');
   assert.equal(withSudo.binary, '/usr/bin/sudo');
-  assert.deepEqual(withSudo.args, ['/usr/bin/apt-get', 'install', '-y', 'jq']);
+  assert.deepEqual(withSudo.args, ['--', '/usr/bin/apt-get', 'install', '-y', 'jq']);
 
   // With --no-sudo skips apt/dnf/pacman (needsRoot: true) and selects user-space brew
   const withoutSudo = installer.resolveInstallCommand('jq', {
@@ -344,6 +344,8 @@ test('--no-sudo skips needsRoot Linux package managers cleanly and unknown CLI o
   try {
     const invalidCases = [
       ['--category', 'networking', '--json'],
+      ['--category', 'all,bogus', '--dry-run', '--json'],
+      ['--tools', 'jq', '--category', 'bogus', '--dry-run', '--json'],
       ['--tools', 'jq,unknown-tool', '--json'],
       ['--platform', 'solaris', '--json'],
       ['--bogus-flag', '--json'],
@@ -495,4 +497,52 @@ test('gh read-only readiness check handles missing, unauthenticated, and authent
   assert.equal(report.ghReadiness.status, 'ready');
   assert.equal(report.ghReadiness.authenticated, true);
   assert.equal(installer.serializeBoundedJson(report).includes(fakeGhToken), false);
+});
+
+test('Phase 3 checker remediations: prototype-key safety, scrubChildEnv proto filtering, Windows pwsh.exe-only lookup, and live manual-required exit 1', () => {
+  // Prototype keys must never crash detectToolBinary or resolveInstallCommand
+  assert.equal(installer.detectToolBinary('constructor', { PATH: '' }, { includeDefaultDirs: false }), null);
+  assert.equal(installer.detectToolBinary('__proto__', { PATH: '' }, { includeDefaultDirs: false }), null);
+  assert.equal(installer.resolveInstallCommand('constructor', { platform: 'darwin', managers: {} }), null);
+  assert.equal(installer.resolveInstallCommand('__proto__', { platform: 'darwin', managers: {} }), null);
+
+  // scrubChildEnv ignores prototype keys from JSON-parsed objects
+  const parsedEnv = JSON.parse('{"PATH":"/usr/bin","__proto__":{"polluted":"yes"},"constructor":"bad"}');
+  const scrubbed = installer.scrubChildEnv(parsedEnv);
+  assert.equal(scrubbed.PATH, '/usr/bin');
+  assert.equal(Object.prototype.hasOwnProperty.call(scrubbed, '__proto__'), false);
+  assert.equal(Object.prototype.hasOwnProperty.call(scrubbed, 'constructor'), false);
+  assert.equal(({}).polluted, undefined);
+
+  // Windows pwsh.cmd decoy on PATH must NOT be chosen over pwsh.exe/powershell.exe
+  const sb = makeSandbox('hh-inst-pwsh-');
+  try {
+    const decoyPwshCmd = path.join(sb.binDir, 'pwsh.cmd');
+    const shimCmd = path.join(sb.binDir, 'scoop.cmd');
+    const siblingPs1 = path.join(sb.binDir, 'scoop.ps1');
+    fs.writeFileSync(decoyPwshCmd, '@echo off\r\n', 'utf8');
+    fs.writeFileSync(shimCmd, '@echo off\r\n', 'utf8');
+    fs.writeFileSync(siblingPs1, '# safe ps1\n', 'utf8');
+
+    const resolved = installer.resolveWindowsSafeInvocation(shimCmd, ['install', 'jq'], sb.env, {
+      platform: 'win32',
+      includeDefaultDirs: false,
+    });
+    assert.equal(resolved.resolvedFromShim, true);
+    assert.equal(resolved.binary.toLowerCase().endsWith('.cmd'), false, 'Must never resolve pwsh.cmd');
+
+    // Live install mode with zero available managers (all manual-required) must exit 1
+    // Use an empty PATH dir + --platform win32 so neither scoop.cmd nor macOS/Linux default bins match.
+    const emptyBinDir = path.join(sb.root, 'empty-bin');
+    fs.mkdirSync(emptyBinDir, { recursive: true });
+    const liveManual = sb.runCli(['--platform', 'win32', '--tools', 'jq', '--json'], {
+      PATH: emptyBinDir,
+    });
+    assert.equal(liveManual.status, 1, `Expected exit 1 when manual-required in live mode, got ${liveManual.status}`);
+    const parsedLive = JSON.parse(liveManual.stdout);
+    assert.equal(parsedLive.dryRun, false);
+    assert.equal(parsedLive.summary.manualRequired, 1);
+  } finally {
+    sb.cleanup();
+  }
 });

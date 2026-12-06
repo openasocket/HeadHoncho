@@ -40,10 +40,12 @@ const {
   CREW_POLICY_FILE,
   COMPARTMENTS,
   REGULATED_COMPARTMENTS,
+  SAFE_SLUG_RE,
   CREW_PEER_FILES,
   PEER_DOMAINS,
   localLedgerFile,
   sharedLedgerFile,
+  normalizeUnicode,
   sanitizeLedger,
   sanitizeText,
   resolveOperatingMode,
@@ -59,7 +61,11 @@ const {
   formatMobileApprovalPing,
 } = require('../hooks/ledger');
 const { normalizeMode, postureForMode } = require('../hooks/lib');
-const { MAX_STDOUT_BYTES, MIN_STDOUT_BYTES } = require('./rollup');
+const {
+  MAX_STDOUT_BYTES,
+  MIN_STDOUT_BYTES,
+  NON_OVERRIDABLE_VETO_RAILS,
+} = require('./rollup');
 const { inspectPeerGateFailures } = require('./audit');
 
 const SCHEMA_VERSION = '1.0.0';
@@ -81,13 +87,8 @@ const GATE_PEER_IDS = Object.freeze([
   'measureup',
 ]);
 
-const NON_OVERRIDABLE_VETO_RAILS = Object.freeze([
-  'safeGateNonOverridable',
-  'worktreeOnlyAutopilot',
-  'regulatedStageAndPropose',
-]);
-
 const VALID_SEVERITIES = new Set(['critical', 'strategic', 'hard-block']);
+const FORBIDDEN_PEER_NAMES = new Set(['__proto__', 'constructor', 'prototype']);
 
 const SHORTHAND_PUSHBACK_RE =
   /^\s*([a-z][a-z0-9_-]{0,31})\s+vs\.?\s+([a-z][a-z0-9_-]{0,31})(?:\s*[\[(]\s*(critical|strategic|hard-block)\s*[\])])?(?:\s*[:\-–—]\s*([\s\S]+))?\s*$/i;
@@ -227,10 +228,107 @@ function readRawLedgerSafe(cwd, env) {
   return { ...sharedRes, source: HEADHONCHO_FILE };
 }
 
+function resolveStrictCompartmentAndEnclave(rawLedger, rawCrewPolicy, ledger, crewPolicy, opts, env) {
+  const safeEnv = env || process.env;
+  const integrityIssues = [];
+
+  let cliCompartment = null;
+  if (opts.compartment !== undefined && opts.compartment !== null && opts.compartment !== '') {
+    const norm = String(opts.compartment).trim().toLowerCase();
+    if (!COMPARTMENTS.includes(norm)) {
+      throw createCodedError(
+        'INVALID_ARGS',
+        `Invalid --compartment "${sanitizeText(norm, 32)}". Expected one of: ${COMPARTMENTS.join(', ')}.`
+      );
+    }
+    cliCompartment = norm;
+  }
+
+  let envEnclaveFlag =
+    String(safeEnv.CREW_ENCLAVE || '').trim().toLowerCase() === '1' ||
+    String(safeEnv.CREW_ENCLAVE || '').trim().toLowerCase() === 'true' ||
+    String(safeEnv.HEADHONCHO_ENCLAVE || '').trim().toLowerCase() === '1' ||
+    String(safeEnv.HEADHONCHO_ENCLAVE || '').trim().toLowerCase() === 'true';
+  const envEnclaveId =
+    typeof safeEnv.CREW_ENCLAVE_ID === 'string' && safeEnv.CREW_ENCLAVE_ID.trim()
+      ? sanitizeText(safeEnv.CREW_ENCLAVE_ID.trim(), 64)
+      : null;
+
+  let rawUnrecognizedComp = false;
+  let rawEnclaveFlag = false;
+  let rawInvalidEnclaveId = false;
+
+  const storeEntries = [
+    { raw: rawLedger, label: HEADHONCHO_FILE, rail: 'LedgerIntegrity' },
+    { raw: rawCrewPolicy, label: CREW_POLICY_FILE, rail: 'PolicyIntegrity' },
+  ];
+
+  const regulatedCandidates = [];
+  for (const { raw, label, rail } of storeEntries) {
+    if (!raw || !raw.found || !isPlainObject(raw.parsed)) continue;
+    if (raw.parsed.enclave === true) {
+      rawEnclaveFlag = true;
+    }
+    if (raw.parsed.compartment !== undefined && raw.parsed.compartment !== null && raw.parsed.compartment !== '') {
+      const c = String(raw.parsed.compartment).trim().toLowerCase();
+      if (REGULATED_COMPARTMENTS.has(c)) {
+        regulatedCandidates.push(c);
+      } else if (!COMPARTMENTS.includes(c)) {
+        rawUnrecognizedComp = true;
+        integrityIssues.push({
+          rail,
+          reason: `Unrecognized compartment "${sanitizeText(c, 32)}" in ${label} (fail-closed).`,
+        });
+      }
+    }
+    if (raw.parsed.enclaveId !== undefined && raw.parsed.enclaveId !== null && raw.parsed.enclaveId !== '') {
+      const rawEid = String(raw.parsed.enclaveId).trim();
+      if (!SAFE_SLUG_RE.test(rawEid)) {
+        rawInvalidEnclaveId = true;
+        integrityIssues.push({
+          rail,
+          reason: `Invalid enclaveId in ${label} (fail-closed).`,
+        });
+      }
+    }
+  }
+
+  for (const c of [ledger && ledger.compartment, crewPolicy && crewPolicy.compartment, cliCompartment]) {
+    if (!c) continue;
+    const norm = String(c).trim().toLowerCase();
+    if (REGULATED_COMPARTMENTS.has(norm)) {
+      regulatedCandidates.push(norm);
+    }
+  }
+
+  const activeCompartment = regulatedCandidates[0] || cliCompartment || 'commercial';
+  const activeEnclave =
+    (ledger && ledger.enclaveId) ||
+    (crewPolicy && crewPolicy.enclaveId) ||
+    envEnclaveId ||
+    (opts.enclave === true || envEnclaveFlag || rawEnclaveFlag ? 'enclave-cli' : null);
+
+  const isRegulated =
+    opts.enclave === true ||
+    envEnclaveFlag ||
+    rawEnclaveFlag ||
+    rawUnrecognizedComp ||
+    rawInvalidEnclaveId ||
+    REGULATED_COMPARTMENTS.has(activeCompartment) ||
+    Boolean(activeEnclave);
+
+  return {
+    activeCompartment,
+    activeEnclave,
+    isRegulated,
+    integrityIssues,
+  };
+}
+
 /**
  * Inspect the 6 active peer gates (`edgelord`, `neckbeard`, `hipster`, `redline`,
  * `infrasmith`, `measureup`), composing `readCrewPeerStores` and
- * `engine/audit.js` `inspectPeerGateFailures`, plus fail-closed symlink checks.
+ * `engine/audit.js` `inspectPeerGateFailures`, plus fail-closed store integrity checks.
  */
 function collectFailingPeerGates(cwd) {
   const failing = [];
@@ -240,14 +338,16 @@ function collectFailingPeerGates(cwd) {
     const relFile = CREW_PEER_FILES[peerId];
     if (!relFile) continue;
     const fp = path.join(cwd, relFile);
-    try {
-      assertNotSymlinkIfExists(fp, relFile);
-    } catch {
-      const label = (PEER_DOMAINS[peerId] && PEER_DOMAINS[peerId].label) || peerId;
+    const res = readRawJsonStoreSafe(fp, MAX_STORE_BYTES, relFile);
+    if (res.found && (res.symlinkError || res.parseError || res.readError)) {
+      const label =
+        (Object.prototype.hasOwnProperty.call(PEER_DOMAINS, peerId) && PEER_DOMAINS[peerId].label) ||
+        peerId;
+      const errDetail = res.symlinkError || res.parseError || res.readError;
       failing.push({
         peerId,
         label,
-        reason: `${peerId} store symlink refused (${relFile})`,
+        reason: `${peerId} store fail-closed (${errDetail})`,
       });
       seenPeers.add(peerId);
     }
@@ -284,6 +384,8 @@ function runPreflightAutopilot(options = {}) {
   const env = isPlainObject(opts.env) ? opts.env : process.env;
 
   const rawLedger = readRawLedgerSafe(cwd, env);
+  const crewPolicyPath = path.join(cwd, CREW_POLICY_FILE);
+  const rawCrewPolicy = readRawJsonStoreSafe(crewPolicyPath, MAX_STORE_BYTES, CREW_POLICY_FILE);
   const ledger = readLedger(cwd, env) || sanitizeLedger({});
   const crewPolicy = readCrewPolicy(cwd);
   const resolved = resolveOperatingMode(ledger, crewPolicy);
@@ -304,26 +406,23 @@ function runPreflightAutopilot(options = {}) {
     modeSource = 'cli';
   }
 
-  let activeCompartment = String(
-    opts.compartment ||
-      (ledger && ledger.compartment) ||
-      (crewPolicy && crewPolicy.compartment) ||
-      'commercial'
-  )
-    .trim()
-    .toLowerCase();
-  if (!COMPARTMENTS.includes(activeCompartment)) {
-    throw createCodedError(
-      'INVALID_ARGS',
-      `Invalid --compartment "${sanitizeText(activeCompartment, 32)}". Expected one of: ${COMPARTMENTS.join(', ')}.`
-    );
-  }
-  const activeEnclave =
-    (ledger && ledger.enclaveId) || (crewPolicy && crewPolicy.enclaveId) || null;
-  const isRegulated =
-    opts.enclave === true ||
-    REGULATED_COMPARTMENTS.has(activeCompartment) ||
-    Boolean(activeEnclave);
+  const compRes = resolveStrictCompartmentAndEnclave(
+    rawLedger,
+    rawCrewPolicy,
+    ledger,
+    crewPolicy,
+    opts,
+    env
+  );
+  const activeCompartment = compRes.activeCompartment;
+  const activeEnclave = compRes.activeEnclave;
+  const isRegulated = compRes.isRegulated;
+
+  const effectiveLedger = {
+    ...ledger,
+    compartment: activeCompartment,
+    enclaveId: activeEnclave,
+  };
 
   // 1. Isolated git worktree & resource isolation env vars (INV-LLM-06)
   const isolatedWorktree = isIsolatedGitWorktree(cwd, env);
@@ -342,13 +441,27 @@ function runPreflightAutopilot(options = {}) {
   const blockedRails = [];
   const reasons = [];
 
+  for (const issue of compRes.integrityIssues) {
+    pushUnique(blockedRails, issue.rail);
+    reasons.push(issue.reason);
+  }
+
   // 2. Raw ledger & .crew.json integrity & non-overridable Chairman's Veto rails
-  const crewPolicyPath = path.join(cwd, CREW_POLICY_FILE);
-  try {
-    assertNotSymlinkIfExists(crewPolicyPath, CREW_POLICY_FILE);
-  } catch (err) {
+  if (rawCrewPolicy.found && (rawCrewPolicy.symlinkError || rawCrewPolicy.parseError || rawCrewPolicy.readError)) {
     pushUnique(blockedRails, 'PolicyIntegrity');
-    reasons.push(scrubError(err, `Refused symlink ${CREW_POLICY_FILE}`));
+    reasons.push(
+      rawCrewPolicy.symlinkError || rawCrewPolicy.parseError || rawCrewPolicy.readError
+    );
+  } else if (rawCrewPolicy.found && isPlainObject(rawCrewPolicy.parsed)) {
+    const rawCap = rawCrewPolicy.parsed.missionBudgetCapUsd;
+    if (
+      rawCap !== undefined &&
+      rawCap !== null &&
+      (typeof rawCap !== 'number' || !Number.isFinite(rawCap) || rawCap < 0)
+    ) {
+      pushUnique(blockedRails, 'PolicyIntegrity');
+      reasons.push('missionBudgetCapUsd in .crew.json must be a finite non-negative number.');
+    }
   }
 
   if (rawLedger.found && (rawLedger.symlinkError || rawLedger.parseError || rawLedger.readError)) {
@@ -408,7 +521,7 @@ function runPreflightAutopilot(options = {}) {
       cwd,
       env,
     },
-    ledger,
+    effectiveLedger,
     crewPolicy
   );
   if (!worktreeVeto.allowed) {
@@ -433,7 +546,7 @@ function runPreflightAutopilot(options = {}) {
         enclaveId: activeEnclave || 'enclave-cli',
         signedChairmanSignOff: false,
       },
-      ledger,
+      effectiveLedger,
       crewPolicy
     );
     if (!regVeto.allowed) {
@@ -453,7 +566,7 @@ function runPreflightAutopilot(options = {}) {
         cwd,
         env,
       },
-      ledger,
+      effectiveLedger,
       crewPolicy
     );
     if (!actionVeto.allowed) {
@@ -471,7 +584,7 @@ function runPreflightAutopilot(options = {}) {
     if (hasSafeGatePeerFail) {
       const sgVeto = validateChairmanVeto(
         { action: 'autopilot-write', safeGateFailed: true },
-        ledger,
+        effectiveLedger,
         crewPolicy
       );
       if (!sgVeto.allowed) {
@@ -562,6 +675,12 @@ function normalizePushbackInput(rawInput, overrides = {}) {
     }
     const from = sanitizeText(m[1].toLowerCase(), 32);
     const vs = sanitizeText(m[2].toLowerCase(), 32);
+    if (FORBIDDEN_PEER_NAMES.has(from) || FORBIDDEN_PEER_NAMES.has(vs)) {
+      throw createCodedError(
+        'INVALID_PUSHBACK',
+        'Invalid peer identifier in pushback input.'
+      );
+    }
     const inlineSeverity = m[3] ? m[3].toLowerCase() : null;
     const conflictText = sanitizeText(m[4] || `${from} vs ${vs} governance conflict`, 240);
     parsed = {
@@ -579,6 +698,10 @@ function normalizePushbackInput(rawInput, overrides = {}) {
     };
   }
 
+  if (FORBIDDEN_PEER_NAMES.has(parsed.from) || (parsed.vs && FORBIDDEN_PEER_NAMES.has(parsed.vs))) {
+    throw createCodedError('INVALID_PUSHBACK', 'Invalid peer identifier in pushback input.');
+  }
+
   if (ov.severity !== undefined && ov.severity !== null) {
     const sev = String(ov.severity).trim().toLowerCase();
     if (!VALID_SEVERITIES.has(sev)) {
@@ -587,14 +710,28 @@ function normalizePushbackInput(rawInput, overrides = {}) {
         `Invalid --severity "${sanitizeText(sev, 32)}". Expected critical, strategic, or hard-block.`
       );
     }
+    if (parsed.severity === 'hard-block' && sev !== 'hard-block') {
+      throw createCodedError(
+        'INVALID_ARGS',
+        'Cannot downgrade severity=hard-block via --severity override.'
+      );
+    }
     parsed.severity = sev;
   }
 
   if (ov.action) {
-    parsed.action = sanitizeText(String(ov.action).trim().toLowerCase(), 64);
+    parsed.action = sanitizeText(normalizeUnicode(String(ov.action)), 64)
+      .toLowerCase()
+      .replace(/[\s_]+/g, '-');
   }
 
   if (ov.budgetDeltaUsd !== undefined) {
+    if (
+      ov.budgetDeltaUsd === null ||
+      (typeof ov.budgetDeltaUsd === 'string' && ov.budgetDeltaUsd.trim() === '')
+    ) {
+      throw createCodedError('INVALID_ARGS', 'Invalid --budget-delta: expected a finite number.');
+    }
     const num = Number(ov.budgetDeltaUsd);
     if (!Number.isFinite(num)) {
       throw createCodedError('INVALID_ARGS', 'Invalid --budget-delta: expected a finite number.');
@@ -627,11 +764,30 @@ function runPushbackArbitration(rawPushback, options = {}) {
     recommendation: opts.recommendation,
   });
 
+  const rawLedger = readRawLedgerSafe(cwd, env);
+  const rawCrewPolicy = readRawJsonStoreSafe(
+    path.join(cwd, CREW_POLICY_FILE),
+    MAX_STORE_BYTES,
+    CREW_POLICY_FILE
+  );
   const baseLedger = readLedger(cwd, env) || sanitizeLedger({});
   const crewPolicy = readCrewPolicy(cwd);
   const { peers } = readCrewPeerStores(cwd);
 
-  let effectiveLedger = baseLedger;
+  const compRes = resolveStrictCompartmentAndEnclave(
+    rawLedger,
+    rawCrewPolicy,
+    baseLedger,
+    crewPolicy,
+    opts,
+    env
+  );
+
+  let effectiveLedger = {
+    ...baseLedger,
+    compartment: compRes.activeCompartment,
+    enclaveId: compRes.activeEnclave,
+  };
   if (opts.mode) {
     const normMode = normalizeMode(opts.mode);
     if (!normMode) {
@@ -648,21 +804,6 @@ function runPushbackArbitration(rawPushback, options = {}) {
     };
   }
 
-  if (opts.compartment) {
-    const comp = String(opts.compartment).trim().toLowerCase();
-    if (!COMPARTMENTS.includes(comp)) {
-      throw createCodedError(
-        'INVALID_ARGS',
-        `Invalid --compartment "${sanitizeText(comp, 32)}". Expected one of: ${COMPARTMENTS.join(', ')}.`
-      );
-    }
-    effectiveLedger = { ...effectiveLedger, compartment: comp };
-  }
-
-  if (opts.enclave === true && !effectiveLedger.enclaveId) {
-    effectiveLedger = { ...effectiveLedger, enclaveId: 'enclave-cli' };
-  }
-
   const resolved = resolveOperatingMode(effectiveLedger, crewPolicy);
   const arb = arbitratePushback(parsed, effectiveLedger, peers, crewPolicy);
 
@@ -674,10 +815,8 @@ function runPushbackArbitration(rawPushback, options = {}) {
     finalDecision = persisted.decision;
   }
 
-  const activeEnclave =
-    effectiveLedger.enclaveId || (crewPolicy && crewPolicy.enclaveId) || null;
-  const activeCompartment =
-    effectiveLedger.compartment || (crewPolicy && crewPolicy.compartment) || 'commercial';
+  const activeEnclave = compRes.activeEnclave;
+  const activeCompartment = compRes.activeCompartment;
   const enclaveTag = activeEnclave
     ? `${activeCompartment}/${activeEnclave}`
     : activeCompartment;
@@ -790,7 +929,7 @@ function boundJsonPayload(payload, maxBytes = MAX_STDOUT_BYTES) {
     if (serializedBytes(candidate) <= cap) return candidate;
   }
 
-  // Stage 2: Minimal guaranteed-fit summary preserving contract keys
+  // Stage 2: Minimal guaranteed-fit summary preserving contract keys (strictly <= cap)
   if (candidate.action === 'preflight-autopilot') {
     const minimal = {
       schemaVersion: SCHEMA_VERSION,
@@ -798,6 +937,7 @@ function boundJsonPayload(payload, maxBytes = MAX_STDOUT_BYTES) {
       allowed: Boolean(candidate.allowed),
       mode: candidate.mode,
       posture: candidate.posture,
+      compartment: candidate.compartment || 'commercial',
       worktreeIsolated: Boolean(candidate.worktreeIsolated),
       missingIsolationEnv: Array.isArray(candidate.missingIsolationEnv)
         ? candidate.missingIsolationEnv.slice(0, 3)
@@ -811,6 +951,16 @@ function boundJsonPayload(payload, maxBytes = MAX_STDOUT_BYTES) {
       mobilePing: candidate.mobilePing ? truncateUtf8Safe(candidate.mobilePing, 96) : null,
       truncated: true,
     };
+    if (serializedBytes(minimal) <= cap) return minimal;
+    minimal.mobilePing = minimal.mobilePing ? truncateUtf8Safe(minimal.mobilePing, 48) : null;
+    if (serializedBytes(minimal) <= cap) return minimal;
+    minimal.failingPeers = minimal.failingPeers.slice(0, 2);
+    minimal.blockedRails = minimal.blockedRails.slice(0, 2);
+    if (serializedBytes(minimal) <= cap) return minimal;
+    minimal.mobilePing = null;
+    if (serializedBytes(minimal) <= cap) return minimal;
+    minimal.failingPeers = [];
+    minimal.blockedRails = minimal.blockedRails.slice(0, 1);
     return minimal;
   }
 
@@ -824,28 +974,39 @@ function boundJsonPayload(payload, maxBytes = MAX_STDOUT_BYTES) {
     vetoCheck: candidate.vetoCheck,
     decision: isPlainObject(candidate.decision)
       ? {
-          id: candidate.decision.id,
+          id: truncateUtf8Safe(candidate.decision.id || '', 24),
           mode: candidate.decision.mode,
           vetoCheck: candidate.decision.vetoCheck,
-          nextOwner: candidate.decision.nextOwner,
+          nextOwner: truncateUtf8Safe(candidate.decision.nextOwner || '', 32),
         }
       : null,
     envelope: candidate.envelope ? truncateUtf8Safe(candidate.envelope, 96) : '',
     mobilePing: candidate.mobilePing ? truncateUtf8Safe(candidate.mobilePing, 96) : null,
     truncated: true,
   };
+  if (serializedBytes(minimalArb) <= cap) return minimalArb;
+  minimalArb.envelope = minimalArb.envelope ? truncateUtf8Safe(minimalArb.envelope, 48) : '';
+  minimalArb.mobilePing = minimalArb.mobilePing ? truncateUtf8Safe(minimalArb.mobilePing, 48) : null;
+  if (serializedBytes(minimalArb) <= cap) return minimalArb;
+  minimalArb.envelope = '';
+  minimalArb.mobilePing = null;
+  if (serializedBytes(minimalArb) <= cap) return minimalArb;
+  if (minimalArb.decision) {
+    minimalArb.decision.nextOwner = truncateUtf8Safe(minimalArb.decision.nextOwner || '', 16);
+  }
   return minimalArb;
 }
 
 function formatTextOutput(result) {
   if (result.action === 'preflight-autopilot') {
+    const comp = result.compartment || 'unknown';
     const lines = [
       `HeadHoncho INV-LLM-06 Autopilot Pre-Flight: ${result.allowed ? 'ALLOWED' : 'BLOCKED'}`,
-      `Mode: ${result.mode} [${result.posture}] | Compartment: ${result.enclaveId ? `${result.compartment}/${result.enclaveId}` : result.compartment}`,
+      `Mode: ${result.mode} [${result.posture}] | Compartment: ${result.enclaveId ? `${comp}/${result.enclaveId}` : comp}`,
       `Worktree Isolated: ${result.worktreeIsolated ? 'yes' : 'no'}`,
-      `Missing Isolation Env: ${result.missingIsolationEnv.length ? result.missingIsolationEnv.join(', ') : 'none'}`,
-      `Blocked Rails: ${result.blockedRails.length ? result.blockedRails.join(', ') : 'none'}`,
-      `Failing Peer Gates: ${result.failingPeers.length ? result.failingPeers.map((p) => p.reason || p.peerId).join('; ') : 'none'}`,
+      `Missing Isolation Env: ${(result.missingIsolationEnv || []).length ? result.missingIsolationEnv.join(', ') : 'none'}`,
+      `Blocked Rails: ${(result.blockedRails || []).length ? result.blockedRails.join(', ') : 'none'}`,
+      `Failing Peer Gates: ${(result.failingPeers || []).length ? result.failingPeers.map((p) => p.reason || p.peerId).join('; ') : 'none'}`,
     ];
     if (result.mobilePing) {
       lines.push(`Mobile Ping: ${result.mobilePing}`);
@@ -1003,13 +1164,15 @@ function parseCliArgs(argv = []) {
       if (i + 1 >= argv.length) {
         throw createCodedError('INVALID_ARGS', 'Missing value for --budget-delta');
       }
-      const num = Number(argv[++i]);
+      const rawVal = requireNonEmptyFlagValue('--budget-delta', argv[++i]);
+      const num = Number(rawVal);
       if (!Number.isFinite(num)) {
         throw createCodedError('INVALID_ARGS', 'Invalid --budget-delta: expected finite number');
       }
       opts.budgetDeltaUsd = num;
     } else if (arg.startsWith('--budget-delta=')) {
-      const num = Number(arg.slice('--budget-delta='.length));
+      const rawVal = requireNonEmptyFlagValue('--budget-delta', arg.slice('--budget-delta='.length));
+      const num = Number(rawVal);
       if (!Number.isFinite(num)) {
         throw createCodedError('INVALID_ARGS', 'Invalid --budget-delta: expected finite number');
       }
@@ -1122,7 +1285,12 @@ function main(argv = process.argv.slice(2)) {
     if (opts.asJson) {
       process.stdout.write(JSON.stringify(bounded) + '\n');
     } else {
-      process.stdout.write(formatTextOutput(bounded));
+      const rawTextOut = formatTextOutput(bounded);
+      const cappedText =
+        utf8Bytes(rawTextOut) <= opts.maxBytes
+          ? rawTextOut
+          : truncateUtf8Safe(rawTextOut, Math.max(0, opts.maxBytes - 1)) + '\n';
+      process.stdout.write(cappedText);
     }
 
     if (opts.strict) {

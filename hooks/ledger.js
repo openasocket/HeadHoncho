@@ -643,7 +643,7 @@ function sanitizeSlug(raw, fallback = null) {
 }
 
 function normalizeActionName(raw) {
-  return sanitizeText(String(raw || ''), 64)
+  return sanitizeText(normalizeUnicode(String(raw || '')), 64)
     .toLowerCase()
     .replace(/[\s_]+/g, '-');
 }
@@ -1443,13 +1443,30 @@ function isIsolatedGitWorktree(cwd = process.cwd(), env = process.env) {
   return false;
 }
 
+function isValidIsolationPort(raw) {
+  const s = String(raw || '').trim();
+  if (!/^\d{1,5}$/.test(s)) return false;
+  const n = Number(s);
+  return Number.isInteger(n) && n >= 1 && n <= 65535;
+}
+
+function isValidIsolationPath(raw) {
+  const s = String(raw || '').trim();
+  if (!s || /[\0\r\n]/.test(s)) return false;
+  if (s === '/' || s === '\\' || /^[A-Za-z]:[\\/]?$/.test(s)) return false;
+  return true;
+}
+
 function checkWorktreeAutopilotLock(cwd = process.cwd(), options = {}, env = process.env) {
   const safeEnv = env || process.env;
   const requested = normalizePosture(options.posture || options.mode || 'autopilot') || 'autopilot';
   const isWorktree = isIsolatedGitWorktree(cwd, safeEnv);
-  const portBase = safeEnv.CREW_PORT_BASE ? String(safeEnv.CREW_PORT_BASE).trim() : '';
-  const dbPath = safeEnv.CREW_DB_PATH ? String(safeEnv.CREW_DB_PATH).trim() : '';
-  const tmpDir = safeEnv.CREW_TMP_DIR ? String(safeEnv.CREW_TMP_DIR).trim() : '';
+  const rawPortBase = safeEnv.CREW_PORT_BASE ? String(safeEnv.CREW_PORT_BASE).trim() : '';
+  const rawDbPath = safeEnv.CREW_DB_PATH ? String(safeEnv.CREW_DB_PATH).trim() : '';
+  const rawTmpDir = safeEnv.CREW_TMP_DIR ? String(safeEnv.CREW_TMP_DIR).trim() : '';
+  const portBase = isValidIsolationPort(rawPortBase) ? rawPortBase : '';
+  const dbPath = isValidIsolationPath(rawDbPath) ? rawDbPath : '';
+  const tmpDir = isValidIsolationPath(rawTmpDir) ? rawTmpDir : '';
   const resourceIsolation = {
     portBase,
     dbPath,
@@ -1730,17 +1747,24 @@ function validateChairmanVeto(action = {}, ledger = null, crewPolicy = null) {
   }
 
   // Rail 4: Regulated Enclave Stage & Propose change-control lock (INV-DC-10)
-  const activeCompartment = String(
-    (ledger && ledger.compartment) ||
-      (crewPolicy && crewPolicy.compartment) ||
-      act.compartment ||
-      'commercial'
-  )
-    .trim()
-    .toLowerCase();
+  // Strictest-wins across ledger, .crew.json, and action compartment (never let a
+  // default 'commercial' ledger shadow a regulated .crew.json or unknown compartment).
+  const candidateCompartments = [
+    ledger && ledger.compartment,
+    crewPolicy && crewPolicy.compartment,
+    act.compartment,
+  ]
+    .filter((c) => c !== undefined && c !== null && String(c).trim() !== '')
+    .map((c) => String(c).trim().toLowerCase());
+  const regulatedCandidate = candidateCompartments.find((c) => REGULATED_COMPARTMENTS.has(c));
+  const unknownCandidate = candidateCompartments.find((c) => !COMPARTMENTS.includes(c));
+  const activeCompartment = regulatedCandidate || unknownCandidate || candidateCompartments[0] || 'commercial';
   const activeEnclave =
     (ledger && ledger.enclaveId) || (crewPolicy && crewPolicy.enclaveId) || act.enclaveId || null;
-  const isRegulated = REGULATED_COMPARTMENTS.has(activeCompartment) || Boolean(activeEnclave);
+  const isRegulated =
+    REGULATED_COMPARTMENTS.has(activeCompartment) ||
+    Boolean(unknownCandidate) ||
+    Boolean(activeEnclave);
 
   if (ledger && ledger.vetoRails && ledger.vetoRails.regulatedStageAndPropose === false) {
     return {
@@ -1831,15 +1855,27 @@ function parseCrewPushback(text) {
   const kv = parseKeyValues(header[1]);
   const from = sanitizeText(String(kv.from || '').toLowerCase(), 32);
   const severity = String(kv.severity || '').toLowerCase();
-  if (!from || !PUSHBACK_SEVERITIES.has(severity)) return null;
+  const FORBIDDEN_PEERS = new Set(['__proto__', 'constructor', 'prototype']);
+  if (!from || FORBIDDEN_PEERS.has(from) || !PUSHBACK_SEVERITIES.has(severity)) return null;
 
   const id = sanitizeText(String(kv.id || 'PB-01'), 32);
   const vs = kv.vs ? sanitizeText(String(kv.vs).toLowerCase(), 32) : null;
+  if (vs && FORBIDDEN_PEERS.has(vs)) return null;
   const action = kv.action ? normalizeActionName(kv.action) : null;
-  const budgetDeltaUsd =
-    kv.budget !== undefined && Number.isFinite(Number(kv.budget.replace(/^\$/, '')))
-      ? Number(kv.budget.replace(/^\$/, ''))
-      : undefined;
+  let budgetDeltaUsd;
+  if (kv.budget !== undefined) {
+    const cleanedBudget = String(kv.budget)
+      .trim()
+      .replace(/^\$/, '')
+      .replace(/,/g, '')
+      .replace(/usd$/i, '')
+      .trim();
+    const parsedBudget = Number(cleanedBudget);
+    if (!cleanedBudget || !Number.isFinite(parsedBudget) || parsedBudget < 0) {
+      return null;
+    }
+    budgetDeltaUsd = parsedBudget;
+  }
 
   const rest = s.slice(header.index + header[0].length);
   return {
@@ -2030,11 +2066,16 @@ function peerHasActiveGateFail(peerId, peerStores = {}) {
   return false;
 }
 
+function getPeerDomainMeta(peerId) {
+  if (typeof peerId === 'string' && Object.prototype.hasOwnProperty.call(PEER_DOMAINS, peerId)) {
+    return PEER_DOMAINS[peerId];
+  }
+  return { priority: 10, label: String(peerId || 'unknown'), tier: 'general' };
+}
+
 function rankConflictPeers(fromPeer, vsPeer, peerStores = {}) {
-  const fromMeta = PEER_DOMAINS[fromPeer] || { priority: 10, label: fromPeer, tier: 'general' };
-  const vsMeta = vsPeer
-    ? PEER_DOMAINS[vsPeer] || { priority: 10, label: vsPeer, tier: 'general' }
-    : null;
+  const fromMeta = getPeerDomainMeta(fromPeer);
+  const vsMeta = vsPeer ? getPeerDomainMeta(vsPeer) : null;
 
   if (!vsPeer || !vsMeta) {
     return { favoredPeer: fromPeer, opposingPeer: null, reason: `${fromMeta.label} holds uncontested domain priority` };
@@ -2043,8 +2084,8 @@ function rankConflictPeers(fromPeer, vsPeer, peerStores = {}) {
   if (fromMeta.priority !== vsMeta.priority) {
     const favored = fromMeta.priority > vsMeta.priority ? fromPeer : vsPeer;
     const opposing = favored === fromPeer ? vsPeer : fromPeer;
-    const fMeta = PEER_DOMAINS[favored] || { label: favored, tier: 'general' };
-    const oMeta = PEER_DOMAINS[opposing] || { label: opposing, tier: 'general' };
+    const fMeta = getPeerDomainMeta(favored);
+    const oMeta = getPeerDomainMeta(opposing);
     return {
       favoredPeer: favored,
       opposingPeer: opposing,
@@ -2061,7 +2102,7 @@ function rankConflictPeers(fromPeer, vsPeer, peerStores = {}) {
     return {
       favoredPeer: favored,
       opposingPeer: opposing,
-      reason: `${(PEER_DOMAINS[favored] || { label: favored }).label} carries an active failing gate`,
+      reason: `${getPeerDomainMeta(favored).label} carries an active failing gate`,
     };
   }
 
@@ -2072,7 +2113,7 @@ function rankConflictPeers(fromPeer, vsPeer, peerStores = {}) {
   return {
     favoredPeer: favored,
     opposingPeer: opposing,
-    reason: `${(PEER_DOMAINS[favored] || { label: favored }).label} leads in canonical Crew priority order`,
+    reason: `${getPeerDomainMeta(favored).label} leads in canonical Crew priority order`,
   };
 }
 
@@ -2897,6 +2938,8 @@ module.exports = {
   decodeJsonEscapes,
   decodePathUnicodeEscapes,
   decodeUrlPercent,
+  isPureBase64Line,
+  extractMultilineBase64Blocks,
   extractBase64DecodedViews,
   buildInspectionViews,
   findSensitiveMatch,
