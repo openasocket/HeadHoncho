@@ -423,6 +423,10 @@ test('Vendored Dual Adaptive visual assets exist with valid PNG/SVG/ICO signatur
     expectedSvgs.push(`assets/${base}.svg`, `assets/${base}-dark.svg`);
     expectedPngs.push(`assets/${base}.png`, `assets/${base}-dark.png`);
   }
+  for (const sealBase of ['seal', 'seal-mike', 'seal-michele']) {
+    expectedSvgs.push(`assets/${sealBase}-light.svg`);
+    expectedPngs.push(`assets/${sealBase}-light.png`);
+  }
 
   for (const rel of expectedSvgs) {
     const fp = path.join(REPO_ROOT, rel);
@@ -1185,8 +1189,11 @@ test('Mandate Mike (mike) is the default persona, logo, badge, seal, and icon wh
     ['assets/logo-dark.png', 'assets/mike-dark.png'],
     ['assets/badge.png', 'assets/badge-mike.png'],
     ['assets/badge-dark.png', 'assets/badge-mike-dark.png'],
+    ['assets/seal.png', 'assets/seal-light.png'],
     ['assets/seal.png', 'assets/seal-mike.png'],
+    ['assets/seal.png', 'assets/seal-mike-light.png'],
     ['assets/seal-dark.png', 'assets/seal-mike-dark.png'],
+    ['assets/seal-michele.png', 'assets/seal-michele-light.png'],
     ['assets/icons/icon-512.png', 'assets/icons/icon-mike-512.png'],
   ]) {
     assert.deepEqual(
@@ -1202,6 +1209,7 @@ test('Mandate Mike (mike) is the default persona, logo, badge, seal, and icon wh
     'assets/badge-michele.png',
     'assets/badge-michele-dark.png',
     'assets/seal-michele.png',
+    'assets/seal-michele-light.png',
     'assets/seal-michele-dark.png',
     'assets/icons/icon-michele-512.png',
   ]) {

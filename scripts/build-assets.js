@@ -56,6 +56,14 @@ const PALETTES = {
     rgbCapFg: [250, 247, 242],
     rimAlpha: 0.2,
     glowAlpha: 0.34,
+    sealGround: '#FAF7F2',
+    sealSurface: '#F1EAE0',
+    sealInk: '#2C1E16',
+    sealAccent: '#B45309',
+    sealAccent2: '#2C1E16',
+    sealRibbonFill: '#92400E',
+    sealRimOutline: '#2C1E16',
+    sealRimOutlineAlpha: 0.25,
   },
   mikeDark: {
     id: 'mike-dark',
@@ -85,6 +93,14 @@ const PALETTES = {
     rgbCapFg: [20, 16, 14],
     rimAlpha: 0.24,
     glowAlpha: 0.46,
+    sealGround: '#14100E',
+    sealSurface: '#1E1714',
+    sealInk: '#F5EFE6',
+    sealAccent: '#D97706',
+    sealAccent2: '#F5EFE6',
+    sealRibbonFill: '#B45309',
+    sealRimOutline: '#F5EFE6',
+    sealRimOutlineAlpha: 0.22,
   },
   micheleLight: {
     id: 'michele-light',
@@ -114,6 +130,14 @@ const PALETTES = {
     rgbCapFg: [250, 247, 242],
     rimAlpha: 0.2,
     glowAlpha: 0.34,
+    sealGround: '#FAF7F2',
+    sealSurface: '#EFE6DA',
+    sealInk: '#2C1E16',
+    sealAccent: '#9A3412',
+    sealAccent2: '#2C1E16',
+    sealRibbonFill: '#9A3412',
+    sealRimOutline: '#2C1E16',
+    sealRimOutlineAlpha: 0.25,
   },
   micheleDark: {
     id: 'michele-dark',
@@ -143,6 +167,14 @@ const PALETTES = {
     rgbCapFg: [20, 16, 14],
     rimAlpha: 0.24,
     glowAlpha: 0.46,
+    sealGround: '#14100E',
+    sealSurface: '#1E1714',
+    sealInk: '#F5EFE6',
+    sealAccent: '#EA580C',
+    sealAccent2: '#F59E0B',
+    sealRibbonFill: '#9A3412',
+    sealRimOutline: '#F5EFE6',
+    sealRimOutlineAlpha: 0.22,
   },
 };
 
@@ -646,57 +678,739 @@ function renderBadgePng(palette, emblemRgba28) {
   return encodePng(w, h, rgba);
 }
 
-function renderSealPng(palette, emblemRgba128) {
-  const size = 240;
-  const rgba = new Uint8Array(size * size * 4);
-  const cx = size / 2;
-  const cy = size / 2;
-  const outerR = 114;
-  const midR = 102;
-  const innerR = 92;
+// ---------------------------------------------------------------------------
+// 3b. Unified 512x512 Serrated Tax-Stamp Verification Seal Renderer (Pure Node)
+// ---------------------------------------------------------------------------
 
-  for (let py = 0; py < size; py++) {
-    for (let px = 0; px < size; px++) {
-      const dx = px + 0.5 - cx;
-      const dy = py + 0.5 - cy;
-      const dist = Math.sqrt(dx * dx + dy * dy);
-      const alpha = Math.max(0, Math.min(1, outerR + 0.5 - dist));
-      if (alpha <= 0) continue;
+function clampUnit(v) {
+  return v < 0 ? 0 : v > 1 ? 1 : v;
+}
 
-      const t = Math.max(0, Math.min(1, ((px + py) / (size * 2))));
-      let r = palette.rgbBg0[0] * (1 - t) + palette.rgbBg1[0] * t;
-      let g = palette.rgbBg0[1] * (1 - t) + palette.rgbBg1[1] * t;
-      let b = palette.rgbBg0[2] * (1 - t) + palette.rgbBg1[2] * t;
+function hexToRgba(hex, alpha = 1) {
+  const clean = String(hex).replace('#', '');
+  const r = parseInt(clean.slice(0, 2), 16);
+  const g = parseInt(clean.slice(2, 4), 16);
+  const b = parseInt(clean.slice(4, 6), 16);
+  return [r, g, b, Math.round(clampUnit(alpha) * 255)];
+}
 
-      if (dist >= outerR - 3.2) {
-        r = palette.rgbAccent[0];
-        g = palette.rgbAccent[1];
-        b = palette.rgbAccent[2];
-      } else if (Math.abs(dist - midR) < 1.2) {
-        const angle = Math.atan2(dy, dx);
-        if (Math.sin(angle * 36) > 0) {
-          r = palette.rgbGold[0];
-          g = palette.rgbGold[1];
-          b = palette.rgbGold[2];
-        }
-      } else if (Math.abs(dist - innerR) < 0.8) {
-        r = palette.rgbBorder[0];
-        g = palette.rgbBorder[1];
-        b = palette.rgbBorder[2];
+function rosettePoints(cx, cy, rOuter, notches = 36, toothDepth = 16) {
+  const pts = [];
+  const total = notches * 2;
+  const rInner = rOuter - toothDepth;
+  for (let i = 0; i < total; i++) {
+    const ang = -Math.PI / 2 + i * ((Math.PI * 2) / total);
+    const r = i % 2 === 0 ? rOuter : rInner;
+    pts.push([cx + Math.cos(ang) * r, cy + Math.sin(ang) * r]);
+  }
+  return pts;
+}
+
+function star4Points(cx, cy, rOuter, rInner) {
+  const pts = [];
+  for (let i = 0; i < 8; i++) {
+    const ang = -Math.PI / 2 + i * (Math.PI / 4);
+    const r = i % 2 === 0 ? rOuter : rInner;
+    pts.push([cx + Math.cos(ang) * r, cy + Math.sin(ang) * r]);
+  }
+  return pts;
+}
+
+const SEAL_PERIMETER_STAR_INDICES = [0, 1, 5, 6, 7, 11];
+
+// Pure-Node PNG decoder (8-bit grayscale/RGB/grayscale+alpha/RGBA, PNG filters 0..4)
+function decodePng(buf) {
+  const sig = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a];
+  for (let i = 0; i < 8; i++) {
+    if (buf[i] !== sig[i]) throw new Error('Invalid PNG signature');
+  }
+  let pos = 8;
+  let width = 0;
+  let height = 0;
+  let bitDepth = 0;
+  let colorType = 0;
+  const idats = [];
+
+  while (pos + 8 <= buf.length) {
+    const len = buf.readUInt32BE(pos);
+    const type = buf.toString('ascii', pos + 4, pos + 8);
+    const data = buf.subarray(pos + 8, pos + 8 + len);
+    if (type === 'IHDR') {
+      width = data.readUInt32BE(0);
+      height = data.readUInt32BE(4);
+      bitDepth = data[8];
+      colorType = data[9];
+    } else if (type === 'IDAT') {
+      idats.push(data);
+    } else if (type === 'IEND') {
+      break;
+    }
+    pos += 12 + len;
+  }
+
+  if (bitDepth !== 8) {
+    throw new Error(`Unsupported PNG bit depth: ${bitDepth}`);
+  }
+  const channels = colorType === 6 ? 4 : colorType === 2 ? 3 : colorType === 4 ? 2 : colorType === 0 ? 1 : 0;
+  if (!channels) {
+    throw new Error(`Unsupported PNG color type: ${colorType}`);
+  }
+
+  const raw = zlib.inflateSync(Buffer.concat(idats));
+  const stride = width * channels;
+  const unpacked = new Uint8Array(width * height * channels);
+
+  for (let y = 0; y < height; y++) {
+    const filter = raw[y * (stride + 1)];
+    const rowIn = y * (stride + 1) + 1;
+    const rowOut = y * stride;
+    for (let i = 0; i < stride; i++) {
+      const x = raw[rowIn + i];
+      const a = i >= channels ? unpacked[rowOut + i - channels] : 0;
+      const b = y > 0 ? unpacked[rowOut - stride + i] : 0;
+      const c = y > 0 && i >= channels ? unpacked[rowOut - stride + i - channels] : 0;
+      let val = x;
+      if (filter === 1) val = (x + a) & 0xff;
+      else if (filter === 2) val = (x + b) & 0xff;
+      else if (filter === 3) val = (x + ((a + b) >> 1)) & 0xff;
+      else if (filter === 4) {
+        const p = a + b - c;
+        const pa = Math.abs(p - a);
+        const pb = Math.abs(p - b);
+        const pc = Math.abs(p - c);
+        const pr = pa <= pb && pa <= pc ? a : pb <= pc ? b : c;
+        val = (x + pr) & 0xff;
       }
-
-      const off = (py * size + px) * 4;
-      rgba[off] = clampByte(r);
-      rgba[off + 1] = clampByte(g);
-      rgba[off + 2] = clampByte(b);
-      rgba[off + 3] = clampByte(alpha * 255);
+      unpacked[rowOut + i] = val;
     }
   }
 
-  blitRgba(rgba, size, size, emblemRgba128, 128, 56, 44);
-  fillRectRgba(rgba, size, size, 48, 178, 144, 18, palette.rgbCapBg, 0.96);
-  fillRectRgba(rgba, size, size, 72, 184, 96, 6, palette.rgbCapFg, 0.92);
-  return encodePng(size, size, rgba);
+  const rgba = new Uint8Array(width * height * 4);
+  for (let i = 0, j = 0; i < width * height; i++) {
+    const o = i * 4;
+    if (channels === 4) {
+      rgba[o] = unpacked[j++];
+      rgba[o + 1] = unpacked[j++];
+      rgba[o + 2] = unpacked[j++];
+      rgba[o + 3] = unpacked[j++];
+    } else if (channels === 3) {
+      rgba[o] = unpacked[j++];
+      rgba[o + 1] = unpacked[j++];
+      rgba[o + 2] = unpacked[j++];
+      rgba[o + 3] = 255;
+    } else if (channels === 2) {
+      const v = unpacked[j++];
+      rgba[o] = v;
+      rgba[o + 1] = v;
+      rgba[o + 2] = v;
+      rgba[o + 3] = unpacked[j++];
+    } else {
+      const v = unpacked[j++];
+      rgba[o] = v;
+      rgba[o + 1] = v;
+      rgba[o + 2] = v;
+      rgba[o + 3] = 255;
+    }
+  }
+  return { width, height, data: rgba };
+}
+
+function lanczos3(x) {
+  const ax = Math.abs(x);
+  if (ax < 1e-8) return 1;
+  if (ax >= 3) return 0;
+  const px = Math.PI * ax;
+  const px3 = px / 3;
+  return (Math.sin(px) / px) * (Math.sin(px3) / px3);
+}
+
+// Separable 2-pass premultiplied-alpha Lanczos-3 downsampler (preserves crisp transparent edges)
+function downsampleLanczos3(src, srcW, srcH, dstW, dstH) {
+  const scaleX = srcW / dstW;
+  const scaleY = srcH / dstH;
+  const radX = Math.max(3, 3 * scaleX);
+  const radY = Math.max(3, 3 * scaleY);
+  const invScaleX = scaleX > 1 ? 1 / scaleX : 1;
+  const invScaleY = scaleY > 1 ? 1 / scaleY : 1;
+
+  // Pass 1: Horizontal (srcW x srcH -> dstW x srcH, Float32 premultiplied)
+  const tmp = new Float32Array(dstW * srcH * 4);
+  const xOffsets = new Array(dstW);
+  for (let dx = 0; dx < dstW; dx++) {
+    const center = (dx + 0.5) * scaleX - 0.5;
+    const x0 = Math.max(0, Math.floor(center - radX));
+    const x1 = Math.min(srcW - 1, Math.ceil(center + radX));
+    const weights = [];
+    let sum = 0;
+    for (let sx = x0; sx <= x1; sx++) {
+      const w = lanczos3((sx - center) * invScaleX);
+      weights.push(w);
+      sum += w;
+    }
+    const invSum = sum > 0 ? 1 / sum : 1;
+    for (let i = 0; i < weights.length; i++) weights[i] *= invSum;
+    xOffsets[dx] = { x0, weights };
+  }
+
+  for (let y = 0; y < srcH; y++) {
+    const srcRow = y * srcW;
+    const tmpRow = y * dstW;
+    for (let dx = 0; dx < dstW; dx++) {
+      const { x0, weights } = xOffsets[dx];
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      let a = 0;
+      for (let i = 0; i < weights.length; i++) {
+        const w = weights[i];
+        const off = (srcRow + x0 + i) * 4;
+        const sa = src[off + 3] / 255;
+        r += src[off] * sa * w;
+        g += src[off + 1] * sa * w;
+        b += src[off + 2] * sa * w;
+        a += sa * w;
+      }
+      const toff = (tmpRow + dx) * 4;
+      tmp[toff] = r;
+      tmp[toff + 1] = g;
+      tmp[toff + 2] = b;
+      tmp[toff + 3] = a;
+    }
+  }
+
+  // Pass 2: Vertical (dstW x srcH -> dstW x dstH, un-premultiply RGBA)
+  const dst = new Uint8Array(dstW * dstH * 4);
+  const yOffsets = new Array(dstH);
+  for (let dy = 0; dy < dstH; dy++) {
+    const center = (dy + 0.5) * scaleY - 0.5;
+    const y0 = Math.max(0, Math.floor(center - radY));
+    const y1 = Math.min(srcH - 1, Math.ceil(center + radY));
+    const weights = [];
+    let sum = 0;
+    for (let sy = y0; sy <= y1; sy++) {
+      const w = lanczos3((sy - center) * invScaleY);
+      weights.push(w);
+      sum += w;
+    }
+    const invSum = sum > 0 ? 1 / sum : 1;
+    for (let i = 0; i < weights.length; i++) weights[i] *= invSum;
+    yOffsets[dy] = { y0, weights };
+  }
+
+  for (let dy = 0; dy < dstH; dy++) {
+    const { y0, weights } = yOffsets[dy];
+    const dstRow = dy * dstW;
+    for (let dx = 0; dx < dstW; dx++) {
+      let r = 0;
+      let g = 0;
+      let b = 0;
+      let a = 0;
+      for (let i = 0; i < weights.length; i++) {
+        const w = weights[i];
+        const toff = ((y0 + i) * dstW + dx) * 4;
+        r += tmp[toff] * w;
+        g += tmp[toff + 1] * w;
+        b += tmp[toff + 2] * w;
+        a += tmp[toff + 3] * w;
+      }
+      const out = (dstRow + dx) * 4;
+      const clampedA = clampUnit(a);
+      if (clampedA > 1e-5) {
+        dst[out] = clampByte(r / clampedA);
+        dst[out + 1] = clampByte(g / clampedA);
+        dst[out + 2] = clampByte(b / clampedA);
+      }
+      dst[out + 3] = clampByte(clampedA * 255);
+    }
+  }
+  return dst;
+}
+
+// Crisp uppercase monospace geometric vector stroke glyphs normalized to [0..1] x [0..1]
+const SEAL_STROKE_GLYPHS = {
+  A: [[0.08, 1, 0.5, 0], [0.5, 0, 0.92, 1], [0.22, 0.66, 0.78, 0.66]],
+  B: [[0.14, 0, 0.14, 1], [0.14, 0, 0.68, 0], [0.68, 0, 0.86, 0.14], [0.86, 0.14, 0.86, 0.34], [0.86, 0.34, 0.68, 0.48], [0.14, 0.48, 0.72, 0.48], [0.72, 0.48, 0.88, 0.62], [0.88, 0.62, 0.88, 0.86], [0.88, 0.86, 0.72, 1], [0.14, 1, 0.72, 1]],
+  C: [[0.86, 0.18, 0.68, 0], [0.68, 0, 0.32, 0], [0.32, 0, 0.14, 0.2], [0.14, 0.2, 0.14, 0.8], [0.14, 0.8, 0.32, 1], [0.32, 1, 0.68, 1], [0.68, 1, 0.86, 0.82]],
+  D: [[0.14, 0, 0.14, 1], [0.14, 0, 0.58, 0], [0.58, 0, 0.86, 0.24], [0.86, 0.24, 0.86, 0.76], [0.86, 0.76, 0.58, 1], [0.14, 1, 0.58, 1]],
+  E: [[0.16, 0, 0.16, 1], [0.16, 0, 0.86, 0], [0.16, 0.49, 0.74, 0.49], [0.16, 1, 0.86, 1]],
+  F: [[0.16, 0, 0.16, 1], [0.16, 0, 0.86, 0], [0.16, 0.5, 0.72, 0.5]],
+  G: [[0.86, 0.18, 0.68, 0], [0.68, 0, 0.32, 0], [0.32, 0, 0.14, 0.2], [0.14, 0.2, 0.14, 0.8], [0.14, 0.8, 0.32, 1], [0.32, 1, 0.72, 1], [0.72, 1, 0.86, 0.82], [0.86, 0.82, 0.86, 0.52], [0.54, 0.52, 0.86, 0.52]],
+  H: [[0.16, 0, 0.16, 1], [0.84, 0, 0.84, 1], [0.16, 0.5, 0.84, 0.5]],
+  I: [[0.22, 0, 0.78, 0], [0.5, 0, 0.5, 1], [0.22, 1, 0.78, 1]],
+  J: [[0.78, 0, 0.78, 0.78], [0.78, 0.78, 0.58, 1], [0.58, 1, 0.28, 1], [0.28, 1, 0.14, 0.82]],
+  K: [[0.16, 0, 0.16, 1], [0.84, 0, 0.2, 0.52], [0.36, 0.4, 0.86, 1]],
+  L: [[0.18, 0, 0.18, 1], [0.18, 1, 0.86, 1]],
+  M: [[0.1, 1, 0.1, 0], [0.1, 0, 0.5, 0.62], [0.5, 0.62, 0.9, 0], [0.9, 0, 0.9, 1]],
+  N: [[0.16, 1, 0.16, 0], [0.16, 0, 0.84, 1], [0.84, 1, 0.84, 0]],
+  O: [[0.3, 0, 0.7, 0], [0.7, 0, 0.86, 0.2], [0.86, 0.2, 0.86, 0.8], [0.86, 0.8, 0.7, 1], [0.7, 1, 0.3, 1], [0.3, 1, 0.14, 0.8], [0.14, 0.8, 0.14, 0.2], [0.14, 0.2, 0.3, 0]],
+  P: [[0.16, 0, 0.16, 1], [0.16, 0, 0.68, 0], [0.68, 0, 0.86, 0.16], [0.86, 0.16, 0.86, 0.38], [0.86, 0.38, 0.68, 0.54], [0.16, 0.54, 0.68, 0.54]],
+  Q: [[0.3, 0, 0.7, 0], [0.7, 0, 0.86, 0.2], [0.86, 0.2, 0.86, 0.78], [0.86, 0.78, 0.7, 0.98], [0.7, 0.98, 0.3, 0.98], [0.3, 0.98, 0.14, 0.78], [0.14, 0.78, 0.14, 0.2], [0.14, 0.2, 0.3, 0], [0.58, 0.72, 0.9, 1.02]],
+  R: [[0.16, 0, 0.16, 1], [0.16, 0, 0.68, 0], [0.68, 0, 0.86, 0.16], [0.86, 0.16, 0.86, 0.36], [0.86, 0.36, 0.68, 0.52], [0.16, 0.52, 0.68, 0.52], [0.56, 0.52, 0.86, 1]],
+  S: [[0.84, 0.16, 0.68, 0], [0.68, 0, 0.3, 0], [0.3, 0, 0.16, 0.16], [0.16, 0.16, 0.16, 0.34], [0.16, 0.34, 0.32, 0.48], [0.32, 0.48, 0.68, 0.52], [0.68, 0.52, 0.86, 0.66], [0.86, 0.66, 0.86, 0.84], [0.86, 0.84, 0.68, 1], [0.68, 1, 0.3, 1], [0.3, 1, 0.14, 0.84]],
+  T: [[0.08, 0, 0.92, 0], [0.5, 0, 0.5, 1]],
+  U: [[0.16, 0, 0.16, 0.78], [0.16, 0.78, 0.34, 1], [0.34, 1, 0.66, 1], [0.66, 1, 0.84, 0.78], [0.84, 0.78, 0.84, 0]],
+  V: [[0.1, 0, 0.5, 1], [0.5, 1, 0.9, 0]],
+  W: [[0.08, 0, 0.26, 1], [0.26, 1, 0.5, 0.34], [0.5, 0.34, 0.74, 1], [0.74, 1, 0.92, 0]],
+  X: [[0.14, 0, 0.86, 1], [0.86, 0, 0.14, 1]],
+  Y: [[0.12, 0, 0.5, 0.5], [0.88, 0, 0.5, 0.5], [0.5, 0.5, 0.5, 1]],
+  Z: [[0.14, 0, 0.86, 0], [0.86, 0, 0.14, 1], [0.14, 1, 0.86, 1]],
+  0: [[0.3, 0, 0.7, 0], [0.7, 0, 0.86, 0.2], [0.86, 0.2, 0.86, 0.8], [0.86, 0.8, 0.7, 1], [0.7, 1, 0.3, 1], [0.3, 1, 0.14, 0.8], [0.14, 0.8, 0.14, 0.2], [0.14, 0.2, 0.3, 0], [0.22, 0.8, 0.78, 0.2]],
+  1: [[0.24, 0.22, 0.5, 0], [0.5, 0, 0.5, 1], [0.22, 1, 0.8, 1]],
+  2: [[0.16, 0.2, 0.32, 0], [0.32, 0, 0.7, 0], [0.7, 0, 0.86, 0.18], [0.86, 0.18, 0.86, 0.38], [0.86, 0.38, 0.16, 1], [0.16, 1, 0.86, 1]],
+  3: [[0.16, 0.14, 0.32, 0], [0.32, 0, 0.7, 0], [0.7, 0, 0.84, 0.16], [0.84, 0.16, 0.84, 0.36], [0.84, 0.36, 0.66, 0.48], [0.4, 0.48, 0.66, 0.48], [0.66, 0.48, 0.86, 0.62], [0.86, 0.62, 0.86, 0.84], [0.86, 0.84, 0.68, 1], [0.68, 1, 0.3, 1], [0.3, 1, 0.14, 0.86]],
+  4: [[0.72, 1, 0.72, 0], [0.72, 0, 0.14, 0.66], [0.14, 0.66, 0.88, 0.66]],
+  5: [[0.84, 0, 0.16, 0], [0.16, 0, 0.16, 0.46], [0.16, 0.46, 0.68, 0.46], [0.68, 0.46, 0.86, 0.62], [0.86, 0.62, 0.86, 0.84], [0.86, 0.84, 0.68, 1], [0.68, 1, 0.28, 1], [0.28, 1, 0.14, 0.86]],
+  6: [[0.8, 0.12, 0.64, 0], [0.64, 0, 0.32, 0], [0.32, 0, 0.16, 0.22], [0.16, 0.22, 0.16, 0.82], [0.16, 0.82, 0.34, 1], [0.34, 1, 0.68, 1], [0.68, 1, 0.86, 0.82], [0.86, 0.82, 0.86, 0.62], [0.86, 0.62, 0.68, 0.46], [0.68, 0.46, 0.16, 0.46]],
+  7: [[0.14, 0, 0.86, 0], [0.86, 0, 0.38, 1]],
+  8: [[0.32, 0, 0.68, 0], [0.68, 0, 0.84, 0.16], [0.84, 0.16, 0.84, 0.34], [0.84, 0.34, 0.68, 0.48], [0.68, 0.48, 0.32, 0.48], [0.32, 0.48, 0.16, 0.34], [0.16, 0.34, 0.16, 0.16], [0.16, 0.16, 0.32, 0], [0.32, 0.48, 0.14, 0.64], [0.14, 0.64, 0.14, 0.84], [0.14, 0.84, 0.32, 1], [0.32, 1, 0.68, 1], [0.68, 1, 0.86, 0.84], [0.86, 0.84, 0.86, 0.64], [0.86, 0.64, 0.68, 0.48]],
+  9: [[0.84, 0.52, 0.32, 0.52], [0.32, 0.52, 0.16, 0.36], [0.16, 0.36, 0.16, 0.16], [0.16, 0.16, 0.32, 0], [0.32, 0, 0.68, 0], [0.68, 0, 0.84, 0.18], [0.84, 0.18, 0.84, 0.8], [0.84, 0.8, 0.66, 1], [0.66, 1, 0.24, 1]],
+  '-': [[0.18, 0.5, 0.82, 0.5]],
+  '/': [[0.2, 1, 0.8, 0]],
+  '&': [[0.84, 1, 0.2, 0.32], [0.2, 0.32, 0.2, 0.16], [0.2, 0.16, 0.36, 0], [0.36, 0, 0.58, 0], [0.58, 0, 0.72, 0.16], [0.72, 0.16, 0.72, 0.3], [0.72, 0.3, 0.14, 0.66], [0.14, 0.66, 0.14, 0.84], [0.14, 0.84, 0.32, 1], [0.32, 1, 0.58, 1], [0.58, 1, 0.86, 0.62]],
+};
+
+class SealCanvas {
+  constructor(width, height) {
+    this.width = width;
+    this.height = height;
+    this.data = new Uint8Array(width * height * 4);
+  }
+
+  blend(x, y, rgba, cov = 1) {
+    if (x < 0 || y < 0 || x >= this.width || y >= this.height) return;
+    const sa = (rgba[3] / 255) * cov;
+    if (sa <= 0.001) return;
+    const idx = (y * this.width + x) * 4;
+    if (sa >= 0.999) {
+      this.data[idx] = rgba[0];
+      this.data[idx + 1] = rgba[1];
+      this.data[idx + 2] = rgba[2];
+      this.data[idx + 3] = 255;
+      return;
+    }
+    const da = this.data[idx + 3] / 255;
+    const outA = sa + da * (1 - sa);
+    if (outA <= 0) return;
+    this.data[idx] = Math.round((rgba[0] * sa + this.data[idx] * da * (1 - sa)) / outA);
+    this.data[idx + 1] = Math.round((rgba[1] * sa + this.data[idx + 1] * da * (1 - sa)) / outA);
+    this.data[idx + 2] = Math.round((rgba[2] * sa + this.data[idx + 2] * da * (1 - sa)) / outA);
+    this.data[idx + 3] = Math.round(outA * 255);
+  }
+
+  // Fast 4x vertical scanline anti-aliased polygon rasterizer (O(W*H) even for 72-vertex rosette)
+  fillPolygon(points, hex, alpha = 1) {
+    const col = hexToRgba(hex, alpha);
+    const n = points.length;
+    if (n < 3) return;
+    let minY = Infinity;
+    let maxY = -Infinity;
+    for (let i = 0; i < n; i++) {
+      const py = points[i][1];
+      if (py < minY) minY = py;
+      if (py > maxY) maxY = py;
+    }
+    const rowStart = Math.max(0, Math.floor(minY) - 1);
+    const rowEnd = Math.min(this.height - 1, Math.ceil(maxY) + 1);
+    const sub = 4;
+    const invSub = 1 / sub;
+    const rowCov = new Float32Array(this.width);
+    const xs = [];
+
+    for (let py = rowStart; py <= rowEnd; py++) {
+      rowCov.fill(0);
+      let rowMinX = this.width;
+      let rowMaxX = -1;
+      for (let sy = 0; sy < sub; sy++) {
+        const y = py + (sy + 0.5) * invSub;
+        xs.length = 0;
+        for (let i = 0, j = n - 1; i < n; j = i++) {
+          const y0 = points[j][1];
+          const y1 = points[i][1];
+          if ((y0 <= y && y1 > y) || (y1 <= y && y0 > y)) {
+            const t = (y - y0) / (y1 - y0);
+            xs.push(points[j][0] + t * (points[i][0] - points[j][0]));
+          }
+        }
+        if (xs.length < 2) continue;
+        xs.sort((a, b) => a - b);
+        for (let k = 0; k + 1 < xs.length; k += 2) {
+          const xStart = xs[k];
+          const xEnd = xs[k + 1];
+          const ix0 = Math.max(0, Math.floor(xStart));
+          const ix1 = Math.min(this.width - 1, Math.floor(xEnd));
+          if (ix0 < rowMinX) rowMinX = ix0;
+          if (ix1 > rowMaxX) rowMaxX = ix1;
+          for (let px = ix0; px <= ix1; px++) {
+            const left = Math.max(px, xStart);
+            const right = Math.min(px + 1, xEnd);
+            if (right > left) {
+              rowCov[px] += (right - left) * invSub;
+            }
+          }
+        }
+      }
+      for (let px = rowMinX; px <= rowMaxX; px++) {
+        const c = rowCov[px];
+        if (c > 0) this.blend(px, py, col, c > 1 ? 1 : c);
+      }
+    }
+  }
+
+  fillCircle(cx, cy, r, hex, alpha = 1) {
+    const col = hexToRgba(hex, alpha);
+    const x0 = Math.max(0, Math.floor(cx - r - 2));
+    const x1 = Math.min(this.width - 1, Math.ceil(cx + r + 2));
+    const y0 = Math.max(0, Math.floor(cy - r - 2));
+    const y1 = Math.min(this.height - 1, Math.ceil(cy + r + 2));
+    for (let py = y0; py <= y1; py++) {
+      const dy = py + 0.5 - cy;
+      for (let px = x0; px <= x1; px++) {
+        const dx = px + 0.5 - cx;
+        const d = Math.hypot(dx, dy) - r;
+        if (d < 0.75) this.blend(px, py, col, clampUnit(0.5 - d));
+      }
+    }
+  }
+
+  strokeCircle(cx, cy, r, strokeWidth, hex, alpha = 1) {
+    const col = hexToRgba(hex, alpha);
+    const half = strokeWidth / 2;
+    const x0 = Math.max(0, Math.floor(cx - r - half - 2));
+    const x1 = Math.min(this.width - 1, Math.ceil(cx + r + half + 2));
+    const y0 = Math.max(0, Math.floor(cy - r - half - 2));
+    const y1 = Math.min(this.height - 1, Math.ceil(cy + r + half + 2));
+    for (let py = y0; py <= y1; py++) {
+      const dy = py + 0.5 - cy;
+      for (let px = x0; px <= x1; px++) {
+        const dx = px + 0.5 - cx;
+        const d = Math.abs(Math.hypot(dx, dy) - r) - half;
+        if (d < 0.75) this.blend(px, py, col, clampUnit(0.5 - d));
+      }
+    }
+  }
+
+  fillRoundedRect(x, y, w, h, r, hex, alpha = 1) {
+    const col = hexToRgba(hex, alpha);
+    const rad = Math.min(r, w / 2, h / 2);
+    const cx = x + w / 2;
+    const cy = y + h / 2;
+    const bx = w / 2 - rad;
+    const by = h / 2 - rad;
+    const x0 = Math.max(0, Math.floor(x - 2));
+    const x1 = Math.min(this.width - 1, Math.ceil(x + w + 2));
+    const y0 = Math.max(0, Math.floor(y - 2));
+    const y1 = Math.min(this.height - 1, Math.ceil(y + h + 2));
+    for (let py = y0; py <= y1; py++) {
+      const qy = Math.abs(py + 0.5 - cy) - by;
+      for (let px = x0; px <= x1; px++) {
+        const qx = Math.abs(px + 0.5 - cx) - bx;
+        const d = Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) + Math.min(Math.max(qx, qy), 0) - rad;
+        if (d < 0.75) this.blend(px, py, col, clampUnit(0.5 - d));
+      }
+    }
+  }
+
+  strokeRoundedRect(x, y, w, h, r, strokeWidth, hex, alpha = 1) {
+    const col = hexToRgba(hex, alpha);
+    const rad = Math.min(r, w / 2, h / 2);
+    const cx = x + w / 2;
+    const cy = y + h / 2;
+    const bx = w / 2 - rad;
+    const by = h / 2 - rad;
+    const half = strokeWidth / 2;
+    const pad = Math.ceil(half + 2);
+    const x0 = Math.max(0, Math.floor(x - pad));
+    const x1 = Math.min(this.width - 1, Math.ceil(x + w + pad));
+    const y0 = Math.max(0, Math.floor(y - pad));
+    const y1 = Math.min(this.height - 1, Math.ceil(y + h + pad));
+    for (let py = y0; py <= y1; py++) {
+      const qy = Math.abs(py + 0.5 - cy) - by;
+      for (let px = x0; px <= x1; px++) {
+        const qx = Math.abs(px + 0.5 - cx) - bx;
+        const d = Math.hypot(Math.max(qx, 0), Math.max(qy, 0)) + Math.min(Math.max(qx, qy), 0) - rad;
+        const edge = Math.abs(d) - half;
+        if (edge < 0.75) this.blend(px, py, col, clampUnit(0.5 - edge));
+      }
+    }
+  }
+
+  fillLine(x1, y1, x2, y2, thickness, hex, alpha = 1) {
+    const col = hexToRgba(hex, alpha);
+    const half = thickness / 2;
+    const pad = Math.ceil(half + 2);
+    const minX = Math.max(0, Math.floor(Math.min(x1, x2) - pad));
+    const maxX = Math.min(this.width - 1, Math.ceil(Math.max(x1, x2) + pad));
+    const minY = Math.max(0, Math.floor(Math.min(y1, y2) - pad));
+    const maxY = Math.min(this.height - 1, Math.ceil(Math.max(y1, y2) + pad));
+    const vx = x2 - x1;
+    const vy = y2 - y1;
+    const len2 = vx * vx + vy * vy || 1;
+    for (let py = minY; py <= maxY; py++) {
+      for (let px = minX; px <= maxX; px++) {
+        const wx = px + 0.5 - x1;
+        const wy = py + 0.5 - y1;
+        const t = clampUnit((wx * vx + wy * vy) / len2);
+        const dx = wx - vx * t;
+        const dy = wy - vy * t;
+        const d = Math.hypot(dx, dy) - half;
+        if (d < 0.75) this.blend(px, py, col, clampUnit(0.5 - d));
+      }
+    }
+  }
+
+  // Area-box premultiplied alpha-composite blit with circular clip (preserves underlying surface!)
+  blitImageClippedCircle(srcImg, dstX, dstY, dstW, dstH, clipCx, clipCy, clipR) {
+    const xStart = Math.max(0, Math.floor(dstX));
+    const xEnd = Math.min(this.width - 1, Math.ceil(dstX + dstW) - 1);
+    const yStart = Math.max(0, Math.floor(dstY));
+    const yEnd = Math.min(this.height - 1, Math.ceil(dstY + dstH) - 1);
+    const scaleX = srcImg.width / Math.max(1e-6, dstW);
+    const scaleY = srcImg.height / Math.max(1e-6, dstH);
+
+    for (let py = yStart; py <= yEnd; py++) {
+      const syA = (py - dstY) * scaleY;
+      const syB = (py + 1 - dstY) * scaleY;
+      const iy0 = Math.max(0, Math.floor(syA));
+      const iy1 = Math.min(srcImg.height - 1, Math.ceil(syB) - 1);
+
+      for (let px = xStart; px <= xEnd; px++) {
+        const dClip = Math.hypot(px + 0.5 - clipCx, py + 0.5 - clipCy) - clipR;
+        if (dClip >= 0.75) continue;
+        const clipCov = clampUnit(0.5 - dClip);
+
+        const sxA = (px - dstX) * scaleX;
+        const sxB = (px + 1 - dstX) * scaleX;
+        const ix0 = Math.max(0, Math.floor(sxA));
+        const ix1 = Math.min(srcImg.width - 1, Math.ceil(sxB) - 1);
+
+        let sumR = 0;
+        let sumG = 0;
+        let sumB = 0;
+        let sumA = 0;
+        let totalW = 0;
+
+        for (let iy = iy0; iy <= iy1; iy++) {
+          const wy = Math.min(iy + 1, syB) - Math.max(iy, syA);
+          if (wy <= 0) continue;
+          const rowBase = iy * srcImg.width;
+          for (let ix = ix0; ix <= ix1; ix++) {
+            const wx = Math.min(ix + 1, sxB) - Math.max(ix, sxA);
+            if (wx <= 0) continue;
+            const w = wx * wy;
+            const si = (rowBase + ix) * 4;
+            const a = srcImg.data[si + 3] / 255;
+            sumR += srcImg.data[si] * a * w;
+            sumG += srcImg.data[si + 1] * a * w;
+            sumB += srcImg.data[si + 2] * a * w;
+            sumA += a * w;
+            totalW += w;
+          }
+        }
+
+        if (totalW <= 0 || sumA <= 1e-4) continue;
+        const avgA = clampUnit(sumA / totalW);
+        const r = clampByte(sumR / sumA);
+        const g = clampByte(sumG / sumA);
+        const b = clampByte(sumB / sumA);
+        this.blend(px, py, [r, g, b, Math.round(avgA * 255)], clipCov);
+      }
+    }
+  }
+
+  measureText(text, fontSize, opts = {}) {
+    const str = String(text).toUpperCase();
+    const charW = fontSize * (opts.aspect || 0.6);
+    const tracking = fontSize * (opts.letterSpacing !== undefined ? opts.letterSpacing : 0.16);
+    const advanceOf = (ch) => {
+      if (ch === ' ') return charW * 0.6;
+      if (ch === '·' || ch === '.') return charW * 0.45;
+      return charW;
+    };
+    let totalW = 0;
+    for (let i = 0; i < str.length; i++) {
+      totalW += advanceOf(str[i]);
+      if (i < str.length - 1) totalW += tracking;
+    }
+    return totalW;
+  }
+
+  drawText(text, x, y, fontSize, strokeWidth, hex, opts = {}) {
+    const str = String(text).toUpperCase();
+    const charW = fontSize * (opts.aspect || 0.6);
+    const tracking = fontSize * (opts.letterSpacing !== undefined ? opts.letterSpacing : 0.16);
+    const alpha = opts.alpha !== undefined ? opts.alpha : 1;
+    const advanceOf = (ch) => {
+      if (ch === ' ') return charW * 0.6;
+      if (ch === '·' || ch === '.') return charW * 0.45;
+      return charW;
+    };
+    const totalW = this.measureText(str, fontSize, opts);
+    let cursorX = x;
+    if (opts.align === 'center') cursorX = x - totalW / 2;
+    else if (opts.align === 'right') cursorX = x - totalW;
+
+    for (let i = 0; i < str.length; i++) {
+      const ch = str[i];
+      const adv = advanceOf(ch);
+      if (ch === '·') {
+        this.fillCircle(cursorX + adv * 0.5, y + fontSize * 0.5, Math.max(1.6, strokeWidth * 0.62), hex, alpha);
+      } else if (ch === '.') {
+        this.fillCircle(cursorX + adv * 0.5, y + fontSize * 0.92, Math.max(1.6, strokeWidth * 0.62), hex, alpha);
+      } else {
+        const segs = SEAL_STROKE_GLYPHS[ch];
+        if (segs) {
+          for (const [x1, y1, x2, y2] of segs) {
+            this.fillLine(
+              cursorX + x1 * adv,
+              y + y1 * fontSize,
+              cursorX + x2 * adv,
+              y + y2 * fontSize,
+              strokeWidth,
+              hex,
+              alpha
+            );
+          }
+        }
+      }
+      cursorX += adv + tracking;
+    }
+    return totalW;
+  }
+}
+
+const STICKER_CACHE = new Map();
+
+function loadStickerPortrait(alterEgo) {
+  const key = alterEgo === 'michele' ? 'michele' : 'mike';
+  if (STICKER_CACHE.has(key)) return STICKER_CACHE.get(key);
+  const stickerPath = path.join(ROOT, 'assets', `${key}-sticker.png`);
+  if (!fs.existsSync(stickerPath)) {
+    STICKER_CACHE.set(key, null);
+    return null;
+  }
+  const decoded = decodePng(fs.readFileSync(stickerPath));
+  const thumbSize = 384;
+  const thumbRgba = downsampleLanczos3(decoded.data, decoded.width, decoded.height, thumbSize, thumbSize);
+  const thumbPng = encodePng(thumbSize, thumbSize, thumbRgba);
+  const entry = {
+    decoded,
+    dataUri: `data:image/png;base64,${thumbPng.toString('base64')}`,
+  };
+  STICKER_CACHE.set(key, entry);
+  return entry;
+}
+
+function getSealTopLabel(palette, personaTagOverride) {
+  if (personaTagOverride) {
+    const tag = String(personaTagOverride).trim();
+    return /^HEADHONCHO\b/i.test(tag) ? tag : `HEADHONCHO · ${tag}`;
+  }
+  return `HEADHONCHO · ${palette.displayName}`;
+}
+
+function renderSealPng(palette, personaTagOverride) {
+  // 2x supersampled 1024x1024 -> Lanczos-3 downsample to 512x512, transparent outer canvas
+  const S = 2;
+  const W = 512 * S;
+  const H = 512 * S;
+  const cx = 256 * S;
+  const cy = 256 * S;
+  const c = new SealCanvas(W, H);
+
+  const ground = palette.sealGround || palette.bg0;
+  const surface = palette.sealSurface || palette.bg1;
+  const ink = palette.sealInk || palette.ink;
+  const accent = palette.sealAccent || palette.accent;
+  const accent2 = palette.sealAccent2 || palette.gold;
+  const ribbonFill = palette.sealRibbonFill || palette.accent;
+  const rimOutline = palette.sealRimOutline || palette.ink;
+  const rimOutlineAlpha = palette.sealRimOutlineAlpha !== undefined ? palette.sealRimOutlineAlpha : 0.25;
+
+  // 1. Outer 36-tooth serrated tax-stamp rosette (rOuter=238, rInner=222, toothDepth=16)
+  c.fillPolygon(rosettePoints(cx, cy, 238 * S, 36, 16 * S), accent);
+
+  // 2. Verification ring band: ground r=210, outer accent ring r=203 (5px), inner hairline r=182 (2.5px)
+  c.fillCircle(cx, cy, 210 * S, ground);
+  c.strokeCircle(cx, cy, 203 * S, 5 * S, accent2);
+  c.strokeCircle(cx, cy, 182 * S, 2.5 * S, accent);
+
+  // 3. 6 perimeter 4-point stars along open left/right arcs at r=192.5 (zero pill clipping)
+  for (const i of SEAL_PERIMETER_STAR_INDICES) {
+    const ang = i * ((Math.PI * 2) / 12);
+    const sx = cx + Math.cos(ang) * (192.5 * S);
+    const sy = cy + Math.sin(ang) * (192.5 * S);
+    const starCol = i === 0 || i === 6 ? accent2 : accent;
+    c.fillPolygon(star4Points(sx, sy, 8.0 * S, 2.8 * S), starCol);
+  }
+
+  // 4. Centerpiece circular portrait medallion: surface fill r=156, clipped sticker r=150
+  const medCy = 256 * S;
+  c.fillCircle(cx, medCy, 156 * S, surface);
+
+  const sticker = loadStickerPortrait(palette.alterEgo);
+  if (sticker && sticker.decoded) {
+    const charSize = 286 * S;
+    const px = cx - charSize / 2;
+    const py = medCy - charSize / 2 + 4 * S;
+    c.blitImageClippedCircle(sticker.decoded, px, py, charSize, charSize, cx, medCy, 150 * S);
+  }
+
+  // Crisp 4.5px primary-accent outer rim + subtle 1.5px inner hairline
+  c.strokeCircle(cx, medCy, 156 * S, 4.5 * S, accent);
+  c.strokeCircle(cx, medCy, 149 * S, 1.5 * S, rimOutline, rimOutlineAlpha);
+
+  // 5. Top Identity Pill: x=103..409 (w=306, h=40, rx=20), y=54..94
+  const topW = 306 * S;
+  const topH = 40 * S;
+  const topX = 103 * S;
+  const topY = 54 * S;
+  c.fillRoundedRect(topX, topY, topW, topH, 20 * S, ground);
+  c.strokeRoundedRect(topX, topY, topW, topH, 20 * S, 3 * S, accent);
+
+  const topLabel = getSealTopLabel(palette, personaTagOverride);
+  const topFontSize = (topLabel.length > 26 ? 12.2 : 13.4) * S;
+  const topStroke = (topLabel.length > 26 ? 2.0 : 2.15) * S;
+  c.drawText(topLabel, cx, topY + (topH - topFontSize) / 2, topFontSize, topStroke, ink, {
+    align: 'center',
+    aspect: 0.6,
+    letterSpacing: topLabel.length > 26 ? 0.14 : 0.17,
+  });
+
+  // 6. Bottom Verification Ribbon Pill: x=100..412 (w=312, h=44, rx=22), y=406..450
+  const botW = 312 * S;
+  const botH = 44 * S;
+  const botX = 100 * S;
+  const botY = 406 * S;
+  c.fillRoundedRect(botX, botY, botW, botH, 22 * S, ribbonFill);
+  c.strokeRoundedRect(botX, botY, botW, botH, 22 * S, 3.5 * S, ground);
+
+  const botLabel = '3-GATE VERIFIED';
+  const botFontSize = 14.5 * S;
+  const botStroke = 2.35 * S;
+  const botOpts = { aspect: 0.6, letterSpacing: 0.18 };
+  const labelW = c.measureText(botLabel, botFontSize, botOpts);
+  const checkW = 14 * S;
+  const starW = 14 * S;
+  const gap = 11 * S;
+  const totalW = checkW + gap + labelW + gap + starW;
+  const startX = cx - totalW / 2;
+  const midY = botY + botH / 2;
+
+  // Geometric vector checkmark (left) in #FFFFFF
+  const ckX = startX;
+  c.fillLine(ckX, midY + 1 * S, ckX + 4.5 * S, midY + 5.5 * S, 2.8 * S, '#FFFFFF');
+  c.fillLine(ckX + 4.5 * S, midY + 5.5 * S, ckX + 13 * S, midY - 5.5 * S, 2.8 * S, '#FFFFFF');
+
+  // Centered bold uppercase monospace verification label in #FFFFFF
+  const textX = startX + checkW + gap;
+  c.drawText(botLabel, textX, midY - botFontSize / 2, botFontSize, botStroke, '#FFFFFF', botOpts);
+
+  // Geometric vector 4-point star (right) in #FFFFFF
+  const starCx = textX + labelW + gap + starW / 2;
+  c.fillPolygon(star4Points(starCx, midY, 7.2 * S, 2.5 * S), '#FFFFFF');
+
+  const downsampled = downsampleLanczos3(c.data, W, H, 512, 512);
+  return encodePng(512, 512, downsampled);
 }
 
 // ---------------------------------------------------------------------------
@@ -929,33 +1643,67 @@ function buildBadgeSvg(palette, labelOverride) {
 `;
 }
 
-function buildSealSvg(palette, cPathD, crestPathD, starPathD, personaTagOverride) {
-  const personaTag = personaTagOverride || palette.displayName;
-  const gradId = `hh-seal-${palette.id}`;
-  const safeGradId = escapeXmlAttr(gradId);
-  const safeAriaLabel = escapeXmlAttr(`HeadHoncho Executive Seal — ${personaTag}`);
-  const safeTitle = escapeXmlText(`HeadHoncho Governance Seal (${personaTag} · ${palette.theme})`);
-  const safePersonaTag = escapeXmlText(personaTag);
-  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 240 240" width="240" height="240" role="img" aria-label="${safeAriaLabel}">
+function pointsToSvgAttr(pts) {
+  return pts.map(([x, y]) => `${x.toFixed(1)},${y.toFixed(1)}`).join(' ');
+}
+
+function buildSealSvg(palette, _cPathD, _crestPathD, _starPathD, personaTagOverride) {
+  const topLabel = getSealTopLabel(palette, personaTagOverride);
+  const ground = palette.sealGround || palette.bg0;
+  const surface = palette.sealSurface || palette.bg1;
+  const ink = palette.sealInk || palette.ink;
+  const accent = palette.sealAccent || palette.accent;
+  const accent2 = palette.sealAccent2 || palette.gold;
+  const ribbonFill = palette.sealRibbonFill || palette.accent;
+  const rimOutline = palette.sealRimOutline || palette.ink;
+  const rimOutlineAlpha = palette.sealRimOutlineAlpha !== undefined ? palette.sealRimOutlineAlpha : 0.25;
+
+  const clipId = `hh-seal-clip-${String(palette.id || 'mike-light').replace(/[^a-zA-Z0-9_-]/g, '-')}`;
+  const safeClipId = escapeXmlAttr(clipId);
+  const safeAriaLabel = escapeXmlAttr(`${topLabel} — 512x512 3-Gate Verification Seal (${palette.theme})`);
+  const safeTitle = escapeXmlText(`${topLabel} Verification Seal — 3-Gate Verified (${palette.theme})`);
+  const safeTopLabel = escapeXmlText(topLabel);
+
+  const rosetteAttr = pointsToSvgAttr(rosettePoints(256, 256, 238, 36, 16));
+  const starElements = SEAL_PERIMETER_STAR_INDICES.map((i) => {
+    const ang = i * ((Math.PI * 2) / 12);
+    const sx = 256 + Math.cos(ang) * 192.5;
+    const sy = 256 + Math.sin(ang) * 192.5;
+    const col = i === 0 || i === 6 ? accent2 : accent;
+    return `  <polygon points="${pointsToSvgAttr(star4Points(sx, sy, 8.0, 2.8))}" fill="${escapeXmlAttr(col)}" />`;
+  }).join('\n');
+
+  const sticker = loadStickerPortrait(palette.alterEgo);
+  const portraitEl =
+    sticker && sticker.dataUri
+      ? `  <g clip-path="url(#${safeClipId})">\n    <image href="${sticker.dataUri}" x="113" y="117" width="286" height="286" preserveAspectRatio="xMidYMid meet" />\n  </g>\n`
+      : '';
+
+  const topFontSize = topLabel.length > 26 ? '13.2' : '14.4';
+  const topLetterSpacing = topLabel.length > 26 ? '0.35' : '0.6';
+  const rightStarAttr = pointsToSvgAttr(star4Points(357, 428, 7.2, 2.5));
+
+  return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="${safeAriaLabel}">
   <title>${safeTitle}</title>
   <defs>
-    <linearGradient id="${safeGradId}" x1="12%" y1="8%" x2="88%" y2="92%">
-      <stop offset="0%" stop-color="${escapeXmlAttr(palette.bg0)}" />
-      <stop offset="100%" stop-color="${escapeXmlAttr(palette.bg1)}" />
-    </linearGradient>
+    <clipPath id="${safeClipId}">
+      <circle cx="256" cy="256" r="150" />
+    </clipPath>
   </defs>
-  <circle cx="120" cy="120" r="114" fill="url(#${safeGradId})" stroke="${escapeXmlAttr(palette.accent)}" stroke-width="3" />
-  <circle cx="120" cy="120" r="102" fill="none" stroke="${escapeXmlAttr(palette.gold)}" stroke-width="1.5" stroke-dasharray="4 3" />
-  <circle cx="120" cy="120" r="92" fill="none" stroke="${escapeXmlAttr(palette.border)}" stroke-width="1.2" />
-  <text x="120" y="50" text-anchor="middle" fill="${escapeXmlAttr(palette.inkMuted)}" font-family="${FONT_SANS}" font-size="9.5" font-weight="700" letter-spacing="2.2">CREW✦ MANDATE</text>
-  <g transform="translate(64, 56) scale(0.109)">
-    <path d="${escapeXmlAttr(crestPathD)}" fill="${escapeXmlAttr(palette.accent)}" opacity="0.92" />
-    <path d="${escapeXmlAttr(cPathD)}" fill="${escapeXmlAttr(palette.ink)}" />
-    <path d="${escapeXmlAttr(starPathD)}" fill="${escapeXmlAttr(palette.gold)}" />
-  </g>
-  <rect x="34" y="162" width="172" height="24" rx="12" fill="${escapeXmlAttr(palette.capBg)}" />
-  <text x="120" y="178" text-anchor="middle" fill="${escapeXmlAttr(palette.capFg)}" font-family="${FONT_SANS}" font-size="9.5" font-weight="700" letter-spacing="1.4">${safePersonaTag}</text>
-  <text x="120" y="203" text-anchor="middle" fill="${escapeXmlAttr(palette.inkMuted)}" font-family="${FONT_SANS}" font-size="8.0" font-weight="700" letter-spacing="1.0">ACTING CEO ↔ CHIEF OF STAFF</text>
+  <polygon points="${rosetteAttr}" fill="${escapeXmlAttr(accent)}" />
+  <circle cx="256" cy="256" r="210" fill="${escapeXmlAttr(ground)}" />
+  <circle cx="256" cy="256" r="203" fill="none" stroke="${escapeXmlAttr(accent2)}" stroke-width="5" />
+  <circle cx="256" cy="256" r="182" fill="none" stroke="${escapeXmlAttr(accent)}" stroke-width="2.5" />
+${starElements}
+  <circle cx="256" cy="256" r="156" fill="${escapeXmlAttr(surface)}" />
+${portraitEl}  <circle cx="256" cy="256" r="156" fill="none" stroke="${escapeXmlAttr(accent)}" stroke-width="4.5" />
+  <circle cx="256" cy="256" r="149" fill="none" stroke="${escapeXmlAttr(rimOutline)}" stroke-opacity="${rimOutlineAlpha}" stroke-width="1.5" />
+  <rect x="103" y="54" width="306" height="40" rx="20" fill="${escapeXmlAttr(ground)}" stroke="${escapeXmlAttr(accent)}" stroke-width="3" />
+  <text x="256" y="79" text-anchor="middle" fill="${escapeXmlAttr(ink)}" font-family="${FONT_MONO}" font-size="${topFontSize}" font-weight="700" letter-spacing="${topLetterSpacing}">${safeTopLabel}</text>
+  <rect x="100" y="406" width="312" height="44" rx="22" fill="${escapeXmlAttr(ribbonFill)}" stroke="${escapeXmlAttr(ground)}" stroke-width="3.5" />
+  <path d="M 149,429 L 153.5,433.5 L 162,422.5" fill="none" stroke="#FFFFFF" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round" />
+  <text x="256" y="433.5" text-anchor="middle" fill="#FFFFFF" font-family="${FONT_MONO}" font-size="16" font-weight="700" letter-spacing="1.0">3-GATE VERIFIED</text>
+  <polygon points="${rightStarAttr}" fill="#FFFFFF" />
 </svg>
 `;
 }
@@ -1077,12 +1825,15 @@ function buildSvgOutputEntries(geom = buildGeometry()) {
     ['assets/badge-michele.svg', Buffer.from(buildBadgeSvg(PALETTES.micheleLight, 'HEADHONCHO · MICHELE'), 'utf8')],
     ['assets/badge-michele-dark.svg', Buffer.from(buildBadgeSvg(PALETTES.micheleDark, 'HEADHONCHO · MICHELE'), 'utf8')],
 
-    // Seals (Default -> Mandate Mike, plus Mike & Michele variants — Light & Dark)
+    // Seals (Light-identity default -> Mandate Mike + explicit -light/-dark + Mike & Michele twins)
     ['assets/seal.svg', Buffer.from(buildSealSvg(PALETTES.mikeLight, cPathD, mikeCrestPathD, starPathD, 'MANDATE MIKE'), 'utf8')],
+    ['assets/seal-light.svg', Buffer.from(buildSealSvg(PALETTES.mikeLight, cPathD, mikeCrestPathD, starPathD, 'MANDATE MIKE'), 'utf8')],
     ['assets/seal-dark.svg', Buffer.from(buildSealSvg(PALETTES.mikeDark, cPathD, mikeCrestPathD, starPathD, 'MANDATE MIKE'), 'utf8')],
     ['assets/seal-mike.svg', Buffer.from(buildSealSvg(PALETTES.mikeLight, cPathD, mikeCrestPathD, starPathD, 'MANDATE MIKE'), 'utf8')],
+    ['assets/seal-mike-light.svg', Buffer.from(buildSealSvg(PALETTES.mikeLight, cPathD, mikeCrestPathD, starPathD, 'MANDATE MIKE'), 'utf8')],
     ['assets/seal-mike-dark.svg', Buffer.from(buildSealSvg(PALETTES.mikeDark, cPathD, mikeCrestPathD, starPathD, 'MANDATE MIKE'), 'utf8')],
     ['assets/seal-michele.svg', Buffer.from(buildSealSvg(PALETTES.micheleLight, cPathD, micheleCrestPathD, starPathD, 'MANDATE MICHELE'), 'utf8')],
+    ['assets/seal-michele-light.svg', Buffer.from(buildSealSvg(PALETTES.micheleLight, cPathD, micheleCrestPathD, starPathD, 'MANDATE MICHELE'), 'utf8')],
     ['assets/seal-michele-dark.svg', Buffer.from(buildSealSvg(PALETTES.micheleDark, cPathD, micheleCrestPathD, starPathD, 'MANDATE MICHELE'), 'utf8')],
 
     // Alter-Ego Emblems (Mike & Michele — Light & Dark)
@@ -1187,17 +1938,13 @@ function buildAllAssets(rootDir = ROOT, options = {}) {
   const rgba192 = downsampleRgba(mikeLight512, 512, 192);
   const rgba256 = downsampleRgba(mikeLight512, 512, 256);
 
-  // Composite emblem sizes for logos, badges, and seals
+  // Composite emblem sizes for logos and badges
   const mikeLight96 = downsampleRgba(mikeLight512, 512, 96);
   const mikeDark96 = downsampleRgba(mikeDark512, 512, 96);
   const mikeLight28 = downsampleRgba(mikeLight512, 512, 28);
   const mikeDark28 = downsampleRgba(mikeDark512, 512, 28);
   const micheleLight28 = downsampleRgba(micheleLight512, 512, 28);
   const micheleDark28 = downsampleRgba(micheleDark512, 512, 28);
-  const mikeLight128 = rgba128;
-  const mikeDark128 = downsampleRgba(mikeDark512, 512, 128);
-  const micheleLight128 = downsampleRgba(micheleLight512, 512, 128);
-  const micheleDark128 = downsampleRgba(micheleDark512, 512, 128);
 
   // Encode icon suite PNGs
   const png16 = encodePng(16, 16, rgba16);
@@ -1234,17 +1981,15 @@ function buildAllAssets(rootDir = ROOT, options = {}) {
   const badgeMicheleLightPng = renderBadgePng(PALETTES.micheleLight, micheleLight28);
   const badgeMicheleDarkPng = renderBadgePng(PALETTES.micheleDark, micheleDark28);
 
-  const sealLightPng = renderSealPng(PALETTES.mikeLight, mikeLight128);
-  const sealDarkPng = renderSealPng(PALETTES.mikeDark, mikeDark128);
-  const sealMikeLightPng = renderSealPng(PALETTES.mikeLight, mikeLight128);
-  const sealMikeDarkPng = renderSealPng(PALETTES.mikeDark, mikeDark128);
-  const sealMicheleLightPng = renderSealPng(PALETTES.micheleLight, micheleLight128);
-  const sealMicheleDarkPng = renderSealPng(PALETTES.micheleDark, micheleDark128);
+  const sealMikeLightPng = renderSealPng(PALETTES.mikeLight);
+  const sealMikeDarkPng = renderSealPng(PALETTES.mikeDark);
+  const sealMicheleLightPng = renderSealPng(PALETTES.micheleLight);
+  const sealMicheleDarkPng = renderSealPng(PALETTES.micheleDark);
 
   const outputs = [
     ...buildSvgOutputEntries(geom),
 
-    // Composite PNGs (Logos, Badges, Seals)
+    // Composite PNGs (Logos, Badges, Seals — Light-identity default + explicit -light/-dark twins)
     ['assets/logo.png', logoLightPng],
     ['assets/logo-dark.png', logoDarkPng],
     ['assets/badge.png', badgeLightPng],
@@ -1253,11 +1998,14 @@ function buildAllAssets(rootDir = ROOT, options = {}) {
     ['assets/badge-mike-dark.png', badgeMikeDarkPng],
     ['assets/badge-michele.png', badgeMicheleLightPng],
     ['assets/badge-michele-dark.png', badgeMicheleDarkPng],
-    ['assets/seal.png', sealLightPng],
-    ['assets/seal-dark.png', sealDarkPng],
+    ['assets/seal.png', sealMikeLightPng],
+    ['assets/seal-light.png', sealMikeLightPng],
+    ['assets/seal-dark.png', sealMikeDarkPng],
     ['assets/seal-mike.png', sealMikeLightPng],
+    ['assets/seal-mike-light.png', sealMikeLightPng],
     ['assets/seal-mike-dark.png', sealMikeDarkPng],
     ['assets/seal-michele.png', sealMicheleLightPng],
+    ['assets/seal-michele-light.png', sealMicheleLightPng],
     ['assets/seal-michele-dark.png', sealMicheleDarkPng],
 
     // Alter-Ego Emblems (protected when custom comic-ink portraits exist)
@@ -1335,6 +2083,10 @@ module.exports = {
   buildBadgeSvg,
   buildSealSvg,
   buildAlterEgoEmblemSvg,
+  renderSealPng,
+  rosettePoints,
+  star4Points,
+  decodePng,
   isProtectedRasterPath,
   encodePng,
   encodeIco,

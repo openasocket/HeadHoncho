@@ -21,6 +21,7 @@ const {
   buildBadgeSvg,
   buildSealSvg,
   buildAlterEgoEmblemSvg,
+  decodePng,
   isProtectedRasterPath,
   buildSvgAssets,
   buildAllAssets,
@@ -39,10 +40,13 @@ const EXPECTED_SVGS = [
   'badge-michele.svg',
   'badge-michele-dark.svg',
   'seal.svg',
+  'seal-light.svg',
   'seal-dark.svg',
   'seal-mike.svg',
+  'seal-mike-light.svg',
   'seal-mike-dark.svg',
   'seal-michele.svg',
+  'seal-michele-light.svg',
   'seal-michele-dark.svg',
   'mike.svg',
   'mike-dark.svg',
@@ -213,13 +217,13 @@ function hasPython3() {
   return probe.status === 0;
 }
 
-test('all 18 vendored assets/*.svg exist and pass strict pure-JS XML well-formedness validation', () => {
+test('all 21 vendored assets/*.svg exist and pass strict pure-JS XML well-formedness validation', () => {
   const diskSvgs = fs
     .readdirSync(ASSETS_DIR)
     .filter((f) => f.endsWith('.svg'))
     .sort();
   assert.deepEqual(diskSvgs, [...EXPECTED_SVGS].sort(), 'assets/*.svg inventory mismatch');
-  assert.equal(diskSvgs.length, 18, 'Expected exactly 18 SVG assets');
+  assert.equal(diskSvgs.length, 21, 'Expected exactly 21 SVG assets');
 
   for (const name of EXPECTED_SVGS) {
     const filePath = path.join(ASSETS_DIR, name);
@@ -240,7 +244,7 @@ test('assets/logo-dark.svg escapes both ampersands in WALNUT & BRASS as &amp;', 
   );
 });
 
-test('all 18 assets/*.svg parse cleanly with Python xml.etree.ElementTree when python3 is available', (t) => {
+test('all 21 assets/*.svg parse cleanly with Python xml.etree.ElementTree when python3 is available', (t) => {
   if (!hasPython3()) {
     t.skip('python3 not available in PATH');
     return;
@@ -248,7 +252,7 @@ test('all 18 assets/*.svg parse cleanly with Python xml.etree.ElementTree when p
   const pyCode = [
     'import glob, os, sys, xml.etree.ElementTree as ET',
     'svgs = sorted(glob.glob(os.path.join(sys.argv[1], "*.svg")))',
-    'assert len(svgs) == 18, f"Expected 18 SVGs, found {len(svgs)}"',
+    'assert len(svgs) == 21, f"Expected 21 SVGs, found {len(svgs)}"',
     'for p in svgs:',
     '    root = ET.parse(p).getroot()',
     '    assert root.tag.endswith("svg"), f"Bad root tag in {p}: {root.tag}"',
@@ -260,7 +264,7 @@ test('all 18 assets/*.svg parse cleanly with Python xml.etree.ElementTree when p
     shell: false,
   });
   assert.equal(res.status, 0, `python3 ET.parse failed: ${res.stderr || res.stdout}`);
-  assert.equal(res.stdout.trim(), 'OK:18');
+  assert.equal(res.stdout.trim(), 'OK:21');
 });
 
 test('all vendored SVGs include cross-OS Windows & Linux font fallbacks', () => {
@@ -278,6 +282,7 @@ test('all vendored SVGs include cross-OS Windows & Linux font fallbacks', () => 
 
   let sansSvgCount = 0;
   let serifSvgCount = 0;
+  let monoSvgCount = 0;
 
   for (const name of EXPECTED_SVGS) {
     const content = fs.readFileSync(path.join(ASSETS_DIR, name), 'utf8');
@@ -286,6 +291,7 @@ test('all vendored SVGs include cross-OS Windows & Linux font fallbacks', () => 
 
     let hasSans = false;
     let hasSerif = false;
+    let hasMono = false;
     for (const fam of fontFamilies) {
       if (/\bsans-serif\s*$/.test(fam)) {
         hasSans = true;
@@ -299,17 +305,26 @@ test('all vendored SVGs include cross-OS Windows & Linux font fallbacks', () => 
         hasSerif = true;
         assert.match(fam, /Georgia/, `assets/${name}: serif stack missing Georgia`);
         assert.match(fam, /Times New Roman/, `assets/${name}: serif stack missing Times New Roman`);
+      } else if (/\bmonospace\s*$/.test(fam)) {
+        hasMono = true;
+        assert.match(fam, /Consolas/, `assets/${name}: monospace stack missing Windows Consolas`);
+        assert.ok(
+          /Liberation Mono/.test(fam) && /DejaVu Sans Mono/.test(fam),
+          `assets/${name}: monospace stack missing Linux fallbacks (Liberation Mono / DejaVu Sans Mono)`
+        );
       } else {
         assert.fail(`assets/${name}: unrecognized generic font-family stack "${fam}"`);
       }
     }
     if (hasSans) sansSvgCount++;
     if (hasSerif) serifSvgCount++;
+    if (hasMono) monoSvgCount++;
   }
 
-  // Logos (2) + Badges (6) + Seals (6) = 14 sans-serif SVGs; Logos (2) + Emblems (4) = 6 serif SVGs
-  assert.equal(sansSvgCount, 14, 'Expected all 14 logo/badge/seal SVGs to include sans-serif fallbacks');
+  // Logos (2) + Badges (6) = 8 sans-serif SVGs; Logos (2) + Emblems (4) = 6 serif SVGs; Seals (9) = 9 monospace SVGs
+  assert.equal(sansSvgCount, 8, 'Expected all 8 logo/badge SVGs to include sans-serif fallbacks');
   assert.equal(serifSvgCount, 6, 'Expected all 6 logo/emblem SVGs to include serif fallbacks');
+  assert.equal(monoSvgCount, 9, 'Expected all 9 verification seal SVGs to include monospace fallbacks');
 });
 
 test('XML escaping and comment helpers sanitize text/attrs and fail closed on illegal comment tokens', () => {
@@ -396,9 +411,9 @@ test('buildSvgAssets and portrait-preservation guard protect custom comic-ink PN
 
   const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'hh-assets-guard-'));
   try {
-    // 1. --svg-only / buildSvgAssets writes ONLY the 18 SVGs and zero PNG/ICO files
+    // 1. --svg-only / buildSvgAssets writes ONLY the 21 SVGs and zero PNG/ICO files
     const svgResults = buildSvgAssets(tmpDir);
-    assert.equal(svgResults.length, 18);
+    assert.equal(svgResults.length, 21);
     assert.ok(svgResults.every((r) => r.path.endsWith('.svg')));
     assert.equal(fs.existsSync(path.join(tmpDir, 'assets', 'mike.png')), false);
     assert.equal(fs.existsSync(path.join(tmpDir, 'assets', 'favicon.ico')), false);
@@ -452,24 +467,57 @@ test('default logo, badge, and seal SVGs target Mandate Mike while keeping Manda
   for (const [defFile, mikeFile, expectedText] of [
     ['badge.svg', 'badge-mike.svg', 'HEADHONCHO · MIKE'],
     ['badge-dark.svg', 'badge-mike-dark.svg', 'HEADHONCHO · MIKE'],
-    ['seal.svg', 'seal-mike.svg', 'MANDATE MIKE'],
-    ['seal-dark.svg', 'seal-mike-dark.svg', 'MANDATE MIKE'],
+    ['seal.svg', 'seal-light.svg', 'HEADHONCHO · MANDATE MIKE'],
+    ['seal.svg', 'seal-mike.svg', 'HEADHONCHO · MANDATE MIKE'],
+    ['seal.svg', 'seal-mike-light.svg', 'HEADHONCHO · MANDATE MIKE'],
+    ['seal-dark.svg', 'seal-mike-dark.svg', 'HEADHONCHO · MANDATE MIKE'],
+    ['seal-michele.svg', 'seal-michele-light.svg', 'HEADHONCHO · MANDATE MICHELE'],
   ]) {
     const defSvg = fs.readFileSync(path.join(ASSETS_DIR, defFile), 'utf8');
     const mikeSvg = fs.readFileSync(path.join(ASSETS_DIR, mikeFile), 'utf8');
-    assert.equal(defSvg, mikeSvg, `${defFile} must match Mandate Mike variant ${mikeFile}`);
+    assert.equal(defSvg, mikeSvg, `${defFile} must match paired variant ${mikeFile}`);
     assert.ok(defSvg.includes(expectedText), `${defFile} must display ${expectedText}`);
   }
 
   for (const [micheleFile, expectedText] of [
     ['badge-michele.svg', 'HEADHONCHO · MICHELE'],
     ['badge-michele-dark.svg', 'HEADHONCHO · MICHELE'],
-    ['seal-michele.svg', 'MANDATE MICHELE'],
-    ['seal-michele-dark.svg', 'MANDATE MICHELE'],
+    ['seal-michele.svg', 'HEADHONCHO · MANDATE MICHELE'],
+    ['seal-michele-light.svg', 'HEADHONCHO · MANDATE MICHELE'],
+    ['seal-michele-dark.svg', 'HEADHONCHO · MANDATE MICHELE'],
     ['michele.svg', 'MICHELE · C✦'],
     ['michele-dark.svg', 'MICHELE · C✦'],
   ]) {
     const content = fs.readFileSync(path.join(ASSETS_DIR, micheleFile), 'utf8');
     assert.ok(content.includes(expectedText), `${micheleFile} must retain Mandate Michele variant copy`);
+  }
+
+  // Unified 512x512 serrated tax-stamp medallion parity across all 9 seal SVGs and 9 seal PNGs
+  const sealNames = [
+    'seal',
+    'seal-light',
+    'seal-dark',
+    'seal-mike',
+    'seal-mike-light',
+    'seal-mike-dark',
+    'seal-michele',
+    'seal-michele-light',
+    'seal-michele-dark',
+  ];
+  for (const base of sealNames) {
+    const svg = fs.readFileSync(path.join(ASSETS_DIR, `${base}.svg`), 'utf8');
+    assert.match(svg, /viewBox="0 0 512 512" width="512" height="512"/, `${base}.svg must be 512x512`);
+    assert.match(svg, /<polygon points="/, `${base}.svg must render serrated rosette & stars`);
+    assert.match(svg, /<image href="data:image\/png;base64,/, `${base}.svg must embed canonical sticker portrait`);
+    assert.match(svg, /3-GATE VERIFIED/, `${base}.svg must include 3-GATE VERIFIED verification ribbon`);
+
+    const png = decodePng(fs.readFileSync(path.join(ASSETS_DIR, `${base}.png`)));
+    assert.equal(png.width, 512, `${base}.png width must be 512`);
+    assert.equal(png.height, 512, `${base}.png height must be 512`);
+    // All 4 outer corners must be fully transparent (rgba 0,0,0,0) outside the serrated teeth
+    for (const [cx, cy] of [[0, 0], [511, 0], [0, 511], [511, 511]]) {
+      const off = (cy * 512 + cx) * 4;
+      assert.equal(png.data[off + 3], 0, `${base}.png corner (${cx},${cy}) must be transparent`);
+    }
   }
 });

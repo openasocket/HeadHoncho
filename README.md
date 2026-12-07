@@ -37,9 +37,9 @@
   </p>
 </div>
 
-| Default Persona: **Mandate Mike** (`/headhoncho mike`) | Companion Persona: **Mandate Michele** (`/headhoncho michele`) |
-| :---: | :---: |
-| <picture><source media="(prefers-color-scheme: dark)" srcset="assets/mike-dark.png"><source media="(prefers-color-scheme: light)" srcset="assets/mike.png"><img src="assets/mike.png" width="180" alt="Mandate Mike (Michael)"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/michele-dark.png"><source media="(prefers-color-scheme: light)" srcset="assets/michele.png"><img src="assets/michele.png" width="180" alt="Mandate Michele"></picture> |
+| Default Persona: **Mandate Mike** (`/headhoncho mike`) | Companion Persona: **Mandate Michele** (`/headhoncho michele`) | **3-Gate Verification Seal** (`512×512`) |
+| :---: | :---: | :---: |
+| <picture><source media="(prefers-color-scheme: dark)" srcset="assets/mike-dark.png"><source media="(prefers-color-scheme: light)" srcset="assets/mike.png"><img src="assets/mike.png" width="180" alt="Mandate Mike (Michael)"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/michele-dark.png"><source media="(prefers-color-scheme: light)" srcset="assets/michele.png"><img src="assets/michele.png" width="180" alt="Mandate Michele"></picture> | <picture><source media="(prefers-color-scheme: dark)" srcset="assets/seal-dark.png"><source media="(prefers-color-scheme: light)" srcset="assets/seal-light.png"><img src="assets/seal.png" width="210" alt="HeadHoncho — Mandate Mike 3-Gate Verification Seal"></picture> |
 
 ---
 
@@ -296,7 +296,7 @@ HeadHoncho uses a **Dual Adaptive** polarity harmonized with the Crew Universe D
 | **Hero Dual Banner** | [`assets/hero-dual.png`](./assets/hero-dual.png) | [`assets/hero-dual-dark.png`](./assets/hero-dual-dark.png) | PNG `1600×760` |
 | **Governance Badges (Default: Mandate Mike)** | [`assets/badge.png`](./assets/badge.png) · [`assets/badge.svg`](./assets/badge.svg) *(+ Mike / Michele variants)* | [`assets/badge-dark.png`](./assets/badge-dark.png) · [`assets/badge-dark.svg`](./assets/badge-dark.svg) *(+ Mike / Michele variants)* | PNG `360×44` · SVG `600×44` |
 | **Alter-Ego Portraits & Stickers** | [`assets/mike.png`](./assets/mike.png) · [`assets/michele.png`](./assets/michele.png) · [`assets/mike.svg`](./assets/mike.svg) · [`assets/michele.svg`](./assets/michele.svg) | [`assets/mike-dark.png`](./assets/mike-dark.png) · [`assets/michele-dark.png`](./assets/michele-dark.png) · [`assets/mike-dark.svg`](./assets/mike-dark.svg) · [`assets/michele-dark.svg`](./assets/michele-dark.svg) | Portrait PNGs `1024×1024` HiDPI · Emblems SVG `256×256` · Stickers ([`mike-sticker.png`](./assets/mike-sticker.png) / [`michele-sticker.png`](./assets/michele-sticker.png)) `1024×1024` |
-| **Executive Seals (Default: Mandate Mike)** | [`assets/seal.png`](./assets/seal.png) · [`assets/seal.svg`](./assets/seal.svg) *(+ Mike / Michele variants)* | [`assets/seal-dark.png`](./assets/seal-dark.png) · [`assets/seal-dark.svg`](./assets/seal-dark.svg) *(+ Mike / Michele variants)* | PNG `240×240` · SVG `240×240` |
+| **Verification Seals (Light-Identity Default: Mandate Mike)** | [`assets/seal.png`](./assets/seal.png) · [`assets/seal-light.png`](./assets/seal-light.png) · [`assets/seal.svg`](./assets/seal.svg) · [`assets/seal-light.svg`](./assets/seal-light.svg) *(+ Mike / Michele `-light` variants)* | [`assets/seal-dark.png`](./assets/seal-dark.png) · [`assets/seal-dark.svg`](./assets/seal-dark.svg) *(+ Mike / Michele `-dark` variants)* | PNG `512×512` · SVG `512×512` *(serrated tax-stamp medallion, transparent outer canvas)* |
 | **App Icons & Favicons** | [`assets/icons/`](./assets/icons) (`favicon-16x16.png` … `icon-1024.png`, `icon-mike-512.png`, `icon-michele-512.png`) | [`favicon.ico`](./favicon.ico) · [`assets/favicon.ico`](./assets/favicon.ico) | PNG `16×16` to `1024×1024` · 6-frame ICO (`16/32/48/64/128/256`) |
 
 Rebuild deterministic visual assets with zero external dependencies:
