@@ -992,6 +992,7 @@ function buildAlterEgoEmblemSvg(palette, cPathD, crestPathD, starPathD) {
 // ---------------------------------------------------------------------------
 
 const PROTECTED_RASTER_PATTERNS = [
+  /^assets\/logo(?:-dark)?\.png$/i,
   /^assets\/mike(?:-[a-z0-9-]+)?\.png$/i,
   /^assets\/michele(?:-[a-z0-9-]+)?\.png$/i,
   /^assets\/hero-dual(?:-[a-z0-9-]+)?\.png$/i,
@@ -1064,21 +1065,21 @@ function buildGeometry() {
 function buildSvgOutputEntries(geom = buildGeometry()) {
   const { cPathD, starPathD, mikeCrestPathD, micheleCrestPathD } = geom;
   return [
-    // Logos (Light & Dark)
-    ['assets/logo.svg', Buffer.from(buildLogoSvg(PALETTES.mikeLight, cPathD, mikeCrestPathD, starPathD, 'MANDATE MIKE / MICHELE · ACTING CEO ↔ CHIEF OF STAFF'), 'utf8')],
-    ['assets/logo-dark.svg', Buffer.from(buildLogoSvg(PALETTES.mikeDark, cPathD, mikeCrestPathD, starPathD, 'MANDATE MIKE / MICHELE · WALNUT & BRASS'), 'utf8')],
+    // Logos (Light & Dark — default to Mandate Mike)
+    ['assets/logo.svg', Buffer.from(buildLogoSvg(PALETTES.mikeLight, cPathD, mikeCrestPathD, starPathD, 'MANDATE MIKE · ACTING CEO ↔ CHIEF OF STAFF'), 'utf8')],
+    ['assets/logo-dark.svg', Buffer.from(buildLogoSvg(PALETTES.mikeDark, cPathD, mikeCrestPathD, starPathD, 'MANDATE MIKE · WALNUT & BRASS'), 'utf8')],
 
-    // Badges (Default, Mike, Michele — Light & Dark)
-    ['assets/badge.svg', Buffer.from(buildBadgeSvg(PALETTES.mikeLight, 'HEADHONCHO · MIKE/MICHELE'), 'utf8')],
-    ['assets/badge-dark.svg', Buffer.from(buildBadgeSvg(PALETTES.mikeDark, 'HEADHONCHO · MIKE/MICHELE'), 'utf8')],
+    // Badges (Default -> Mandate Mike, plus Mike & Michele variants — Light & Dark)
+    ['assets/badge.svg', Buffer.from(buildBadgeSvg(PALETTES.mikeLight, 'HEADHONCHO · MIKE'), 'utf8')],
+    ['assets/badge-dark.svg', Buffer.from(buildBadgeSvg(PALETTES.mikeDark, 'HEADHONCHO · MIKE'), 'utf8')],
     ['assets/badge-mike.svg', Buffer.from(buildBadgeSvg(PALETTES.mikeLight, 'HEADHONCHO · MIKE'), 'utf8')],
     ['assets/badge-mike-dark.svg', Buffer.from(buildBadgeSvg(PALETTES.mikeDark, 'HEADHONCHO · MIKE'), 'utf8')],
     ['assets/badge-michele.svg', Buffer.from(buildBadgeSvg(PALETTES.micheleLight, 'HEADHONCHO · MICHELE'), 'utf8')],
     ['assets/badge-michele-dark.svg', Buffer.from(buildBadgeSvg(PALETTES.micheleDark, 'HEADHONCHO · MICHELE'), 'utf8')],
 
-    // Seals (Default, Mike, Michele — Light & Dark)
-    ['assets/seal.svg', Buffer.from(buildSealSvg(PALETTES.mikeLight, cPathD, mikeCrestPathD, starPathD, 'MIKE ↔ MICHELE'), 'utf8')],
-    ['assets/seal-dark.svg', Buffer.from(buildSealSvg(PALETTES.mikeDark, cPathD, mikeCrestPathD, starPathD, 'MIKE ↔ MICHELE'), 'utf8')],
+    // Seals (Default -> Mandate Mike, plus Mike & Michele variants — Light & Dark)
+    ['assets/seal.svg', Buffer.from(buildSealSvg(PALETTES.mikeLight, cPathD, mikeCrestPathD, starPathD, 'MANDATE MIKE'), 'utf8')],
+    ['assets/seal-dark.svg', Buffer.from(buildSealSvg(PALETTES.mikeDark, cPathD, mikeCrestPathD, starPathD, 'MANDATE MIKE'), 'utf8')],
     ['assets/seal-mike.svg', Buffer.from(buildSealSvg(PALETTES.mikeLight, cPathD, mikeCrestPathD, starPathD, 'MANDATE MIKE'), 'utf8')],
     ['assets/seal-mike-dark.svg', Buffer.from(buildSealSvg(PALETTES.mikeDark, cPathD, mikeCrestPathD, starPathD, 'MANDATE MIKE'), 'utf8')],
     ['assets/seal-michele.svg', Buffer.from(buildSealSvg(PALETTES.micheleLight, cPathD, micheleCrestPathD, starPathD, 'MANDATE MICHELE'), 'utf8')],

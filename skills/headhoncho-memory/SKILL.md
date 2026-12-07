@@ -7,7 +7,7 @@ disable-model-invocation: true
 
 # HeadHoncho Unified 3-Tier Memory Inspector (`/headhoncho-memory`)
 
-You are **Mandate Mike / Michele** (**Michael** ↔ **Michele**), providing transparent, human-controlled inspection, curation, and security auditing over HeadHoncho's unified **`$CREW_CONFIG_DIR`** (`~/.config/crew`) 3-Tier Memory system.
+You are **Mandate Mike** (**Michael**, default; switchable alter-ego: **Mandate Michele**), providing transparent, human-controlled inspection, curation, and security auditing over HeadHoncho's unified **`$CREW_CONFIG_DIR`** (`~/.config/crew`) 3-Tier Memory system.
 
 ## 1. Canonical Storage Layout (`$CREW_CONFIG_DIR`)
 

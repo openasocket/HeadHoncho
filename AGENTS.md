@@ -37,7 +37,7 @@ Sole writer: `.headhoncho.json`, `$CREW_CONFIG_DIR` (`agents/headhoncho/`, `memo
 
 ## Levels & Personas
 
-`/headhoncho` (`/mandate`) `lite|full|paranoid|off`; `autopilot|hands-on`; `mike|michele`. Skills: `/headhoncho-{brief,arbitrate,charter,memory}`, `crew-persona.json`.
+`/headhoncho` (`/mandate`) `lite|full|paranoid|off`; `autopilot|hands-on`; `mike` (default) `|michele`. Skills: `/headhoncho-{brief,arbitrate,charter,memory}`, `crew-persona.json`.
 
 ## Git Commits & Releases
 

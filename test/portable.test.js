@@ -1142,3 +1142,69 @@ test('Fleet-wide Git commit trailer, bulleted commit notes, explicit release not
     assert.ok(descBytes <= 140, `skills/${dir}/SKILL.md description exceeds 140 UTF-8 bytes (${descBytes})`);
   }
 });
+
+test('Mandate Mike (mike) is the default persona, logo, badge, seal, and icon while Mandate Michele (michele) stays fully switchable', () => {
+  const {
+    PERSONAS,
+    DEFAULT_PERSONA,
+    defaultPersona,
+    normalizePersona,
+    personaLabel,
+  } = require('../hooks/lib');
+  const { sanitizeLedger } = require('../hooks/ledger');
+
+  // 1. Runtime defaults & switchable Michele alter-ego
+  assert.deepEqual(PERSONAS, ['mike', 'michele']);
+  assert.equal(DEFAULT_PERSONA, 'mike');
+  const cleanEnv = { HOME: os.tmpdir(), XDG_CONFIG_HOME: path.join(os.tmpdir(), 'hh-nonexistent-cfg') };
+  assert.equal(defaultPersona(cleanEnv), 'mike');
+  assert.equal(defaultPersona({ ...cleanEnv, HEADHONCHO_PERSONA: 'michele' }), 'michele');
+  assert.equal(sanitizeLedger({}).persona, 'mike');
+  assert.equal(sanitizeLedger({ persona: 'michele' }).persona, 'michele');
+  assert.equal(normalizePersona('mandate-mike'), 'mike');
+  assert.equal(normalizePersona('mandate-michele'), 'michele');
+  assert.match(personaLabel('mike'), /Mandate Mike/);
+  assert.equal(personaLabel('michele'), 'Mandate Michele');
+
+  // 2. Committed default state & Canon §4.5 manifest
+  const ledger = readJson('.headhoncho.json');
+  assert.equal(ledger.persona, 'mike');
+  const manifest = readJson('crew-persona.json');
+  assert.deepEqual(manifest.alterEgos[0], { id: 'mike', name: 'Mandate Mike' });
+  assert.deepEqual(manifest.alterEgos[1], { id: 'michele', name: 'Mandate Michele' });
+
+  // 3. README primary heading & alter-ego table
+  const readme = fs.readFileSync(path.join(REPO_ROOT, 'README.md'), 'utf8');
+  assert.match(readme, /<h1>HeadHoncho — Mandate Mike<\/h1>/);
+  assert.match(readme, /Default Persona: \*\*Mandate Mike\*\*/);
+  assert.match(readme, /Companion Persona: \*\*Mandate Michele\*\*/);
+
+  // 4. Default raster assets align byte-for-byte with Mandate Mike while Michele assets remain bundled
+  for (const [defRel, mikeRel] of [
+    ['assets/logo.png', 'assets/mike.png'],
+    ['assets/logo-dark.png', 'assets/mike-dark.png'],
+    ['assets/badge.png', 'assets/badge-mike.png'],
+    ['assets/badge-dark.png', 'assets/badge-mike-dark.png'],
+    ['assets/seal.png', 'assets/seal-mike.png'],
+    ['assets/seal-dark.png', 'assets/seal-mike-dark.png'],
+    ['assets/icons/icon-512.png', 'assets/icons/icon-mike-512.png'],
+  ]) {
+    assert.deepEqual(
+      fs.readFileSync(path.join(REPO_ROOT, defRel)),
+      fs.readFileSync(path.join(REPO_ROOT, mikeRel)),
+      `${defRel} must match Mandate Mike asset ${mikeRel}`
+    );
+  }
+  for (const micheleRel of [
+    'assets/michele.png',
+    'assets/michele-dark.png',
+    'assets/michele-sticker.png',
+    'assets/badge-michele.png',
+    'assets/badge-michele-dark.png',
+    'assets/seal-michele.png',
+    'assets/seal-michele-dark.png',
+    'assets/icons/icon-michele-512.png',
+  ]) {
+    assert.equal(fs.existsSync(path.join(REPO_ROOT, micheleRel)), true, `Missing switchable Michele asset: ${micheleRel}`);
+  }
+});

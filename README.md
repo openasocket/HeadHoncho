@@ -2,25 +2,25 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/logo-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="assets/logo.png">
-    <img src="assets/logo.png" alt="HeadHoncho Logo" width="220">
+    <img src="assets/logo.png" alt="HeadHoncho — Mandate Mike Logo" width="220">
   </picture>
 
-  <h1>HeadHoncho</h1>
+  <h1>HeadHoncho — Mandate Mike</h1>
 
-  <p><em>Mandate Mike &amp; Mandate Michele — Dual-Mode Executive Governance for the Crew Universe</em></p>
+  <p><em>Mandate Mike (default) ↔ Mandate Michele — Dual-Mode Executive Governance for the Crew Universe</em></p>
 
   <p>
     <picture>
       <source media="(prefers-color-scheme: dark)" srcset="assets/badge-dark.svg">
       <source media="(prefers-color-scheme: light)" srcset="assets/badge.svg">
-      <img src="assets/badge.svg" alt="HeadHoncho — Charter-Aligned · Decisive · Accountable" height="32">
+      <img src="assets/badge.svg" alt="HeadHoncho · Mandate Mike — Charter-Aligned · Decisive · Accountable" height="32">
     </picture>
   </p>
 
   <p>
     <a href="./LICENSE"><img src="https://img.shields.io/badge/version-v0.2.0%20%C2%B7%20AGPL--3.0-44403c?style=flat-square&labelColor=1c1917" alt="v0.2.0 AGPL-3.0-only"></a>
     <img src="https://img.shields.io/badge/harnesses-9%20Harnesses-b45309?style=flat-square&labelColor=1c1917" alt="9 Harnesses">
-    <img src="https://img.shields.io/badge/tests-121%20Tests%20Passing-78350f?style=flat-square&labelColor=1c1917" alt="121 Tests Passing">
+    <img src="https://img.shields.io/badge/tests-123%20Tests%20Passing-78350f?style=flat-square&labelColor=1c1917" alt="123 Tests Passing">
     <img src="https://img.shields.io/badge/runtime-Zero%20Deps%20%C2%B7%20Node%20%3E%3D%2018-a16207?style=flat-square&labelColor=1c1917" alt="Zero Deps · Node >= 18">
     <img src="https://img.shields.io/badge/rails-SafeGateNonOverridable%20%C2%B7%20INV--LLM--06-92400e?style=flat-square&labelColor=1c1917" alt="SafeGateNonOverridable · INV-LLM-06">
   </p>
@@ -28,7 +28,7 @@
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="assets/hero-dual-dark.png">
     <source media="(prefers-color-scheme: light)" srcset="assets/hero-dual.png">
-    <img src="assets/hero-dual.png" alt="HeadHoncho — Mandate Mike &amp; Mandate Michele Dual-Mode Executive Governance" width="880">
+    <img src="assets/hero-dual.png" alt="HeadHoncho — Mandate Mike (default) &amp; Mandate Michele Dual-Mode Executive Governance" width="880">
   </picture>
 
   <p>
@@ -271,14 +271,14 @@ Tier-3 GRPO: 4 signal(s), net delta +0.45.
 ## Verification, Testing & Safety Guarantees
 
 ```bash
-# Run the full zero-dependency test suite (121 tests across 16 test files)
+# Run the full zero-dependency test suite (123 tests across 16 test files)
 npm test
 
 # Audit exact package tarball contents (zero PNG/ICO/test/build-assets leakage)
 npm pack --dry-run
 ```
 
-- **Test & CI Matrix:** `npm test` runs `node --test test/*.test.js` (**121 tests across 16 test files**, zero runtime dependencies, Node `>= 18`). [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) runs on `Node 18 / 20 / 22` with read-only `permissions: contents: read`, executing `npm test`, SVG XML well-formedness validation, and `npm pack --dry-run` allowlist verification.
+- **Test & CI Matrix:** `npm test` runs `node --test test/*.test.js` (**123 tests across 16 test files**, zero runtime dependencies, Node `>= 18`). [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) runs on `Node 18 / 20 / 22` with read-only `permissions: contents: read`, executing `npm test`, SVG XML well-formedness validation, and `npm pack --dry-run` allowlist verification.
 - **Filesystem Safety ([`lib/fs-safe.js`](./lib/fs-safe.js)):** Enforces `O_NOFOLLOW` where supported, refuses leaf/ancestor/nested symlinks fail-closed, reads regular files with strict byte caps, and performs atomic `wx` sibling-temp writes with guaranteed `.tmp` cleanup.
 - **Shell-Free Subprocess Execution:** `scripts/install-all.js` and `scripts/codex-config.js` execute with `shell: false` unconditionally, scrub dangerous loader/git env vars, and resolve Windows npm `.cmd` shims to verified directory-contained Node entrypoints (`resolveCmdShim` / `buildSafeSpawnSpec`).
 - **Fail-Closed Parsers & Runtime Guard:** Malformed JSON or TOML (`mergeGrokEnabledPluginsToml`, `mergeCodexConfigToml`, `mergeCursorHooksJson`) fails closed without clobbering user configs. [`hooks/guard.js`](./hooks/guard.js) enforces `PreToolUse` protection over `.ai-audit/`, `.crew.json`, sibling `.<peer>.json` stores, `.headhoncho.json` Veto rails, `INV-LLM-06` worktree-only Autopilot, compartment wall markings, anti-memory-poisoning, hardcoded secrets, and unsafe ops.
@@ -292,11 +292,11 @@ HeadHoncho uses a **Dual Adaptive** polarity harmonized with the Crew Universe D
 
 | Asset Family | Light (**Boardroom Ivory**) | Dark (**Walnut & Brass**) | Exact Measured Dimensions |
 | :--- | :--- | :--- | :--- |
-| **Logo Lockup** | [`assets/logo.png`](./assets/logo.png) · [`assets/logo.svg`](./assets/logo.svg) | [`assets/logo-dark.png`](./assets/logo-dark.png) · [`assets/logo-dark.svg`](./assets/logo-dark.svg) | PNG `520×132` · SVG `540×132` |
+| **Logo Lockup (Default: Mandate Mike)** | [`assets/logo.png`](./assets/logo.png) · [`assets/logo.svg`](./assets/logo.svg) | [`assets/logo-dark.png`](./assets/logo-dark.png) · [`assets/logo-dark.svg`](./assets/logo-dark.svg) | PNG `1024×1024` (Mandate Mike portrait) · SVG `540×132` (Mandate Mike wordmark) |
 | **Hero Dual Banner** | [`assets/hero-dual.png`](./assets/hero-dual.png) | [`assets/hero-dual-dark.png`](./assets/hero-dual-dark.png) | PNG `1600×760` |
-| **Governance Badges** | [`assets/badge.png`](./assets/badge.png) · [`assets/badge.svg`](./assets/badge.svg) *(+ Mike / Michele variants)* | [`assets/badge-dark.png`](./assets/badge-dark.png) · [`assets/badge-dark.svg`](./assets/badge-dark.svg) *(+ Mike / Michele variants)* | PNG `360×44` · SVG `600×44` |
+| **Governance Badges (Default: Mandate Mike)** | [`assets/badge.png`](./assets/badge.png) · [`assets/badge.svg`](./assets/badge.svg) *(+ Mike / Michele variants)* | [`assets/badge-dark.png`](./assets/badge-dark.png) · [`assets/badge-dark.svg`](./assets/badge-dark.svg) *(+ Mike / Michele variants)* | PNG `360×44` · SVG `600×44` |
 | **Alter-Ego Portraits & Stickers** | [`assets/mike.png`](./assets/mike.png) · [`assets/michele.png`](./assets/michele.png) · [`assets/mike.svg`](./assets/mike.svg) · [`assets/michele.svg`](./assets/michele.svg) | [`assets/mike-dark.png`](./assets/mike-dark.png) · [`assets/michele-dark.png`](./assets/michele-dark.png) · [`assets/mike-dark.svg`](./assets/mike-dark.svg) · [`assets/michele-dark.svg`](./assets/michele-dark.svg) | Portrait PNGs `1024×1024` HiDPI · Emblems SVG `256×256` · Stickers ([`mike-sticker.png`](./assets/mike-sticker.png) / [`michele-sticker.png`](./assets/michele-sticker.png)) `1024×1024` |
-| **Executive Seals** | [`assets/seal.png`](./assets/seal.png) · [`assets/seal.svg`](./assets/seal.svg) *(+ Mike / Michele variants)* | [`assets/seal-dark.png`](./assets/seal-dark.png) · [`assets/seal-dark.svg`](./assets/seal-dark.svg) *(+ Mike / Michele variants)* | PNG `240×240` · SVG `240×240` |
+| **Executive Seals (Default: Mandate Mike)** | [`assets/seal.png`](./assets/seal.png) · [`assets/seal.svg`](./assets/seal.svg) *(+ Mike / Michele variants)* | [`assets/seal-dark.png`](./assets/seal-dark.png) · [`assets/seal-dark.svg`](./assets/seal-dark.svg) *(+ Mike / Michele variants)* | PNG `240×240` · SVG `240×240` |
 | **App Icons & Favicons** | [`assets/icons/`](./assets/icons) (`favicon-16x16.png` … `icon-1024.png`, `icon-mike-512.png`, `icon-michele-512.png`) | [`favicon.ico`](./favicon.ico) · [`assets/favicon.ico`](./assets/favicon.ico) | PNG `16×16` to `1024×1024` · 6-frame ICO (`16/32/48/64/128/256`) |
 
 Rebuild deterministic visual assets with zero external dependencies:

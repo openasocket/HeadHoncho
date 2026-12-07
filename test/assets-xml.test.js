@@ -385,6 +385,8 @@ test('SVG builders safely escape adversarial characters (&, <, >, ", \') into we
 });
 
 test('buildSvgAssets and portrait-preservation guard protect custom comic-ink PNGs by default', () => {
+  assert.equal(isProtectedRasterPath('assets/logo.png'), true);
+  assert.equal(isProtectedRasterPath('assets/logo-dark.png'), true);
   assert.equal(isProtectedRasterPath('assets/mike.png'), true);
   assert.equal(isProtectedRasterPath('assets/mike-dark.png'), true);
   assert.equal(isProtectedRasterPath('assets/michele.png'), true);
@@ -436,5 +438,38 @@ test('buildSvgAssets and portrait-preservation guard protect custom comic-ink PN
     assert.equal(Boolean(overwriteEntry && overwriteEntry.preserved), false);
   } finally {
     fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('default logo, badge, and seal SVGs target Mandate Mike while keeping Mandate Michele variants intact', () => {
+  const logoLight = fs.readFileSync(path.join(ASSETS_DIR, 'logo.svg'), 'utf8');
+  const logoDark = fs.readFileSync(path.join(ASSETS_DIR, 'logo-dark.svg'), 'utf8');
+  assert.match(logoLight, /MANDATE MIKE · ACTING CEO ↔ CHIEF OF STAFF/);
+  assert.match(logoDark, /MANDATE MIKE · WALNUT &amp; BRASS/);
+  assert.equal(logoLight.includes('MICHELE'), false, 'default logo.svg should lead cleanly with Mandate Mike');
+  assert.equal(logoDark.includes('MICHELE'), false, 'default logo-dark.svg should lead cleanly with Mandate Mike');
+
+  for (const [defFile, mikeFile, expectedText] of [
+    ['badge.svg', 'badge-mike.svg', 'HEADHONCHO · MIKE'],
+    ['badge-dark.svg', 'badge-mike-dark.svg', 'HEADHONCHO · MIKE'],
+    ['seal.svg', 'seal-mike.svg', 'MANDATE MIKE'],
+    ['seal-dark.svg', 'seal-mike-dark.svg', 'MANDATE MIKE'],
+  ]) {
+    const defSvg = fs.readFileSync(path.join(ASSETS_DIR, defFile), 'utf8');
+    const mikeSvg = fs.readFileSync(path.join(ASSETS_DIR, mikeFile), 'utf8');
+    assert.equal(defSvg, mikeSvg, `${defFile} must match Mandate Mike variant ${mikeFile}`);
+    assert.ok(defSvg.includes(expectedText), `${defFile} must display ${expectedText}`);
+  }
+
+  for (const [micheleFile, expectedText] of [
+    ['badge-michele.svg', 'HEADHONCHO · MICHELE'],
+    ['badge-michele-dark.svg', 'HEADHONCHO · MICHELE'],
+    ['seal-michele.svg', 'MANDATE MICHELE'],
+    ['seal-michele-dark.svg', 'MANDATE MICHELE'],
+    ['michele.svg', 'MICHELE · C✦'],
+    ['michele-dark.svg', 'MICHELE · C✦'],
+  ]) {
+    const content = fs.readFileSync(path.join(ASSETS_DIR, micheleFile), 'utf8');
+    assert.ok(content.includes(expectedText), `${micheleFile} must retain Mandate Michele variant copy`);
   }
 });
