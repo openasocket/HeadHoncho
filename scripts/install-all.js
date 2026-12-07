@@ -234,7 +234,7 @@ function normalizeHarnessSelection(raw, flagName = '--harness') {
   return out;
 }
 
-function assertSafeVersion(value, fallback = '0.1.9') {
+function assertSafeVersion(value, fallback = '0.2.0') {
   const raw = typeof value === 'string' ? value.trim() : '';
   if (!raw || !SAFE_VERSION_RE.test(raw) || raw.includes('..') || raw.includes('/') || raw.includes('\\')) {
     return fallback;
@@ -247,9 +247,9 @@ function readCurrentVersion() {
     const pkg = JSON.parse(
       readRegularFileBounded(path.join(ROOT, 'package.json'), MAX_JSON_MANIFEST_BYTES, 'package.json')
     );
-    return isPlainObject(pkg) ? assertSafeVersion(pkg.version, '0.1.9') : '0.1.9';
+    return isPlainObject(pkg) ? assertSafeVersion(pkg.version, '0.2.0') : '0.2.0';
   } catch {
-    return '0.1.9';
+    return '0.2.0';
   }
 }
 
@@ -1200,7 +1200,7 @@ function pruneSupersededCaches(arg1 = {}, arg2, arg3) {
 
   const env = opts.env || process.env;
   const home = opts.home || getHomeDir(env);
-  const version = assertSafeVersion(opts.version || readCurrentVersion(), '0.1.9');
+  const version = assertSafeVersion(opts.version || readCurrentVersion(), '0.2.0');
   const id = assertSafePluginId(opts.pluginId || PLUGIN_ID, 'pluginId');
   const preferredGrokFolder = opts.grokCanonicalFolder || null;
   const scopedHarnesses = normalizeHarnessSelection(
