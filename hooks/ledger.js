@@ -156,10 +156,10 @@ const CONTEXT_BUDGET = Math.min(3200, Number(process.env.HEADHONCHO_CONTEXT_CHAR
 
 // Censorship regex covering URLs, IPv4, IPv6, emails, internal hostnames,
 // absolute local home/system paths, and common API tokens / private keys.
-const SENSITIVE_TEXT = /(?:https?:\/\/\S+|\b(?:\d{1,3}\.){3}\d{1,3}\b|(?<![A-Za-z0-9:_-])(?:(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}|(?:[0-9a-f]{1,4}:){2,7}:|:(?::[0-9a-f]{1,4}){1,7}|(?:[0-9a-f]{1,4}:){1,6}:[0-9a-f]{1,4}|(?:[0-9a-f]{1,4}:){1,5}(?::[0-9a-f]{1,4}){1,2}|(?:[0-9a-f]{1,4}:){1,4}(?::[0-9a-f]{1,4}){1,3}|(?:[0-9a-f]{1,4}:){1,3}(?::[0-9a-f]{1,4}){1,4}|(?:[0-9a-f]{1,4}:){1,2}(?::[0-9a-f]{1,4}){1,5}|[0-9a-f]{1,4}:(?::[0-9a-f]{1,4}){1,6})(?![A-Za-z0-9:_-])|\b[\w.+-]+@[\w-]+\.[\w.-]+\b|\b[\w-]+\.(?:internal|corp|local|lan|intranet|home\.arpa|amazonaws\.com|rds\.amazonaws\.com|svc\.cluster\.local)\b|(?<![A-Za-z0-9_.-])(?:\/(?:Users|home|private|var\/folders|tmp|Volumes|etc|root)\/\S+|~\/[^\s"'<>]+)|(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s"'<>]+|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|npm_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{35}|rk_live_[0-9A-Za-z]{20,}|pk_live_[0-9A-Za-z]{20,})\b|-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----)/gi;
+const SENSITIVE_TEXT = /(?:https?:\/\/\S+|\b(?:\d{1,3}\.){3}\d{1,3}\b|(?<![A-Za-z0-9:_-])(?:(?:[0-9a-f]{1,4}:){7}[0-9a-f]{1,4}|(?:[0-9a-f]{1,4}:){2,7}:|:(?::[0-9a-f]{1,4}){1,7}|(?:[0-9a-f]{1,4}:){1,6}:[0-9a-f]{1,4}|(?:[0-9a-f]{1,4}:){1,5}(?::[0-9a-f]{1,4}){1,2}|(?:[0-9a-f]{1,4}:){1,4}(?::[0-9a-f]{1,4}){1,3}|(?:[0-9a-f]{1,4}:){1,3}(?::[0-9a-f]{1,4}){1,4}|(?:[0-9a-f]{1,4}:){1,2}(?::[0-9a-f]{1,4}){1,5}|[0-9a-f]{1,4}:(?::[0-9a-f]{1,4}){1,6})(?![A-Za-z0-9:_-])|(?<![A-Za-z0-9_.+-])[\w.+-]+@[\w-]+\.[\w.-]+\b|(?<![A-Za-z0-9_-])[\w-]+\.(?:internal|corp|local|lan|intranet|home\.arpa|amazonaws\.com|rds\.amazonaws\.com|svc\.cluster\.local)\b|(?<![A-Za-z0-9_.-])(?:\/(?:Users|home|private|var\/folders|tmp|Volumes|etc|root)\/\S+|~\/[^\s"'<>]+)|(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s"'<>]+|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|npm_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{35}|rk_live_[0-9A-Za-z]{20,}|pk_live_[0-9A-Za-z]{20,})\b|-----BEGIN (?:[A-Z0-9 ]{1,64} )?PRIVATE KEY-----)/gi;
 
 const SENSITIVE_SECRET_RE =
-  /(?:-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|npm_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{35}|rk_live_[0-9A-Za-z]{20,}|pk_live_[0-9A-Za-z]{20,})\b)/;
+  /(?:-----BEGIN (?:[A-Z0-9 ]{1,64} )?PRIVATE KEY-----|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|npm_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{35}|rk_live_[0-9A-Za-z]{20,}|pk_live_[0-9A-Za-z]{20,})\b)/;
 
 // Multi-view RT-GATE-01 de-obfuscation constants (bounded CPU & memory, zero ReDoS).
 const MAX_DECODE_DEPTH = 3;
@@ -393,7 +393,7 @@ function decodeBase64Bytes(token) {
   const hasUrl = trimmed.includes('-') || trimmed.includes('_');
   if (hasStd && hasUrl) return null;
 
-  const unpadded = trimmed.replace(/=+$/, '');
+  const unpadded = trimmed.replace(/(?<!=)=+$/, '');
   const padCount = trimmed.length - unpadded.length;
   if (padCount > 2 || unpadded.includes('=')) return null;
   if (padCount > 0 && trimmed.length % 4 !== 0) return null;
@@ -442,15 +442,23 @@ function decodeBase64Text(token) {
 
 function collectBase64Subtokens(span) {
   const out = [span];
+  const seen = new Set(out);
   if (!/[_\-/+]/.test(span)) return out;
+  const add = (tok) => {
+    if (tok.length >= 12 && !seen.has(tok) && out.length < MAX_BASE64_CANDIDATES) {
+      seen.add(tok);
+      out.push(tok);
+    }
+  };
   for (const delim of ['_', '-', '/']) {
+    if (out.length >= MAX_BASE64_CANDIDATES) break;
     const pos = span.indexOf(delim);
     if (pos >= 0) {
-      const suffix = span.slice(pos + 1);
-      if (suffix.length >= 12 && !out.includes(suffix)) out.push(suffix);
+      add(span.slice(pos + 1));
     }
     for (const part of span.split(delim)) {
-      if (part.length >= 12 && !out.includes(part)) out.push(part);
+      if (out.length >= MAX_BASE64_CANDIDATES) break;
+      add(part);
     }
   }
   return out;
@@ -459,7 +467,7 @@ function collectBase64Subtokens(span) {
 function isPureBase64Line(line) {
   const t = String(line || '').trim();
   if (t.length < 8) return false;
-  const unpadded = t.replace(/=+$/, '');
+  const unpadded = t.replace(/(?<!=)=+$/, '');
   const pad = t.length - unpadded.length;
   if (pad > 2 || !unpadded) return false;
   return /^[A-Za-z0-9+/_-]+$/.test(unpadded);
@@ -1431,7 +1439,7 @@ function isIsolatedGitWorktree(cwd = process.cwd(), env = process.env) {
       if (st.isDirectory()) return false;
       if (st.isFile()) {
         const raw = readRegularFileBounded(dotGit, 65536, '.git').slice(0, 4096);
-        return /^\s*gitdir:\s*.*(?:\/|\\)worktrees(?:\/|\\)[^/\r\n\\]+/im.test(raw);
+        return /^[ \t]*gitdir:[ \t]*[^\r\n]*(?:\/|\\)worktrees(?:\/|\\)[^/\r\n\\]+/im.test(raw);
       }
       return false;
     } catch {
@@ -1512,7 +1520,7 @@ function checkWorktreeAutopilotLock(cwd = process.cwd(), options = {}, env = pro
 // 1-Line DECISIONS.md Autonomous Assumption Log:
 // Format: YYYY-MM-DD | headhoncho | <call> | <why> | revert: <how>
 const DECISION_LOG_LINE_RE =
-  /^(\d{4}-\d{2}-\d{2})\s*\|\s*([^|\r\n]+?)\s*\|\s*([^|\r\n]+?)\s*\|\s*([^|\r\n]+?)\s*\|\s*revert:\s*([^\r\n]+)$/i;
+  /^(\d{4}-\d{2}-\d{2})[ \t]*\|[ \t]*([^\s|\r\n][^|\r\n]*)\|[ \t]*([^\s|\r\n][^|\r\n]*)\|[ \t]*([^\s|\r\n][^|\r\n]*)\|[ \t]*revert:[ \t]*([^\s\r\n][^\r\n]*)$/i;
 
 function sanitizePipeField(raw, maxLen = 180) {
   return sanitizeText(String(raw || ''), maxLen).replace(/\|/g, '/').trim();
@@ -1833,7 +1841,7 @@ function validateChairmanVeto(action = {}, ledger = null, crewPolicy = null) {
 
 function parseKeyValues(headerArgs) {
   const map = {};
-  const re = /([a-zA-Z0-9_-]+)=([^\s\]]+)/g;
+  const re = /(?<![a-zA-Z0-9_-])([a-zA-Z0-9_-]+)=([^\s\]]+)/g;
   let m;
   while ((m = re.exec(String(headerArgs || ''))) !== null) {
     map[m[1].toLowerCase()] = m[2];
@@ -1849,7 +1857,7 @@ function parseFieldLine(body, label) {
 
 function parseCrewPushback(text) {
   const s = String(text || '');
-  const header = /\[CREW-PUSHBACK\s+([^\]]+)\]/i.exec(s);
+  const header = /\[CREW-PUSHBACK[ \t]+([^\s\[\]\r\n][^\[\]\r\n]*)\]/i.exec(s);
   if (!header) return null;
 
   const kv = parseKeyValues(header[1]);
@@ -1913,7 +1921,7 @@ function formatCrewPushback(pb = {}) {
 
 function parseCrewSync(text) {
   const s = String(text || '');
-  const header = /\[CREW-SYNC\s+([^\]]+)\]/i.exec(s);
+  const header = /\[CREW-SYNC[ \t]+([^\s\[\]\r\n][^\[\]\r\n]*)\]/i.exec(s);
   if (!header) return null;
 
   const kv = parseKeyValues(header[1]);
@@ -2590,11 +2598,30 @@ function acceptVerifiedValue(root = process.cwd(), vvEntry = {}, env = process.e
   };
 }
 
-function stableStringify(value) {
-  if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`;
-  const keys = Object.keys(value).sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(value[k])}`).join(',')}}`;
+const STABLE_STRINGIFY_MAX_DEPTH = 64;
+const STABLE_STRINGIFY_MAX_NODES = 50000;
+
+function stableStringify(value, ancestors = new WeakSet(), depth = 0, state = { nodes: 0 }) {
+  state.nodes += 1;
+  if (state.nodes > STABLE_STRINGIFY_MAX_NODES) return '"[max-nodes]"';
+  if (value === undefined) return 'null';
+  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null';
+  if (depth > STABLE_STRINGIFY_MAX_DEPTH) return '"[max-depth]"';
+  if (ancestors.has(value)) return '"[circular]"';
+  ancestors.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return `[${value.map((item) => stableStringify(item, ancestors, depth + 1, state)).join(',')}]`;
+    }
+    const keys = Object.keys(value)
+      .filter((k) => value[k] !== undefined && typeof value[k] !== 'function' && typeof value[k] !== 'symbol')
+      .sort();
+    return `{${keys
+      .map((k) => `${JSON.stringify(k)}:${stableStringify(value[k], ancestors, depth + 1, state)}`)
+      .join(',')}}`;
+  } finally {
+    ancestors.delete(value);
+  }
 }
 
 function computeDeltaBrief(root = process.cwd(), env = process.env, options = {}) {

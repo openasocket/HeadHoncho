@@ -406,82 +406,108 @@ function normalizeControl(raw, defaultFrameworkId, defaultDomain = '') {
   };
 }
 
-function collectControlsFromFrameworkNode(node, fwId, bucket, seenIds, defaultDomain = '') {
-  if (!node) return;
-  if (Array.isArray(node)) {
-    for (const item of node) {
-      if (bucket.length >= MAX_CONTROLS_PER_FRAMEWORK) break;
-      const ctrl = normalizeControl(item, fwId, defaultDomain);
-      if (!ctrl || ctrl.framework !== fwId) continue;
-      if (seenIds.has(ctrl.id)) continue;
-      seenIds.add(ctrl.id);
-      bucket.push(ctrl);
-    }
-    return;
-  }
-  if (!isPlainObject(node)) return;
+const MAX_RUBRIC_WALK_DEPTH = 24;
+const MAX_RUBRIC_WALK_NODES = 20000;
 
-  const listKeys = ['controls', 'criteria', 'clauses', 'items', 'rules', 'annexA', 'annex_a'];
-  let foundExplicitList = false;
-  for (const key of listKeys) {
-    if (!Object.prototype.hasOwnProperty.call(node, key)) continue;
-    const dom = key === 'annexA' || key === 'annex_a' ? 'Annex-A' : defaultDomain;
-    if (Array.isArray(node[key])) {
-      foundExplicitList = true;
-      collectControlsFromFrameworkNode(node[key], fwId, bucket, seenIds, dom);
-    } else if (isPlainObject(node[key])) {
-      foundExplicitList = true;
-      for (const [subKey, subVal] of Object.entries(node[key])) {
-        if (subKey === '__proto__' || subKey === 'constructor' || subKey === 'prototype') continue;
-        if (isPlainObject(subVal) && !Array.isArray(subVal) && !Array.isArray(subVal.controls) && !Array.isArray(subVal.items)) {
-          collectControlsFromFrameworkNode(
-            [{ id: subVal.id || subKey, ...subVal }],
-            fwId,
-            bucket,
-            seenIds,
-            dom || subKey
-          );
-        } else {
-          collectControlsFromFrameworkNode(subVal, fwId, bucket, seenIds, dom || subKey);
+function collectControlsFromFrameworkNode(
+  node,
+  fwId,
+  bucket,
+  seenIds,
+  defaultDomain = '',
+  depth = 0,
+  ancestors = new WeakSet(),
+  state = { nodes: 0 }
+) {
+  if (!node || depth > MAX_RUBRIC_WALK_DEPTH) return;
+  state.nodes += 1;
+  if (state.nodes > MAX_RUBRIC_WALK_NODES) return;
+  if (bucket.length >= MAX_CONTROLS_PER_FRAMEWORK) return;
+  if (typeof node === 'object') {
+    if (ancestors.has(node)) return;
+    ancestors.add(node);
+  }
+  try {
+    if (Array.isArray(node)) {
+      for (const item of node) {
+        if (bucket.length >= MAX_CONTROLS_PER_FRAMEWORK) break;
+        const ctrl = normalizeControl(item, fwId, defaultDomain);
+        if (!ctrl || ctrl.framework !== fwId) continue;
+        if (seenIds.has(ctrl.id)) continue;
+        seenIds.add(ctrl.id);
+        bucket.push(ctrl);
+      }
+      return;
+    }
+    if (!isPlainObject(node)) return;
+
+    const listKeys = ['controls', 'criteria', 'clauses', 'items', 'rules', 'annexA', 'annex_a'];
+    let foundExplicitList = false;
+    for (const key of listKeys) {
+      if (!Object.prototype.hasOwnProperty.call(node, key)) continue;
+      const dom = key === 'annexA' || key === 'annex_a' ? 'Annex-A' : defaultDomain;
+      if (Array.isArray(node[key])) {
+        foundExplicitList = true;
+        collectControlsFromFrameworkNode(node[key], fwId, bucket, seenIds, dom, depth + 1, ancestors, state);
+      } else if (isPlainObject(node[key])) {
+        foundExplicitList = true;
+        for (const [subKey, subVal] of Object.entries(node[key])) {
+          if (subKey === '__proto__' || subKey === 'constructor' || subKey === 'prototype') continue;
+          if (isPlainObject(subVal) && !Array.isArray(subVal) && !Array.isArray(subVal.controls) && !Array.isArray(subVal.items)) {
+            collectControlsFromFrameworkNode(
+              [{ id: subVal.id || subKey, ...subVal }],
+              fwId,
+              bucket,
+              seenIds,
+              dom || subKey,
+              depth + 1,
+              ancestors,
+              state
+            );
+          } else {
+            collectControlsFromFrameworkNode(subVal, fwId, bucket, seenIds, dom || subKey, depth + 1, ancestors, state);
+          }
         }
       }
     }
-  }
 
-  // Support grouped domain/function sections (e.g. NIST govern/map/measure/manage, SOC 2 CC1..CC9, ISO clauses/sections)
-  const groupContainers = ['functions', 'domains', 'categories', 'sections'];
-  for (const gk of groupContainers) {
-    if (Object.prototype.hasOwnProperty.call(node, gk) && isPlainObject(node[gk])) {
-      foundExplicitList = true;
-      for (const [subKey, subVal] of Object.entries(node[gk])) {
-        if (subKey === '__proto__' || subKey === 'constructor' || subKey === 'prototype') continue;
-        collectControlsFromFrameworkNode(subVal, fwId, bucket, seenIds, subKey);
+    // Support grouped domain/function sections (e.g. NIST govern/map/measure/manage, SOC 2 CC1..CC9, ISO clauses/sections)
+    const groupContainers = ['functions', 'domains', 'categories', 'sections'];
+    for (const gk of groupContainers) {
+      if (Object.prototype.hasOwnProperty.call(node, gk) && isPlainObject(node[gk])) {
+        foundExplicitList = true;
+        for (const [subKey, subVal] of Object.entries(node[gk])) {
+          if (subKey === '__proto__' || subKey === 'constructor' || subKey === 'prototype') continue;
+          collectControlsFromFrameworkNode(subVal, fwId, bucket, seenIds, subKey, depth + 1, ancestors, state);
+        }
       }
     }
-  }
 
-  if (!foundExplicitList) {
-    const knownSectionKeys = new Set([
-      'govern',
-      'map',
-      'measure',
-      'manage',
-      'cc1',
-      'cc2',
-      'cc3',
-      'cc4',
-      'cc5',
-      'cc6',
-      'cc7',
-      'cc8',
-      'cc9',
-    ]);
-    for (const [k, v] of Object.entries(node)) {
-      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-      if (Array.isArray(v) && knownSectionKeys.has(k.toLowerCase())) {
-        collectControlsFromFrameworkNode(v, fwId, bucket, seenIds, k.toUpperCase());
+    if (!foundExplicitList) {
+      const knownSectionKeys = new Set([
+        'govern',
+        'map',
+        'measure',
+        'manage',
+        'cc1',
+        'cc2',
+        'cc3',
+        'cc4',
+        'cc5',
+        'cc6',
+        'cc7',
+        'cc8',
+        'cc9',
+      ]);
+      for (const [k, v] of Object.entries(node)) {
+        if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+        if (Array.isArray(v) && knownSectionKeys.has(k.toLowerCase())) {
+          collectControlsFromFrameworkNode(v, fwId, bucket, seenIds, k.toUpperCase(), depth + 1, ancestors, state);
+        }
       }
     }
+  } finally {
+    if (typeof node === 'object') ancestors.delete(node);
   }
 }
 
@@ -498,103 +524,126 @@ function createEmptyFrameworksMap(versionLabel = null) {
   return out;
 }
 
-function mergeParsedRubricPayload(parsed, targetFrameworks, seenByFw, { frameworkHint = null, defaultVersion = null } = {}) {
-  const addControl = (ctrl) => {
-    if (!ctrl) return;
-    const fw = targetFrameworks[ctrl.framework];
-    const seen = seenByFw[ctrl.framework];
-    if (!fw || !seen || fw.controls.length >= MAX_CONTROLS_PER_FRAMEWORK) return;
-    if (seen.has(ctrl.id)) return;
-    seen.add(ctrl.id);
-    fw.controls.push(ctrl);
-  };
+function mergeParsedRubricPayload(
+  parsed,
+  targetFrameworks,
+  seenByFw,
+  { frameworkHint = null, defaultVersion = null } = {},
+  depth = 0,
+  ancestors = new WeakSet()
+) {
+  if (!parsed || depth > MAX_RUBRIC_WALK_DEPTH) return;
+  if (typeof parsed === 'object') {
+    if (ancestors.has(parsed)) return;
+    ancestors.add(parsed);
+  }
+  try {
+    const addControl = (ctrl) => {
+      if (!ctrl) return;
+      const fw = targetFrameworks[ctrl.framework];
+      const seen = seenByFw[ctrl.framework];
+      if (!fw || !seen || fw.controls.length >= MAX_CONTROLS_PER_FRAMEWORK) return;
+      if (seen.has(ctrl.id)) return;
+      seen.add(ctrl.id);
+      fw.controls.push(ctrl);
+    };
 
-  if (Array.isArray(parsed)) {
-    for (const item of parsed) {
-      const isFrameworkContainer =
-        isPlainObject(item) &&
-        (Array.isArray(item.controls) ||
-          Array.isArray(item.criteria) ||
-          Array.isArray(item.clauses) ||
-          isPlainObject(item.clauses) ||
-          isPlainObject(item.annexA) ||
-          isPlainObject(item.annex_a) ||
-          isPlainObject(item.functions) ||
-          isPlainObject(item.domains) ||
-          isPlainObject(item.categories) ||
-          isPlainObject(item.sections));
-      if (isFrameworkContainer) {
-        const fwId = normalizeFrameworkId(item.id || item.framework || item.name) || frameworkHint;
-        if (fwId && targetFrameworks[fwId]) {
-          if (typeof item.version === 'string' && item.version.trim()) {
-            targetFrameworks[fwId].version = sanitizeText(item.version.trim(), 48);
+    if (Array.isArray(parsed)) {
+      for (const item of parsed) {
+        const isFrameworkContainer =
+          isPlainObject(item) &&
+          (Array.isArray(item.controls) ||
+            Array.isArray(item.criteria) ||
+            Array.isArray(item.clauses) ||
+            isPlainObject(item.clauses) ||
+            isPlainObject(item.annexA) ||
+            isPlainObject(item.annex_a) ||
+            isPlainObject(item.functions) ||
+            isPlainObject(item.domains) ||
+            isPlainObject(item.categories) ||
+            isPlainObject(item.sections));
+        if (isFrameworkContainer) {
+          const fwId = normalizeFrameworkId(item.id || item.framework || item.name) || frameworkHint;
+          if (fwId && targetFrameworks[fwId]) {
+            if (typeof item.version === 'string' && item.version.trim()) {
+              targetFrameworks[fwId].version = sanitizeText(item.version.trim(), 48);
+            }
+            collectControlsFromFrameworkNode(item, fwId, targetFrameworks[fwId].controls, seenByFw[fwId]);
           }
-          collectControlsFromFrameworkNode(item, fwId, targetFrameworks[fwId].controls, seenByFw[fwId]);
-        }
-      } else {
-        addControl(normalizeControl(item, frameworkHint));
-      }
-    }
-    return;
-  }
-
-  if (!isPlainObject(parsed)) return;
-
-  // 1. Nested `frameworks` or `rubrics` container (object map or array of framework objects)
-  for (const containerKey of ['frameworks', 'rubrics']) {
-    if (!Object.prototype.hasOwnProperty.call(parsed, containerKey)) continue;
-    const container = parsed[containerKey];
-    if (Array.isArray(container)) {
-      mergeParsedRubricPayload(container, targetFrameworks, seenByFw, { frameworkHint, defaultVersion });
-    } else if (isPlainObject(container)) {
-      for (const [k, v] of Object.entries(container)) {
-        if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-        const fwId = normalizeFrameworkId(k);
-        if (!fwId || !targetFrameworks[fwId]) continue;
-        if (isPlainObject(v) && typeof v.version === 'string' && v.version.trim()) {
-          targetFrameworks[fwId].version = sanitizeText(v.version.trim(), 48);
-        }
-        collectControlsFromFrameworkNode(v, fwId, targetFrameworks[fwId].controls, seenByFw[fwId]);
-      }
-    }
-  }
-
-  // 2. Top-level framework keys (`nist-ai-rmf`, `soc2`, `iso-42001`, or aliases)
-  for (const [k, v] of Object.entries(parsed)) {
-    if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-    if (k === 'frameworks' || k === 'rubrics') continue;
-    const fwId = normalizeFrameworkId(k);
-    if (!fwId || !targetFrameworks[fwId]) continue;
-    if (isPlainObject(v) && typeof v.version === 'string' && v.version.trim()) {
-      targetFrameworks[fwId].version = sanitizeText(v.version.trim(), 48);
-    }
-    collectControlsFromFrameworkNode(v, fwId, targetFrameworks[fwId].controls, seenByFw[fwId]);
-  }
-
-  // 3. Single-framework or flat-controls bundle (`{ framework?, controls|criteria|clauses: [...] }`)
-  const explicitFw = normalizeFrameworkId(parsed.framework || parsed.frameworkId || parsed.id) || frameworkHint;
-  if (explicitFw && targetFrameworks[explicitFw]) {
-    if (typeof parsed.version === 'string' && parsed.version.trim()) {
-      targetFrameworks[explicitFw].version = sanitizeText(parsed.version.trim(), 48);
-    }
-    collectControlsFromFrameworkNode(parsed, explicitFw, targetFrameworks[explicitFw].controls, seenByFw[explicitFw]);
-  } else {
-    for (const flatKey of ['controls', 'criteria', 'clauses']) {
-      if (Object.prototype.hasOwnProperty.call(parsed, flatKey) && Array.isArray(parsed[flatKey])) {
-        for (const item of parsed[flatKey]) {
+        } else {
           addControl(normalizeControl(item, frameworkHint));
         }
       }
+      return;
     }
-  }
 
-  // Stamp defaultVersion onto any framework still missing a version
-  if (defaultVersion) {
-    for (const fwId of SUPPORTED_FRAMEWORKS) {
-      if (!targetFrameworks[fwId].version && targetFrameworks[fwId].controls.length > 0) {
-        targetFrameworks[fwId].version = defaultVersion;
+    if (!isPlainObject(parsed)) return;
+
+    // 1. Nested `frameworks` or `rubrics` container (object map or array of framework objects)
+    for (const containerKey of ['frameworks', 'rubrics']) {
+      if (!Object.prototype.hasOwnProperty.call(parsed, containerKey)) continue;
+      const container = parsed[containerKey];
+      if (Array.isArray(container)) {
+        mergeParsedRubricPayload(
+          container,
+          targetFrameworks,
+          seenByFw,
+          { frameworkHint, defaultVersion },
+          depth + 1,
+          ancestors
+        );
+      } else if (isPlainObject(container)) {
+        for (const [k, v] of Object.entries(container)) {
+          if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+          const fwId = normalizeFrameworkId(k);
+          if (!fwId || !targetFrameworks[fwId]) continue;
+          if (isPlainObject(v) && typeof v.version === 'string' && v.version.trim()) {
+            targetFrameworks[fwId].version = sanitizeText(v.version.trim(), 48);
+          }
+          collectControlsFromFrameworkNode(v, fwId, targetFrameworks[fwId].controls, seenByFw[fwId]);
+        }
       }
     }
+
+    // 2. Top-level framework keys (`nist-ai-rmf`, `soc2`, `iso-42001`, or aliases)
+    for (const [k, v] of Object.entries(parsed)) {
+      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+      if (k === 'frameworks' || k === 'rubrics') continue;
+      const fwId = normalizeFrameworkId(k);
+      if (!fwId || !targetFrameworks[fwId]) continue;
+      if (isPlainObject(v) && typeof v.version === 'string' && v.version.trim()) {
+        targetFrameworks[fwId].version = sanitizeText(v.version.trim(), 48);
+      }
+      collectControlsFromFrameworkNode(v, fwId, targetFrameworks[fwId].controls, seenByFw[fwId]);
+    }
+
+    // 3. Single-framework or flat-controls bundle (`{ framework?, controls|criteria|clauses: [...] }`)
+    const explicitFw = normalizeFrameworkId(parsed.framework || parsed.frameworkId || parsed.id) || frameworkHint;
+    if (explicitFw && targetFrameworks[explicitFw]) {
+      if (typeof parsed.version === 'string' && parsed.version.trim()) {
+        targetFrameworks[explicitFw].version = sanitizeText(parsed.version.trim(), 48);
+      }
+      collectControlsFromFrameworkNode(parsed, explicitFw, targetFrameworks[explicitFw].controls, seenByFw[explicitFw]);
+    } else {
+      for (const flatKey of ['controls', 'criteria', 'clauses']) {
+        if (Object.prototype.hasOwnProperty.call(parsed, flatKey) && Array.isArray(parsed[flatKey])) {
+          for (const item of parsed[flatKey]) {
+            addControl(normalizeControl(item, frameworkHint));
+          }
+        }
+      }
+    }
+
+    // Stamp defaultVersion onto any framework still missing a version
+    if (defaultVersion) {
+      for (const fwId of SUPPORTED_FRAMEWORKS) {
+        if (!targetFrameworks[fwId].version && targetFrameworks[fwId].controls.length > 0) {
+          targetFrameworks[fwId].version = defaultVersion;
+        }
+      }
+    }
+  } finally {
+    if (typeof parsed === 'object') ancestors.delete(parsed);
   }
 }
 
@@ -1143,15 +1192,36 @@ const CANONICAL_ID_TO_CHECK = Object.freeze({
   'iso-42001:A.9.3': 'charter.alwaysConfirmActions',
 });
 
-function stableStringify(value, depth = 0) {
+const STABLE_STRINGIFY_MAX_NODES = 50000;
+
+function stableStringify(value, depth = 0, ancestors = new WeakSet(), state = { nodes: 0 }) {
+  state.nodes += 1;
+  if (state.nodes > STABLE_STRINGIFY_MAX_NODES) return '"[max-nodes]"';
   if (depth > 16) return '"[max-depth]"';
-  if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map((item) => stableStringify(item, depth + 1)).join(',')}]`;
-  const keys = Object.keys(value).sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(value[k], depth + 1)}`).join(',')}}`;
+  if (value === undefined) return 'null';
+  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null';
+  if (ancestors.has(value)) return '"[circular]"';
+  ancestors.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return `[${value.map((item) => stableStringify(item, depth + 1, ancestors, state)).join(',')}]`;
+    }
+    const keys = Object.keys(value)
+      .filter((k) => value[k] !== undefined && typeof value[k] !== 'function' && typeof value[k] !== 'symbol')
+      .sort();
+    return `{${keys
+      .map((k) => `${JSON.stringify(k)}:${stableStringify(value[k], depth + 1, ancestors, state)}`)
+      .join(',')}}`;
+  } finally {
+    ancestors.delete(value);
+  }
 }
 
-function sanitizeValueDeep(value, maxStrLen = 220, depth = 0) {
+const SANITIZE_DEEP_MAX_NODES = 50000;
+
+function sanitizeValueDeep(value, maxStrLen = 220, depth = 0, ancestors = new WeakSet(), state = { nodes: 0 }) {
+  state.nodes += 1;
+  if (state.nodes > SANITIZE_DEEP_MAX_NODES) return '[truncated]';
   if (depth > 8 || value === null || value === undefined) return value;
   if (typeof value === 'boolean' || typeof value === 'number') return value;
   if (typeof value === 'string') {
@@ -1163,16 +1233,22 @@ function sanitizeValueDeep(value, maxStrLen = 220, depth = 0) {
     }
     return sanitizeText(value, maxStrLen);
   }
-  if (Array.isArray(value)) {
-    return value.map((item) => sanitizeValueDeep(item, maxStrLen, depth + 1));
-  }
   if (typeof value === 'object') {
-    const out = {};
-    for (const [k, v] of Object.entries(value)) {
-      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-      out[k] = sanitizeValueDeep(v, maxStrLen, depth + 1);
+    if (ancestors.has(value)) return '[circular]';
+    ancestors.add(value);
+    try {
+      if (Array.isArray(value)) {
+        return value.map((item) => sanitizeValueDeep(item, maxStrLen, depth + 1, ancestors, state));
+      }
+      const out = {};
+      for (const [k, v] of Object.entries(value)) {
+        if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+        out[k] = sanitizeValueDeep(v, maxStrLen, depth + 1, ancestors, state);
+      }
+      return out;
+    } finally {
+      ancestors.delete(value);
     }
-    return out;
   }
   return sanitizeText(String(value), maxStrLen);
 }
@@ -1182,7 +1258,11 @@ function serializedBytes(obj) {
 }
 
 function cloneJson(obj) {
-  return JSON.parse(JSON.stringify(obj));
+  try {
+    return JSON.parse(JSON.stringify(obj));
+  } catch {
+    return JSON.parse(stableStringify(obj));
+  }
 }
 
 function truncateStringField(str, maxUtf8Bytes) {
@@ -1417,12 +1497,19 @@ function scanCommercialMemoryTree(memPaths, result) {
     inspectJsonlOrJsonFile(label, fp, isJsonObj);
   }
 
-  // Recursively scan commercial learned-skills/ directory
+  // Recursively scan commercial learned-skills/ directory with global file, byte, and cycle caps
+  const MAX_COMMERCIAL_SKILL_FILES = 200;
+  const MAX_COMMERCIAL_SKILL_BYTES = 16 * 1024 * 1024;
+  let scannedSkillFiles = 0;
+  let scannedSkillBytes = 0;
+  const seenSkillDirs = new Set();
   const walkSkills = (dirPath, relPrefix, depth) => {
-    if (depth > 8) return;
+    if (depth > 8 || scannedSkillFiles >= MAX_COMMERCIAL_SKILL_FILES || scannedSkillBytes >= MAX_COMMERCIAL_SKILL_BYTES) {
+      return;
+    }
     let listed;
     try {
-      listed = readDirBoundedNoFollow(dirPath, 200, `commercial memory ${relPrefix}`);
+      listed = readDirBoundedNoFollow(dirPath, MAX_COMMERCIAL_SKILL_FILES, `commercial memory ${relPrefix}`);
     } catch (err) {
       const msg = scrubPathError(err, `Failed inspecting commercial ${relPrefix}`);
       if (/symlink/i.test(msg)) result.symlinkError = result.symlinkError || msg;
@@ -1431,6 +1518,9 @@ function scanCommercialMemoryTree(memPaths, result) {
     }
     if (!listed) return;
     for (const name of listed.entries) {
+      if (scannedSkillFiles >= MAX_COMMERCIAL_SKILL_FILES || scannedSkillBytes >= MAX_COMMERCIAL_SKILL_BYTES) {
+        break;
+      }
       const full = path.join(dirPath, name);
       const entryLabel = `${relPrefix}/${name}`;
       try {
@@ -1438,8 +1528,16 @@ function scanCommercialMemoryTree(memPaths, result) {
         assertContainedPath(memPaths.learnedSkillsDir, full, `commercial memory ${entryLabel}`);
         if (!st) continue;
         if (st.isDirectory()) {
+          if (st.ino !== undefined && st.ino !== 0) {
+            const dirKey = `${st.dev}:${st.ino}`;
+            if (seenSkillDirs.has(dirKey)) continue;
+            seenSkillDirs.add(dirKey);
+          }
           walkSkills(full, entryLabel, depth + 1);
         } else if (st.isFile()) {
+          scannedSkillFiles += 1;
+          scannedSkillBytes += st.size || 0;
+          if (scannedSkillBytes > MAX_COMMERCIAL_SKILL_BYTES) break;
           const raw = readRegularFileBounded(full, MAX_CONFIG_BYTES, `commercial memory ${entryLabel}`);
           const marking = findRegulatedMarking(raw);
           if (marking) {

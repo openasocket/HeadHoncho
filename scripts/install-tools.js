@@ -395,7 +395,7 @@ function resolveWindowsSafeInvocation(binary, args = [], env = process.env, opti
     throw new Error('Refused invalid Windows executable path');
   }
   const lower = trimmed.toLowerCase();
-  const stripped = lower.replace(/[. ]+$/, '');
+  const stripped = lower.replace(/(?<![. ])[. ]+$/, '');
   if (stripped !== lower && (stripped.endsWith('.cmd') || stripped.endsWith('.bat'))) {
     throw new Error('Refused Windows batch shim with trailing dots or spaces');
   }
@@ -515,7 +515,7 @@ function checkGhReadiness(options = {}) {
 
     const combined = `${String(authRes.stdout || '')}\n${String(authRes.stderr || '')}`;
     const looksUnauthenticated =
-      /not logged into|no github hosts|failed to log in|token.*invalid|authentication failed|not authenticated/i.test(
+      /not logged into|no github hosts|failed to log in|token[^\n]{0,120}invalid|authentication failed|not authenticated/i.test(
         combined
       );
 

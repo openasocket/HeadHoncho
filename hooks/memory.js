@@ -13,6 +13,7 @@ const fs = require('fs');
 const path = require('path');
 const { createHash, randomBytes } = require('crypto');
 const {
+  readDirBoundedNoFollow,
   readRegularFileBounded,
   appendFileNoFollow,
   isPlainObject,
@@ -41,7 +42,7 @@ const PERSONA_ID = 'headhoncho';
 const BUCKETS = Object.freeze(['preferences', 'insights', 'learned-skills', 'dead-ends']);
 
 const UNTRUSTED_PAYLOAD_RE =
-  /<\s*\/?\s*untrusted_[a-z0-9_-]+(?:\b[^>]*)?>?/i;
+  /<\s*(?:\/\s*)?untrusted_[a-z0-9_-]+(?:\b[^<>]*)?>?/i;
 
 const UNTRUSTED_SOURCES = new Set([
   'external-human',
@@ -56,7 +57,7 @@ const REGULATED_MARKING_RE =
   /(?:^|[^A-Za-z0-9_])(?:CUI\/\/|(?:ITAR|HIPAA-PHI|PCI-PAN)(?![A-Za-z0-9_]))/i;
 
 const HARDCODED_SECRET_RE =
-  /(?:-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|npm_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{35}|rk_live_[0-9A-Za-z]{20,}|pk_live_[0-9A-Za-z]{20,})\b)/;
+  /(?:-----BEGIN (?:[A-Z0-9 ]{1,64} )?PRIVATE KEY-----|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|npm_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{35}|rk_live_[0-9A-Za-z]{20,}|pk_live_[0-9A-Za-z]{20,})\b)/;
 
 const MAX_RECORD_BYTES = 4096;
 const MAX_MEMORY_FILE_BYTES = 4 * 1024 * 1024;
@@ -246,22 +247,32 @@ function findRawSecret(value) {
   return null;
 }
 
-function sanitizeDeep(value, maxLen = 320, depth = 0) {
+const SANITIZE_DEEP_MAX_NODES = 10000;
+
+function sanitizeDeep(value, maxLen = 320, depth = 0, ancestors = new WeakSet(), state = { nodes: 0 }) {
+  state.nodes += 1;
+  if (state.nodes > SANITIZE_DEEP_MAX_NODES) return '[truncated]';
   if (depth > 8 || value === null || value === undefined) return value;
   if (typeof value === 'string') return sanitizeText(value, maxLen);
   if (typeof value === 'number' || typeof value === 'boolean') return value;
-  if (Array.isArray(value)) {
-    return value.slice(0, 64).map((item) => sanitizeDeep(item, maxLen, depth + 1));
-  }
   if (typeof value === 'object') {
-    const out = {};
-    for (const [k, v] of Object.entries(value)) {
-      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-      const cleanKey = sanitizeText(String(k), 64);
-      if (!cleanKey) continue;
-      out[cleanKey] = sanitizeDeep(v, maxLen, depth + 1);
+    if (ancestors.has(value)) return '[circular]';
+    ancestors.add(value);
+    try {
+      if (Array.isArray(value)) {
+        return value.slice(0, 64).map((item) => sanitizeDeep(item, maxLen, depth + 1, ancestors, state));
+      }
+      const out = {};
+      for (const [k, v] of Object.entries(value)) {
+        if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+        const cleanKey = sanitizeText(String(k), 64);
+        if (!cleanKey) continue;
+        out[cleanKey] = sanitizeDeep(v, maxLen, depth + 1, ancestors, state);
+      }
+      return out;
+    } finally {
+      ancestors.delete(value);
     }
-    return out;
   }
   return String(value);
 }
@@ -1268,8 +1279,9 @@ function parseSkillMarkdown(raw, slug, filePath) {
 }
 
 function readLearnedSkills(paths) {
-  if (!fs.existsSync(paths.learnedSkillsDir)) return [];
-  const entries = fs.readdirSync(paths.learnedSkillsDir).filter((f) => f.endsWith('.md')).sort();
+  const listed = readDirBoundedNoFollow(paths.learnedSkillsDir, 200, 'learned-skills');
+  if (!listed) return [];
+  const entries = listed.entries.filter((f) => f.endsWith('.md'));
   const out = [];
   for (const file of entries) {
     const slug = file.slice(0, -3);
@@ -1315,7 +1327,8 @@ function saveLearnedSkill(root = process.cwd(), skill = {}, meta = {}, env = pro
     const derived = sanitizeText(String(sk.title || sk.name || sk.summary || ''), 64)
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-+|-+$/g, '')
+      .replace(/^-+/, '')
+      .replace(/(?<!-)-+$/, '')
       .slice(0, 64);
     slug = validateStrictSlug(derived, 'learned-skill slug');
   }

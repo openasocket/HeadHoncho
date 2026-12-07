@@ -121,7 +121,7 @@ const CONTROL_CHAR_RE = /[\r\n\0]/;
 const CMD_BATCH_EXT_RE = /\.(?:cmd|bat)[\s.]*$/i;
 const SAFE_WIN_PATHEXT = new Set(['.exe', '.cmd', '.bat']);
 const MANIFEST_SENSITIVE_RE =
-  /(?:https?:\/\/\S+|(?<![A-Za-z0-9_.-])(?:\/(?:Users|home|private|var\/folders|tmp|Volumes|etc|root)\/\S+|~\/[^\s"'<>]+)|(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s"'<>]+|-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|npm_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{35}|(?:rk|pk)_live_[0-9A-Za-z]{20,})\b)/i;
+  /(?:https?:\/\/\S+|(?<![A-Za-z0-9_.-])(?:\/(?:Users|home|private|var\/folders|tmp|Volumes|etc|root)\/\S+|~\/[^\s"'<>]+)|(?<![A-Za-z0-9])[A-Za-z]:[\\/][^\s"'<>]+|-----BEGIN (?:[A-Z0-9 ]{1,64} )?PRIVATE KEY-----|\b(?:AKIA|ASIA)[A-Z0-9]{16}\b|\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|sk-(?:ant-|proj-|live-|test-)?[A-Za-z0-9_-]{20,}|xox[abprs]-[A-Za-z0-9-]{10,}|npm_[A-Za-z0-9]{20,}|AIza[0-9A-Za-z_-]{35}|(?:rk|pk)_live_[0-9A-Za-z]{20,})\b)/i;
 
 const DANGEROUS_CHILD_ENV_VARS = [
   'NODE_OPTIONS',
@@ -234,7 +234,7 @@ function normalizeHarnessSelection(raw, flagName = '--harness') {
   return out;
 }
 
-function assertSafeVersion(value, fallback = '0.2.0') {
+function assertSafeVersion(value, fallback = '0.2.1') {
   const raw = typeof value === 'string' ? value.trim() : '';
   if (!raw || !SAFE_VERSION_RE.test(raw) || raw.includes('..') || raw.includes('/') || raw.includes('\\')) {
     return fallback;
@@ -247,9 +247,9 @@ function readCurrentVersion() {
     const pkg = JSON.parse(
       readRegularFileBounded(path.join(ROOT, 'package.json'), MAX_JSON_MANIFEST_BYTES, 'package.json')
     );
-    return isPlainObject(pkg) ? assertSafeVersion(pkg.version, '0.2.0') : '0.2.0';
+    return isPlainObject(pkg) ? assertSafeVersion(pkg.version, '0.2.1') : '0.2.1';
   } catch {
-    return '0.2.0';
+    return '0.2.1';
   }
 }
 
@@ -1101,7 +1101,7 @@ function mergeGrokEnabledPluginsToml(tomlContent, pluginId = PLUGIN_ID) {
     }
   }
 
-  return out.join('\n').replace(/\n+$/, '\n');
+  return out.join('\n').replace(/(?<!\n)\n+$/, '\n');
 }
 
 /**
@@ -1200,7 +1200,7 @@ function pruneSupersededCaches(arg1 = {}, arg2, arg3) {
 
   const env = opts.env || process.env;
   const home = opts.home || getHomeDir(env);
-  const version = assertSafeVersion(opts.version || readCurrentVersion(), '0.2.0');
+  const version = assertSafeVersion(opts.version || readCurrentVersion(), '0.2.1');
   const id = assertSafePluginId(opts.pluginId || PLUGIN_ID, 'pluginId');
   const preferredGrokFolder = opts.grokCanonicalFolder || null;
   const scopedHarnesses = normalizeHarnessSelection(

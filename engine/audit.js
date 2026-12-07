@@ -146,17 +146,36 @@ function normalizeActionName(raw) {
     .replace(/[\s_]+/g, '-');
 }
 
-function stableStringify(value, depth = 0) {
+const STABLE_STRINGIFY_MAX_NODES = 50000;
+
+function stableStringify(value, depth = 0, ancestors = new WeakSet(), state = { nodes: 0 }) {
+  state.nodes += 1;
+  if (state.nodes > STABLE_STRINGIFY_MAX_NODES) return '"[max-nodes]"';
   if (depth > 16) return '"[max-depth]"';
-  if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) {
-    return `[${value.map((item) => stableStringify(item, depth + 1)).join(',')}]`;
+  if (value === undefined) return 'null';
+  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null';
+  if (ancestors.has(value)) return '"[circular]"';
+  ancestors.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return `[${value.map((item) => stableStringify(item, depth + 1, ancestors, state)).join(',')}]`;
+    }
+    const keys = Object.keys(value)
+      .filter((k) => value[k] !== undefined && typeof value[k] !== 'function' && typeof value[k] !== 'symbol')
+      .sort();
+    return `{${keys
+      .map((k) => `${JSON.stringify(k)}:${stableStringify(value[k], depth + 1, ancestors, state)}`)
+      .join(',')}}`;
+  } finally {
+    ancestors.delete(value);
   }
-  const keys = Object.keys(value).sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(value[k], depth + 1)}`).join(',')}}`;
 }
 
-function sanitizeValueDeep(value, maxStrLen = 220, depth = 0) {
+const SANITIZE_DEEP_MAX_NODES = 50000;
+
+function sanitizeValueDeep(value, maxStrLen = 220, depth = 0, ancestors = new WeakSet(), state = { nodes: 0 }) {
+  state.nodes += 1;
+  if (state.nodes > SANITIZE_DEEP_MAX_NODES) return '[truncated]';
   if (depth > 8 || value === null || value === undefined) return value;
   if (typeof value === 'boolean' || typeof value === 'number') return value;
   if (typeof value === 'string') {
@@ -165,16 +184,22 @@ function sanitizeValueDeep(value, maxStrLen = 220, depth = 0) {
     }
     return sanitizeText(value, maxStrLen);
   }
-  if (Array.isArray(value)) {
-    return value.map((item) => sanitizeValueDeep(item, maxStrLen, depth + 1));
-  }
   if (typeof value === 'object') {
-    const out = {};
-    for (const [k, v] of Object.entries(value)) {
-      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-      out[k] = sanitizeValueDeep(v, maxStrLen, depth + 1);
+    if (ancestors.has(value)) return '[circular]';
+    ancestors.add(value);
+    try {
+      if (Array.isArray(value)) {
+        return value.map((item) => sanitizeValueDeep(item, maxStrLen, depth + 1, ancestors, state));
+      }
+      const out = {};
+      for (const [k, v] of Object.entries(value)) {
+        if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+        out[k] = sanitizeValueDeep(v, maxStrLen, depth + 1, ancestors, state);
+      }
+      return out;
+    } finally {
+      ancestors.delete(value);
     }
-    return out;
   }
   return sanitizeText(String(value), maxStrLen);
 }
@@ -184,7 +209,11 @@ function serializedBytes(obj) {
 }
 
 function cloneJson(obj) {
-  return JSON.parse(JSON.stringify(obj));
+  try {
+    return JSON.parse(JSON.stringify(obj));
+  } catch {
+    return JSON.parse(stableStringify(obj));
+  }
 }
 
 function truncateStringField(str, maxUtf8Bytes) {
@@ -1110,7 +1139,7 @@ function parseSkillFrontmatter(raw) {
     const isQuoted =
       (val.startsWith('"') && val.endsWith('"')) || (val.startsWith("'") && val.endsWith("'"));
     if (!isQuoted) {
-      val = val.replace(/\s+#.*$/, '').trim();
+      val = val.replace(/(?<=\S)[ \t]+#[^\n]*$/, '').trim();
     }
     const cleanScalar = normalizeInspectableText(val).trim();
     if (cleanScalar === 'true') meta[key] = true;
@@ -1171,8 +1200,20 @@ function auditJsonlFile({
       );
     }
 
+    const MAX_JSONL_LINES = 50000;
     const lines = raw.split('\n');
-    for (let i = 0; i < lines.length; i += 1) {
+    if (lines.length > MAX_JSONL_LINES) {
+      recorder.add(
+        'hygiene',
+        'JSONL_LINE_COUNT_EXCEEDED',
+        'high',
+        label,
+        `${label} contains ${lines.length} lines, exceeding bounded audit limit (${MAX_JSONL_LINES}).`,
+        `Compact or rotate ${label} below ${MAX_JSONL_LINES} lines.`
+      );
+    }
+    const boundedLineCount = Math.min(lines.length, MAX_JSONL_LINES);
+    for (let i = 0; i < boundedLineCount; i += 1) {
       const rawLine = lines[i];
       const lineNoCR = rawLine.replace(/\r/g, '');
       if (!lineNoCR.trim()) continue;
@@ -1377,6 +1418,13 @@ function auditLearnedSkillsDir({
       return 1;
     }
 
+    const MAX_SKILL_TOTAL_BYTES = 16 * 1024 * 1024;
+    let totalSkillBytes = 0;
+    const seenSkillDirs = new Set();
+    if (st.ino !== undefined && st.ino !== 0) {
+      seenSkillDirs.add(`${st.dev}:${st.ino}`);
+    }
+
     const walkDir = (currentDir, currentLabel, depth) => {
       if (depth > MAX_SKILL_DEPTH) {
         recorder.add(
@@ -1421,6 +1469,21 @@ function auditLearnedSkillsDir({
           const entryPath = assertContainedPath(dirPath, rawEntryPath, label);
           if (!entryStat) continue;
           if (entryStat.isDirectory()) {
+            if (entryStat.ino !== undefined && entryStat.ino !== 0) {
+              const dirKey = `${entryStat.dev}:${entryStat.ino}`;
+              if (seenSkillDirs.has(dirKey)) {
+                recorder.add(
+                  'hygiene',
+                  'LEARNED_SKILLS_CYCLE_DETECTED',
+                  'high',
+                  entryLabel,
+                  `Directory cycle detected while auditing ${entryLabel}.`,
+                  `Remove cyclic directory mount or link under ${label}.`
+                );
+                continue;
+              }
+              seenSkillDirs.add(dirKey);
+            }
             walkDir(entryPath, entryLabel, depth + 1);
             continue;
           }
@@ -1436,6 +1499,18 @@ function auditLearnedSkillsDir({
             continue;
           }
           scanned += 1;
+          totalSkillBytes += entryStat.size || 0;
+          if (totalSkillBytes > MAX_SKILL_TOTAL_BYTES) {
+            recorder.add(
+              'hygiene',
+              'LEARNED_SKILLS_BYTES_EXCEEDED',
+              'high',
+              entryLabel,
+              `${label} total audited bytes exceed ${MAX_SKILL_TOTAL_BYTES} byte limit.`,
+              `Prune oversized files under ${label}.`
+            );
+            return;
+          }
           const raw = readRegularFileBounded(entryPath, MAX_CONFIG_BYTES, entryLabel);
           const normRaw = normalizeInspectableText(raw);
           const meta = parseSkillFrontmatter(raw);

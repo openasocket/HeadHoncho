@@ -94,7 +94,7 @@ function getSiblingStoreSet(env = process.env) {
 }
 
 const SECRET_RULES = [
-  { name: 'private key', re: /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----/ },
+  { name: 'private key', re: /-----BEGIN (?:[A-Z0-9 ]{1,64} )?PRIVATE KEY-----/ },
   { name: 'AWS access key', re: /\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/ },
   { name: 'GitHub token', re: /\b(?:gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/ },
   { name: 'Slack token', re: /\bxox[abprs]-[A-Za-z0-9-]{10,}\b/ },
@@ -108,7 +108,7 @@ const GENERIC_SECRET_RE =
   /\b(?:api[_-]?key|secret[_-]?key|access[_-]?token|auth[_-]?token|client[_-]?secret|private[_-]?key|db[_-]?password|database[_-]?password|password|passwd|secret)\b\s*[:=]\s*["'`]([^"'`\s]{12,})["'`]/i;
 
 const PLACEHOLDER_SECRET_RE =
-  /(?:example|placeholder|dummy|changeme|change_me|your[_-]|xxxx|test|fake|sample|redacted|<[^>]+>|\*{4,}|\$\{|process\.env|os\.environ|getenv)/i;
+  /(?:example|placeholder|dummy|changeme|change_me|your[_-]|xxxx|test|fake|sample|redacted|<[^<>]+>|\*{4,}|\$\{|process\.env|os\.environ|getenv)/i;
 
 const UNSAFE_CODE_RULES = [
   [
@@ -117,15 +117,199 @@ const UNSAFE_CODE_RULES = [
   ],
 ];
 
-const UNSAFE_SHELL_RULES = [
-  ['Unsafe remote script execution (curl|sh or wget|sh)', /\b(?:curl|wget)\b[^|;&\n]*\|\s*(?:sudo\s+)?(?:ba|z|da|k|a)?sh\b/i],
-  [
-    'Disabled TLS verification',
-    /\bcurl\b[^\n;&|]*\s(?:-k|--insecure)\b|\bwget\b[^\n;&|]*\s--no-check-certificate\b|\bNODE_TLS_REJECT_UNAUTHORIZED\s*=\s*["']?0["']?|\bGIT_SSL_NO_VERIFY\s*=\s*["']?(?:1|true)["']?|\bgit\s+config\b[^\n]*http\.sslVerify\s+false/i,
-  ],
-  ['World-writable permissions (chmod 777/a+rwx/o+w)', /\bchmod\s+(?:-R\s+)?(?:0?777|a\+rwx|o\+w)\b/],
-  ['Bypassing git hooks (--no-verify)', /\bgit\s+(?:commit|push)\b[^\n;&|]*\s--no-verify\b/],
-];
+const WORLD_WRITABLE_CHMOD_RE = /\bchmod\s+(?:-R\s+)?(?:0?777|a\+rwx|o\+w)\b/;
+const DISABLED_TLS_ENV_RE =
+  /\bNODE_TLS_REJECT_UNAUTHORIZED\s*=\s*["']?0["']?|\bGIT_SSL_NO_VERIFY\s*=\s*["']?(?:1|true)["']?/i;
+const SHELL_INTERPRETER_HEAD_RE = /^(?:sudo\s+)?(?:ba|z|da|k|a)?sh\b/i;
+
+function unwrapShellTokens(tokens) {
+  let idx = 0;
+  while (idx < tokens.length) {
+    const tk = tokens[idx];
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(tk)) {
+      idx += 1;
+      continue;
+    }
+    if (tk === 'sudo' || tk === 'env' || tk === 'command' || tk === 'nohup') {
+      idx += 1;
+      while (idx < tokens.length && tokens[idx].startsWith('-')) idx += 1;
+      continue;
+    }
+    break;
+  }
+  return tokens.slice(idx);
+}
+
+// O(N) scan for `curl ... | sh` / `wget ... | bash` without polynomial regex backtracking.
+function hasRemotePipeToShell(cmd) {
+  const s = String(cmd || '');
+  let segStart = 0;
+  let quote = null;
+  let escaped = false;
+  for (let i = 0; i < s.length; i += 1) {
+    const ch = s[i];
+    if (escaped) {
+      escaped = false;
+      continue;
+    }
+    if (ch === '\\' && quote !== "'") {
+      escaped = true;
+      continue;
+    }
+    if (quote) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      quote = ch;
+      continue;
+    }
+    if (ch === ';' || ch === '\n' || ch === '&') {
+      segStart = i + 1;
+      continue;
+    }
+    if (ch === '|') {
+      if (s[i + 1] === '|') {
+        i += 1;
+        segStart = i + 1;
+        continue;
+      }
+      const left = s.slice(segStart, i);
+      let rhsStart = i + 1;
+      while (rhsStart < s.length && (s[rhsStart] === ' ' || s[rhsStart] === '\t')) rhsStart += 1;
+      const rhsHead = s.slice(rhsStart, rhsStart + 32);
+      if (/\b(?:curl|wget)\b/i.test(left) && SHELL_INTERPRETER_HEAD_RE.test(rhsHead)) {
+        return true;
+      }
+      segStart = i + 1;
+    }
+  }
+  return false;
+}
+
+// O(N) check for unsafe shell commands (remote pipe-to-shell, disabled TLS, chmod 777, git --no-verify).
+function findUnsafeShellRule(text) {
+  const raw = String(text || '');
+  if (!raw) return null;
+
+  if (hasRemotePipeToShell(raw)) {
+    return 'Unsafe remote script execution (curl|sh or wget|sh)';
+  }
+  if (DISABLED_TLS_ENV_RE.test(raw)) {
+    return 'Disabled TLS verification';
+  }
+  if (WORLD_WRITABLE_CHMOD_RE.test(raw)) {
+    return 'World-writable permissions (chmod 777/a+rwx/o+w)';
+  }
+
+  for (const seg of splitShellSegments(raw)) {
+    const tokens = unwrapShellTokens(tokenizeShellSegment(seg));
+    if (tokens.length === 0) continue;
+    const cmd = path.posix.basename(tokens[0].replace(/^["']|["']$/g, '')).toLowerCase();
+    const args = tokens.slice(1).map((t) => t.replace(/^["']|["']$/g, ''));
+
+    if (cmd === 'curl') {
+      if (args.some((a) => a === '-k' || a === '--insecure')) {
+        return 'Disabled TLS verification';
+      }
+    } else if (cmd === 'wget') {
+      if (args.some((a) => a === '--no-check-certificate')) {
+        return 'Disabled TLS verification';
+      }
+    } else if (cmd === 'git') {
+      const subIdx = args.findIndex((a) => !a.startsWith('-'));
+      const sub = subIdx >= 0 ? args[subIdx].toLowerCase() : '';
+      const subArgs = subIdx >= 0 ? args.slice(subIdx + 1) : [];
+      if (sub === 'config') {
+        const lowerArgs = subArgs.map((a) => a.toLowerCase());
+        const sslIdx = lowerArgs.indexOf('http.sslverify');
+        if (sslIdx >= 0 && lowerArgs[sslIdx + 1] === 'false') {
+          return 'Disabled TLS verification';
+        }
+      } else if ((sub === 'commit' || sub === 'push') && subArgs.includes('--no-verify')) {
+        return 'Bypassing git hooks (--no-verify)';
+      }
+    }
+  }
+
+  return null;
+}
+
+// O(N) check for destructive `rm -rf` targeting root, home, or `--no-preserve-root`.
+function isDestructiveRmRfCommand(cmd) {
+  const raw = String(cmd || '');
+  if (!raw) return false;
+  for (const seg of splitShellSegments(raw)) {
+    const tokens = unwrapShellTokens(tokenizeShellSegment(seg));
+    if (tokens.length === 0) continue;
+    const base = path.posix.basename(tokens[0].replace(/^["']|["']$/g, '')).toLowerCase();
+    if (base !== 'rm') continue;
+    let hasRecursive = false;
+    let hasForce = false;
+    let hasNoPreserveRoot = false;
+    const targets = [];
+    let endOfFlags = false;
+    for (let i = 1; i < tokens.length; i += 1) {
+      const rawTok = tokens[i];
+      const tok = rawTok.replace(/^["']|["']$/g, '');
+      if (!endOfFlags && tok === '--') {
+        endOfFlags = true;
+        continue;
+      }
+      if (!endOfFlags && tok.startsWith('--')) {
+        const lower = tok.toLowerCase();
+        if (lower === '--recursive') hasRecursive = true;
+        else if (lower === '--force') hasForce = true;
+        else if (lower === '--no-preserve-root') hasNoPreserveRoot = true;
+        continue;
+      }
+      if (!endOfFlags && tok.startsWith('-') && tok.length > 1) {
+        const flags = tok.slice(1).toLowerCase();
+        if (flags.includes('r')) hasRecursive = true;
+        if (flags.includes('f')) hasForce = true;
+        continue;
+      }
+      targets.push(tok);
+    }
+    if (!hasRecursive || !hasForce) continue;
+    if (hasNoPreserveRoot) return true;
+    for (const t of targets) {
+      if (t === '/' || t === '/*' || t === '~' || t === '$HOME' || t === '${HOME}') {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+// O(N) check for inline script FS mutations (replaces polynomial Path(...)/open(...) regexes).
+const INLINE_FS_MUTATION_KEYWORDS_RE =
+  /\b(?:writeFile|writeFileSync|appendFile|appendFileSync|unlink|unlinkSync|rmSync|rmdirSync|renameSync|truncateSync|copyFileSync|symlinkSync|symlink|createWriteStream|os\.remove|os\.unlink|os\.symlink|shutil\.rmtree)\b/i;
+
+function hasInlineFsMutation(seg) {
+  const s = String(seg || '');
+  if (INLINE_FS_MUTATION_KEYWORDS_RE.test(s)) return true;
+  const lower = s.toLowerCase();
+
+  let pos = 0;
+  while ((pos = lower.indexOf('path(', pos)) !== -1) {
+    const close = lower.indexOf(')', pos + 5);
+    if (close === -1) break;
+    if (lower.startsWith('.write_', close + 1)) return true;
+    pos = close + 1;
+  }
+
+  pos = 0;
+  while ((pos = lower.indexOf('open(', pos)) !== -1) {
+    const close = lower.indexOf(')', pos + 5);
+    if (close === -1) break;
+    const inner = lower.slice(pos + 5, close);
+    if (/['"][wax+]/.test(inner)) return true;
+    pos = close + 1;
+  }
+
+  return false;
+}
 
 function normalizeToolName(toolName) {
   return String(toolName || '').trim().toLowerCase();
@@ -134,7 +318,7 @@ function normalizeToolName(toolName) {
 function normalizeSegmentForBoundary(seg) {
   return String(seg || '')
     .replace(/:.*$/, '')
-    .replace(/[. ]+$/, '')
+    .replace(/(?<![. ])[. ]+$/, '')
     .toLowerCase();
 }
 
@@ -162,36 +346,71 @@ function normalizePosixPath(rawPath, cwdPosix = '') {
  * so writing through a symlink pointing into `.ai-audit/**`, `.crew.json`, or protected stores
  * cannot evade guards (`EL-01`).
  */
-function resolveRealPathBestEffort(rawPath, cwd = process.cwd()) {
+function realpathCached(p, cache) {
+  if (cache && cache.has(p)) return cache.get(p);
+  let st;
+  try {
+    st = fs.lstatSync(p, { throwIfNoEntry: false });
+  } catch {
+    st = undefined;
+  }
+  if (!st) {
+    if (cache) cache.set(p, null);
+    return null;
+  }
+  let res = null;
+  try {
+    res = fs.realpathSync(p);
+  } catch {
+    res = null;
+  }
+  if (cache) cache.set(p, res);
+  return res;
+}
+
+function resolveRealPathBestEffort(rawPath, cwd = process.cwd(), realpathCache = null) {
   const norm = normalizePosixPath(rawPath);
   if (!norm) return '';
   const abs = path.isAbsolute(norm) ? norm : path.resolve(cwd || process.cwd(), norm);
-  try {
-    return fs.realpathSync(abs).replace(/\\/g, '/');
-  } catch {
-    const suffix = [];
-    let cur = abs;
-    for (let depth = 0; depth < 32; depth += 1) {
-      const parent = path.dirname(cur);
-      if (parent === cur) break;
-      suffix.unshift(path.basename(cur));
-      cur = parent;
-      try {
-        const realParent = fs.realpathSync(cur);
-        return path.join(realParent, ...suffix).replace(/\\/g, '/');
-      } catch {
-        continue;
-      }
-    }
-    return abs.replace(/\\/g, '/');
+  const direct = realpathCached(abs, realpathCache);
+  if (direct !== null) {
+    return direct.replace(/\\/g, '/');
   }
+  const suffix = [];
+  let cur = abs;
+  for (let depth = 0; depth < 32; depth += 1) {
+    const parent = path.dirname(cur);
+    if (parent === cur) break;
+    suffix.unshift(path.basename(cur));
+    cur = parent;
+    const realParent = realpathCached(cur, realpathCache);
+    if (realParent !== null) {
+      return path.join(realParent, ...suffix).replace(/\\/g, '/');
+    }
+  }
+  return abs.replace(/\\/g, '/');
 }
 
-function candidatePathsFor(rawPath, cwd = process.cwd()) {
+function candidatePathsFor(rawPath, cwd = process.cwd(), ctx = null) {
   const norm = normalizePosixPath(rawPath);
   if (!norm) return [];
-  const real = resolveRealPathBestEffort(rawPath, cwd);
-  return real && real !== norm ? [norm, real] : [norm];
+  const cacheKey = ctx && ctx.candidatesCache ? `${cwd}\0${norm}` : null;
+  if (cacheKey && ctx.candidatesCache.has(cacheKey)) {
+    return ctx.candidatesCache.get(cacheKey);
+  }
+  const real = resolveRealPathBestEffort(rawPath, cwd, ctx ? ctx.realpathCache : null);
+  const res = real && real !== norm ? [norm, real] : [norm];
+  if (cacheKey) ctx.candidatesCache.set(cacheKey, res);
+  return res;
+}
+
+function getShellTargetsCached(cmd, ctx = null) {
+  if (ctx && ctx.shellTargets !== null && ctx.shellTargets !== undefined) {
+    return ctx.shellTargets;
+  }
+  const targets = extractShellMutatedPaths(cmd);
+  if (ctx) ctx.shellTargets = targets;
+  return targets;
 }
 
 function extractApplyPatchTargets(patchText) {
@@ -392,16 +611,23 @@ function splitShellSegments(command) {
 // Extract normalized POSIX paths that a Bash command attempts to mutate (redirect, rm, mv, cp dest, sed -i, tee, truncate, dd of=, shred, unlink, inline scripts).
 function extractShellMutatedPaths(command) {
   const targets = [];
+  const seenTargets = new Set();
+  const pushTarget = (op, rawArg, normPath) => {
+    const key = `${op}\0${normPath || rawArg}`;
+    if (seenTargets.has(key)) return;
+    seenTargets.add(key);
+    targets.push({ op, raw: rawArg, norm: normPath });
+  };
   const raw = String(command || '');
   if (!raw.trim()) return targets;
 
   // 1. Capture redirection targets across the whole command (e.g. >file, >> file, 1>file, >|file, &>file)
-  const redirRe = /(?:^|[^<])(?:\d+|&)?(?:>>?|>\||<>)\s*("[^"]+"|'[^']+'|[^\s;&|]+)/g;
+  const redirRe = /(?<!<)(?:(?<!\d)\d{1,4}|&)?(?:>>?|>\||<>)\s*("[^"]+"|'[^']+'|[^\s;&|]+)/g;
   let m;
   while ((m = redirRe.exec(raw)) !== null) {
     const t = m[1];
     if (t && !t.startsWith('&')) {
-      targets.push({ op: 'redirect', raw: t, norm: normalizePosixPath(t) });
+      pushTarget('redirect', t, normalizePosixPath(t));
     }
   }
 
@@ -439,7 +665,7 @@ function extractShellMutatedPaths(command) {
 
     const pushArgPath = (op, p) => {
       if (!p || p === '-' || p === '--') return;
-      targets.push({ op, raw: p, norm: normalizePosixPath(p, simCwd) });
+      pushTarget(op, p, normalizePosixPath(p, simCwd));
     };
 
     if (
@@ -587,11 +813,7 @@ function extractShellMutatedPaths(command) {
         }
       }
     } else if (cmd === 'node' || cmd === 'python' || cmd === 'python3' || cmd === 'ruby') {
-      const mutatesFs =
-        /\b(?:writeFile|writeFileSync|appendFile|appendFileSync|unlink|unlinkSync|rmSync|rmdirSync|renameSync|truncateSync|copyFileSync|symlinkSync|symlink|createWriteStream|os\.remove|os\.unlink|os\.symlink|shutil\.rmtree|Path\([^)]+\)\.write_|open\([^)]*['"][wax+])/i.test(
-          seg
-        );
-      if (mutatesFs) {
+      if (hasInlineFsMutation(seg)) {
         const quotedStrings = seg.match(/["']([^"'\n]+)["']/g) || [];
         for (const q of quotedStrings) {
           const inner = q.slice(1, -1);
@@ -613,13 +835,13 @@ function isVibesProtectedPath(normPath) {
   return segments.some((seg) => normalizeSegmentForBoundary(seg) === '.ai-audit');
 }
 
-function findVibesTamper(toolName, toolInput, cwd = process.cwd()) {
+function findVibesTamper(toolName, toolInput, cwd = process.cwd(), ctx = null) {
   const tool = normalizeToolName(toolName);
   const inp = toolInput && typeof toolInput === 'object' ? toolInput : {};
 
   if (FILE_TOOLS.has(tool)) {
     for (const rawPath of extractFilePaths(toolName, inp)) {
-      for (const candidate of candidatePathsFor(rawPath, cwd)) {
+      for (const candidate of candidatePathsFor(rawPath, cwd, ctx)) {
         if (isVibesProtectedPath(candidate)) {
           return `Immutable VIBES audit path "${candidate}" is strictly read-only and cannot be modified via ${toolName}.`;
         }
@@ -630,9 +852,9 @@ function findVibesTamper(toolName, toolInput, cwd = process.cwd()) {
 
   if (SHELL_TOOLS.has(tool)) {
     const cmd = payload(toolName, inp);
-    const targets = extractShellMutatedPaths(cmd);
+    const targets = getShellTargetsCached(cmd, ctx);
     for (const t of targets) {
-      for (const candidate of candidatePathsFor(t.norm || t.raw, cwd)) {
+      for (const candidate of candidatePathsFor(t.norm || t.raw, cwd, ctx)) {
         if (isVibesProtectedPath(candidate)) {
           return `Immutable VIBES audit path "${candidate}" cannot be mutated via shell (${t.op}).`;
         }
@@ -650,13 +872,13 @@ function isCrewPolicyPath(normPath) {
   return segments.some((seg) => normalizeSegmentForBoundary(seg) === CREW_POLICY_FILE);
 }
 
-function findCrewPolicyTamper(toolName, toolInput, cwd = process.cwd()) {
+function findCrewPolicyTamper(toolName, toolInput, cwd = process.cwd(), ctx = null) {
   const tool = normalizeToolName(toolName);
   const inp = toolInput && typeof toolInput === 'object' ? toolInput : {};
 
   if (FILE_TOOLS.has(tool)) {
     for (const rawPath of extractFilePaths(toolName, inp)) {
-      for (const candidate of candidatePathsFor(rawPath, cwd)) {
+      for (const candidate of candidatePathsFor(rawPath, cwd, ctx)) {
         if (isCrewPolicyPath(candidate)) {
           return `Crew executive policy "${CREW_POLICY_FILE}" is strictly read-only for every persona agent (blocked ${toolName} on "${candidate}").`;
         }
@@ -667,9 +889,9 @@ function findCrewPolicyTamper(toolName, toolInput, cwd = process.cwd()) {
 
   if (SHELL_TOOLS.has(tool)) {
     const cmd = payload(toolName, inp);
-    const targets = extractShellMutatedPaths(cmd);
+    const targets = getShellTargetsCached(cmd, ctx);
     for (const t of targets) {
-      for (const candidate of candidatePathsFor(t.norm || t.raw, cwd)) {
+      for (const candidate of candidatePathsFor(t.norm || t.raw, cwd, ctx)) {
         if (isCrewPolicyPath(candidate)) {
           return `Crew executive policy "${CREW_POLICY_FILE}" is strictly read-only and cannot be mutated via shell (${t.op} on "${candidate}").`;
         }
@@ -681,16 +903,19 @@ function findCrewPolicyTamper(toolName, toolInput, cwd = process.cwd()) {
 }
 
 // 4. Unified $CREW_CONFIG_DIR Memory Anti-Poisoning, Enclave Wall & JSONL Guard
-function classifyMemoryTarget(normPath, env = process.env) {
+function classifyMemoryTarget(normPath, env = process.env, resolvedCrewOverride = null) {
   if (!normPath) return null;
-  const p = normPath.replace(/\/+$/, '');
+  const p = normPath.replace(/(?<!\/)\/+$/, '');
   const base = path.posix.basename(p);
 
   if (base === HEADHONCHO_FILE) {
     return { kind: 'headhoncho-store', isRegulatedPath: false, isJsonl: false, isProtectedBucket: false, path: p };
   }
 
-  const resolvedCrew = normalizePosixPath(path.resolve(crewConfigDir(env || process.env)));
+  const resolvedCrew =
+    resolvedCrewOverride !== null
+      ? resolvedCrewOverride
+      : normalizePosixPath(path.resolve(crewConfigDir(env || process.env)));
   const isInsideCrewMemory = p.startsWith(`${resolvedCrew}/memory/`) || p === `${resolvedCrew}/memory`;
   const isInsideCrewEnclave = p.startsWith(`${resolvedCrew}/enclaves/`) || p === `${resolvedCrew}/enclaves`;
 
@@ -834,16 +1059,21 @@ function validateMemoryContent(target, text, isFullWrite, cwd, env) {
   return null;
 }
 
-function findMemoryPoisoning(toolName, toolInput, env = process.env, cwd = process.cwd()) {
+function findMemoryPoisoning(toolName, toolInput, env = process.env, cwd = process.cwd(), ctx = null) {
   const tool = normalizeToolName(toolName);
   const inp = toolInput && typeof toolInput === 'object' ? toolInput : {};
+  const resolvedCrew =
+    ctx && ctx.resolvedCrew !== undefined
+      ? ctx.resolvedCrew
+      : normalizePosixPath(path.resolve(crewConfigDir(env || process.env)));
+  if (ctx) ctx.resolvedCrew = resolvedCrew;
 
   if (FILE_TOOLS.has(tool)) {
     const text = payload(toolName, inp);
     const isFullWrite = tool === 'write' || tool === 'write_file' || tool === 'create_file';
     for (const rawPath of extractFilePaths(toolName, inp)) {
-      for (const candidate of candidatePathsFor(rawPath, cwd)) {
-        const target = classifyMemoryTarget(candidate, env);
+      for (const candidate of candidatePathsFor(rawPath, cwd, ctx)) {
+        const target = classifyMemoryTarget(candidate, env, resolvedCrew);
         if (!target) continue;
         const reason = validateMemoryContent(target, text, isFullWrite, cwd, env);
         if (reason) return reason;
@@ -854,10 +1084,10 @@ function findMemoryPoisoning(toolName, toolInput, env = process.env, cwd = proce
 
   if (SHELL_TOOLS.has(tool)) {
     const cmd = payload(toolName, inp);
-    const targets = extractShellMutatedPaths(cmd);
+    const targets = getShellTargetsCached(cmd, ctx);
     for (const t of targets) {
-      for (const candidate of candidatePathsFor(t.norm || t.raw, cwd)) {
-        const memTarget = classifyMemoryTarget(candidate, env);
+      for (const candidate of candidatePathsFor(t.norm || t.raw, cwd, ctx)) {
+        const memTarget = classifyMemoryTarget(candidate, env, resolvedCrew);
         if (!memTarget) continue;
         const reason = validateMemoryContent(memTarget, cmd, false, cwd, env);
         if (reason) return reason;
@@ -871,14 +1101,14 @@ function findMemoryPoisoning(toolName, toolInput, env = process.env, cwd = proce
 // 3. Single-Owner .headhoncho.json & Chairman's Veto Guard
 function isHeadhonchoLedgerPath(normPath) {
   if (!normPath) return false;
-  const p = normPath.replace(/\/+$/, '');
+  const p = normPath.replace(/(?<!\/)\/+$/, '');
   const base = path.posix.basename(p);
   if (base === HEADHONCHO_FILE) return true;
   if (/(?:^|\/)projects\/headhoncho\/[^/]+\.json$/.test(p)) return true;
   return false;
 }
 
-function checkHeadhonchoMutation(toolName, toolInput, level, env = process.env, cwd = process.cwd()) {
+function checkHeadhonchoMutation(toolName, toolInput, level, env = process.env, cwd = process.cwd(), ctx = null) {
   const tool = normalizeToolName(toolName);
   const inp = toolInput && typeof toolInput === 'object' ? toolInput : {};
   const isWorker = String((env && env.HEADHONCHO_ROLE) || '').trim().toLowerCase() === 'worker';
@@ -888,7 +1118,7 @@ function checkHeadhonchoMutation(toolName, toolInput, level, env = process.env, 
   if (FILE_TOOLS.has(tool)) {
     let matchedLedgerPath = null;
     for (const rawPath of extractFilePaths(toolName, inp)) {
-      for (const candidate of candidatePathsFor(rawPath, cwd)) {
+      for (const candidate of candidatePathsFor(rawPath, cwd, ctx)) {
         if (isHeadhonchoLedgerPath(candidate)) {
           matchedLedgerPath = candidate;
           break;
@@ -952,9 +1182,9 @@ function checkHeadhonchoMutation(toolName, toolInput, level, env = process.env, 
 
   if (SHELL_TOOLS.has(tool)) {
     const cmd = payload(toolName, inp);
-    const targets = extractShellMutatedPaths(cmd);
+    const targets = getShellTargetsCached(cmd, ctx);
     for (const t of targets) {
-      const ledgerCandidate = candidatePathsFor(t.norm || t.raw, cwd).find((c) => isHeadhonchoLedgerPath(c));
+      const ledgerCandidate = candidatePathsFor(t.norm || t.raw, cwd, ctx).find((c) => isHeadhonchoLedgerPath(c));
       if (!ledgerCandidate) continue;
       if (isWorker) {
         return `Single-owner store violation: HEADHONCHO_ROLE=worker cannot mutate "${ledgerCandidate}" via shell (${t.op}).`;
@@ -981,8 +1211,8 @@ function checkHeadhonchoMutation(toolName, toolInput, level, env = process.env, 
 // 3b. Worktree-Only Autopilot Lock (INV-LLM-06):
 // Unattended Autopilot write/exec autonomy requires an isolated git worktree (never primary checkout).
 // Migrations, production deploys, destructive deletes, and spend caps always wait for human sign-off.
-const AUTOPILOT_HUMAN_SIGNOFF_SHELL_RE =
-  /(?:\b(?:prisma\s+migrate\s+deploy|alembic\s+upgrade|flyway\s+migrate|rails\s+db:migrate|knex\s+migrate:latest|drizzle-kit\s+migrate|sequelize\s+db:migrate|vercel\s+--prod|wrangler\s+deploy|fly(?:ctl)?\s+deploy|kubectl\s+apply|terraform\s+apply|helm\s+upgrade)\b|\b(?:DROP\s+(?:TABLE|DATABASE|SCHEMA)|TRUNCATE\s+TABLE)\b|(?:^|[;&|]\s*)(?:sudo\s+)?rm\s+(?:-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r|--recursive\s+--force|--force\s+--recursive)[^\n]*(?:\s+(?:\/(?:\*)?|~|"?\$HOME"?)(?:\s|$|[;&|])|--no-preserve-root))/i;
+const AUTOPILOT_HUMAN_SIGNOFF_KEYWORDS_RE =
+  /(?:\b(?:prisma\s+migrate\s+deploy|alembic\s+upgrade|flyway\s+migrate|rails\s+db:migrate|knex\s+migrate:latest|drizzle-kit\s+migrate|sequelize\s+db:migrate|vercel\s+--prod|wrangler\s+deploy|fly(?:ctl)?\s+deploy|kubectl\s+apply|terraform\s+apply|helm\s+upgrade)\b|\b(?:DROP\s+(?:TABLE|DATABASE|SCHEMA)|TRUNCATE\s+TABLE)\b)/i;
 
 function checkWorktreeAutopilotGuard(toolName, toolInput, env = process.env, cwd = process.cwd()) {
   const safeEnv = env || process.env;
@@ -1002,7 +1232,7 @@ function checkWorktreeAutopilotGuard(toolName, toolInput, env = process.env, cwd
     const confirmed = String(safeEnv.HEADHONCHO_CONFIRM_DESTRUCTIVE || '').trim() === '1';
     if (!confirmed) {
       const cmd = payload(toolName, toolInput);
-      if (AUTOPILOT_HUMAN_SIGNOFF_SHELL_RE.test(cmd)) {
+      if (AUTOPILOT_HUMAN_SIGNOFF_KEYWORDS_RE.test(cmd) || isDestructiveRmRfCommand(cmd)) {
         return 'Chairman Veto human sign-off required (INV-LLM-06): migrations, prod deploys, destructive deletes, and spend caps always wait for human sign-off.';
       }
     }
@@ -1012,9 +1242,9 @@ function checkWorktreeAutopilotGuard(toolName, toolInput, env = process.env, cwd
 }
 
 // 5. Sibling Crew Stores (Dynamic Single-Owner Hard-Block), .rainmaker-inbox.jsonl & .crew/sparks.yaml Censorship
-function classifyCrewStorePath(normPath, env = process.env) {
+function classifyCrewStorePath(normPath, env = process.env, siblingStoreSetOverride = null) {
   if (!normPath) return null;
-  const p = normPath.replace(/\/+$/, '');
+  const p = normPath.replace(/(?<!\/)\/+$/, '');
   const base = path.posix.basename(p);
   const cleanBase = normalizeSegmentForBoundary(base);
 
@@ -1025,21 +1255,25 @@ function classifyCrewStorePath(normPath, env = process.env) {
   if (lowerPath === '.crew/sparks.yaml' || lowerPath.endsWith('/.crew/sparks.yaml')) {
     return { kind: 'sparks', fileName: 'sparks.yaml', path: p };
   }
-  if (getSiblingStoreSet(env).has(cleanBase)) {
+  const siblingStores = siblingStoreSetOverride || getSiblingStoreSet(env);
+  if (siblingStores.has(cleanBase)) {
     return { kind: 'sibling-store', fileName: cleanBase, path: p };
   }
   return null;
 }
 
-function checkSiblingAndInboxStores(toolName, toolInput, env = process.env, cwd = process.cwd()) {
+function checkSiblingAndInboxStores(toolName, toolInput, env = process.env, cwd = process.cwd(), ctx = null) {
   const tool = normalizeToolName(toolName);
   const inp = toolInput && typeof toolInput === 'object' ? toolInput : {};
+  const siblingStores =
+    ctx && ctx.siblingStores !== undefined ? ctx.siblingStores : getSiblingStoreSet(env);
+  if (ctx) ctx.siblingStores = siblingStores;
 
   if (FILE_TOOLS.has(tool)) {
     let target = null;
     for (const rawPath of extractFilePaths(toolName, inp)) {
-      for (const candidate of candidatePathsFor(rawPath, cwd)) {
-        const hit = classifyCrewStorePath(candidate, env);
+      for (const candidate of candidatePathsFor(rawPath, cwd, ctx)) {
+        const hit = classifyCrewStorePath(candidate, env, siblingStores);
         if (hit) {
           target = hit;
           break;
@@ -1112,11 +1346,11 @@ function checkSiblingAndInboxStores(toolName, toolInput, env = process.env, cwd 
 
   if (SHELL_TOOLS.has(tool)) {
     const cmd = payload(toolName, inp);
-    const targets = extractShellMutatedPaths(cmd);
+    const targets = getShellTargetsCached(cmd, ctx);
     for (const t of targets) {
       let target = null;
-      for (const candidate of candidatePathsFor(t.norm || t.raw, cwd)) {
-        const hit = classifyCrewStorePath(candidate, env);
+      for (const candidate of candidatePathsFor(t.norm || t.raw, cwd, ctx)) {
+        const hit = classifyCrewStorePath(candidate, env, siblingStores);
         if (hit) {
           target = hit;
           break;
@@ -1186,20 +1420,15 @@ function findUnsafeOp(toolName, toolInput, level = 'full', env = process.env) {
 
   if (SHELL_TOOLS.has(tool)) {
     // EL-04: UNSAFE_SHELL active at default `full` level (and `paranoid`)
-    for (const [kind, re] of UNSAFE_SHELL_RULES) {
-      if (re.test(text)) {
-        return `${kind} blocked.`;
-      }
+    const unsafeShellKind = findUnsafeShellRule(text);
+    if (unsafeShellKind) {
+      return `${unsafeShellKind} blocked.`;
     }
 
     if (activeLevel === 'paranoid') {
       const confirmed = String((env && env.HEADHONCHO_CONFIRM_DESTRUCTIVE) || '') === '1';
       if (!confirmed) {
-        if (
-          /(?:^|[;&|]\s*)(?:sudo\s+)?rm\s+(?:-[a-zA-Z]*r[a-zA-Z]*f|-[a-zA-Z]*f[a-zA-Z]*r|--recursive\s+--force|--force\s+--recursive)[^\n]*(?:\s+(?:\/(?:\*)?|~|"?\$HOME"?)(?:\s|$|[;&|])|--no-preserve-root)/i.test(
-            text
-          )
-        ) {
+        if (isDestructiveRmRfCommand(text)) {
           return 'Chairman Veto DeleteData rail blocked destructive rm -rf on root/home without explicit confirmation.';
         }
         if (/\b(?:DROP\s+(?:TABLE|DATABASE|SCHEMA)|TRUNCATE\s+TABLE)\b/i.test(text)) {
@@ -1253,20 +1482,26 @@ function check(toolOrEvent, toolInputOrLevel, levelOrEnv, envArg, cwdArg) {
     return null;
   }
 
+  const ctx = {
+    shellTargets: null,
+    candidatesCache: new Map(),
+    realpathCache: new Map(),
+  };
+
   // 1. Immutable VIBES .ai-audit/ Protection
-  const vibesReason = findVibesTamper(toolName, toolInput, cwd);
+  const vibesReason = findVibesTamper(toolName, toolInput, cwd, ctx);
   if (vibesReason) {
     return { blocked: true, kind: 'vibes-tamper', reason: vibesReason };
   }
 
   // 2. Strictly Read-Only .crew.json Write-Protection
-  const crewPolicyReason = findCrewPolicyTamper(toolName, toolInput, cwd);
+  const crewPolicyReason = findCrewPolicyTamper(toolName, toolInput, cwd, ctx);
   if (crewPolicyReason) {
     return { blocked: true, kind: 'crew-policy-tamper', reason: crewPolicyReason };
   }
 
   // 3. Single-Owner .headhoncho.json & Chairman's Veto Guard (runs worker & rail checks)
-  const ledgerReason = checkHeadhonchoMutation(toolName, toolInput, activeLevel, safeEnv, cwd);
+  const ledgerReason = checkHeadhonchoMutation(toolName, toolInput, activeLevel, safeEnv, cwd, ctx);
   if (ledgerReason) {
     return { blocked: true, kind: 'ledger-gatekeeper', reason: ledgerReason };
   }
@@ -1278,13 +1513,13 @@ function check(toolOrEvent, toolInputOrLevel, levelOrEnv, envArg, cwdArg) {
   }
 
   // 4. Unified $CREW_CONFIG_DIR Anti-Memory-Poisoning, Enclave Wall & JSONL Guard
-  const memReason = findMemoryPoisoning(toolName, toolInput, safeEnv, cwd);
+  const memReason = findMemoryPoisoning(toolName, toolInput, safeEnv, cwd, ctx);
   if (memReason) {
     return { blocked: true, kind: 'memory-poisoning', reason: memReason };
   }
 
   // 5. Sibling Crew Stores (Dynamic Single-Owner Hard-Block), .rainmaker-inbox.jsonl & .crew/sparks.yaml Censorship
-  const siblingRes = checkSiblingAndInboxStores(toolName, toolInput, safeEnv, cwd);
+  const siblingRes = checkSiblingAndInboxStores(toolName, toolInput, safeEnv, cwd, ctx);
   if (siblingRes) {
     return { blocked: true, kind: siblingRes.kind, reason: siblingRes.reason };
   }
@@ -1341,6 +1576,10 @@ module.exports = {
   extractFilePaths,
   payload,
   extractShellMutatedPaths,
+  hasRemotePipeToShell,
+  findUnsafeShellRule,
+  isDestructiveRmRfCommand,
+  hasInlineFsMutation,
   findVibesTamper,
   findCrewPolicyTamper,
   checkWorktreeAutopilotGuard,

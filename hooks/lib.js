@@ -330,8 +330,26 @@ function truncateToTokenBudget(text, maxTokens) {
 
   let out = s.slice(0, end).trimEnd();
   if (ellipsis) out += ellipsis;
-  while (out.length > 0 && estimateTokens(out) > limit) {
-    out = out.slice(0, -1);
+  if (out.length > 0 && estimateTokens(out) > limit) {
+    // O(log N) binary search fallback, clamping away from split UTF-16 surrogate pairs.
+    let lo = 0;
+    let hi = out.length;
+    while (lo < hi) {
+      let mid = Math.ceil((lo + hi) / 2);
+      if (mid > lo && mid < out.length) {
+        const prev = out.charCodeAt(mid - 1);
+        if (prev >= 0xd800 && prev <= 0xdbff) {
+          mid -= 1;
+        }
+      }
+      if (mid === lo) break;
+      if (estimateTokens(out.slice(0, mid)) <= limit) {
+        lo = mid;
+      } else {
+        hi = mid - 1;
+      }
+    }
+    out = out.slice(0, lo);
   }
   return out;
 }

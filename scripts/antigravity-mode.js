@@ -212,7 +212,7 @@ function stripFencedBlock(content) {
   const endIdx = normalized.indexOf(RULE_END_MARKER, startIdx + RULE_START_MARKER.length);
   if (endIdx === -1) return normalized;
 
-  const before = normalized.slice(0, startIdx).replace(/\n+$/, '');
+  const before = normalized.slice(0, startIdx).replace(/(?<!\n)\n+$/, '');
   const after = normalized.slice(endIdx + RULE_END_MARKER.length).replace(/^\n+/, '');
 
   if (before && after) {

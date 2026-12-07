@@ -55,7 +55,7 @@ const {
   findSensitiveMatch,
   sanitizeText,
 } = require('../hooks/ledger');
-const { findSecret } = require('../hooks/guard');
+const { findSecret, hasRemotePipeToShell } = require('../hooks/guard');
 const { MAX_STDOUT_BYTES, MIN_STDOUT_BYTES } = require('./rollup');
 
 const SCHEMA_VERSION = '1.0.0';
@@ -101,7 +101,7 @@ const CONTROL_AND_BIDI_RE =
 
 // Nested or breakout <untrusted_*> / </untrusted_*> tags (ASCII and fullwidth angle brackets).
 const UNTRUSTED_TAG_SMUGGLE_RE =
-  /[<\uFF1C]\s*\/?\s*untrusted_[a-z0-9_-]*[^<\uFF1C>\uFF1E]*[>\uFF1E]?/gi;
+  /[<\uFF1C]\s*(?:\/\s*)?untrusted_[^<\uFF1C>\uFF1E]*[>\uFF1E]?/gi;
 
 // Crew / HeadHoncho wire-tag smuggling (ASCII and fullwidth square brackets).
 const CREW_WIRE_TAG_SMUGGLE_RE =
@@ -137,7 +137,7 @@ const SECRET_KEY_NAME_RE =
   /(?:^|[_-])(?:token|secret|pat|api[_-]?key|access[_-]?key|private[_-]?key|pass(?:word|wd|phrase)?|auth(?:orization)?|credential|credentials|cookie|bearer|jwt|session[_-]?id|signing[_-]?key|x-api-key)(?:$|[_-])/i;
 
 const PEM_PRIVATE_KEY_BLOCK_RE =
-  /-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?(?:-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----|$)/gi;
+  /-----BEGIN (?:[A-Z0-9 ]{1,64} )?PRIVATE KEY-----[\s\S]{0,16384}?(?:-----END (?:[A-Z0-9 ]{1,64} )?PRIVATE KEY-----|$)/gi;
 
 const TOOL_LIST_KEYS = Object.freeze([
   'allowedTools',
@@ -611,7 +611,8 @@ function sanitizeSourceLabel(rawSource) {
   const safe = stripped
     .replace(/[^A-Za-z0-9._:/-]+/g, '-')
     .replace(/-{2,}/g, '-')
-    .replace(/^[-.:/]+|[-.:/]+$/g, '')
+    .replace(/^[-.:/]+/, '')
+    .replace(/(?<![-.:/])[-.:/]+$/, '')
     .slice(0, 64);
   return safe || 'unknown-mcp';
 }
@@ -926,7 +927,7 @@ function validateSingleConnectorConfig(config, options = {}, pathPrefix = '') {
       addViolation('INVALID_COMMAND', `${prefix}command`, 'command must be a non-empty string');
     } else {
       const baseCmd = (config.command.trim().split(/[\\/]/).pop() || '')
-        .replace(/[. ]+$/, '')
+        .replace(/(?<![. ])[. ]+$/, '')
         .toLowerCase();
       if (UNSAFE_SHELL_BINARIES.has(baseCmd) || /[|;&`$<>]/.test(config.command)) {
         addViolation(
@@ -948,7 +949,7 @@ function validateSingleConnectorConfig(config, options = {}, pathPrefix = '') {
           addViolation('INVALID_ARGS', `${prefix}args[${idx}]`, 'Each arg must be a string');
           continue;
         }
-        if (/\b(?:curl|wget)\b[^|;\n]*\|\s*(?:sudo\s+)?(?:ba|z|da|k|a)?sh\b/i.test(arg)) {
+        if (hasRemotePipeToShell(arg)) {
           addViolation(
             'UNSAFE_COMMAND_FORBIDDEN',
             `${prefix}args[${idx}]`,

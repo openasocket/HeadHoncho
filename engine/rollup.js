@@ -23,6 +23,7 @@ const {
   assertNotSymlinkIfExists,
   assertNoAncestorSymlinks,
   assertNoSymlinksInTree,
+  readRegularBufferBounded,
   readRegularFileBounded,
   readRegularHeadBounded,
   writeAtomicNoFollow,
@@ -257,12 +258,30 @@ function isTruthyEnvFlag(raw) {
   return v === '1' || v === 'true' || v === 'yes' || v === 'on' || v === 'enabled';
 }
 
-function stableStringify(value, depth = 0) {
+const STABLE_STRINGIFY_MAX_NODES = 50000;
+const UTF8_FATAL_DECODER = new TextDecoder('utf-8', { fatal: true });
+
+function stableStringify(value, depth = 0, ancestors = new WeakSet(), state = { nodes: 0 }) {
+  state.nodes += 1;
+  if (state.nodes > STABLE_STRINGIFY_MAX_NODES) return '"[max-nodes]"';
   if (depth > 16) return '"[max-depth]"';
-  if (value === null || typeof value !== 'object') return JSON.stringify(value);
-  if (Array.isArray(value)) return `[${value.map((item) => stableStringify(item, depth + 1)).join(',')}]`;
-  const keys = Object.keys(value).sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableStringify(value[k], depth + 1)}`).join(',')}}`;
+  if (value === undefined) return 'null';
+  if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null';
+  if (ancestors.has(value)) return '"[circular]"';
+  ancestors.add(value);
+  try {
+    if (Array.isArray(value)) {
+      return `[${value.map((item) => stableStringify(item, depth + 1, ancestors, state)).join(',')}]`;
+    }
+    const keys = Object.keys(value)
+      .filter((k) => value[k] !== undefined && typeof value[k] !== 'function' && typeof value[k] !== 'symbol')
+      .sort();
+    return `{${keys
+      .map((k) => `${JSON.stringify(k)}:${stableStringify(value[k], depth + 1, ancestors, state)}`)
+      .join(',')}}`;
+  } finally {
+    ancestors.delete(value);
+  }
 }
 
 function scrubChildEnv(env = process.env) {
@@ -602,20 +621,64 @@ function makeSqliteError(code, message, detail = {}) {
  * allowlisted timestamp/id column and whether the table is `WITHOUT ROWID`.
  * Used strictly to select from pre-frozen static query tables (zero runtime SQL interpolation).
  */
+function stripSqlCommentsLinear(sql) {
+  const s = String(sql || '');
+  let out = '';
+  let i = 0;
+  let quote = null;
+  while (i < s.length) {
+    const ch = s[i];
+    if (quote) {
+      out += ch;
+      if (ch === quote) {
+        if (s[i + 1] === quote) {
+          out += quote;
+          i += 2;
+          continue;
+        }
+        quote = null;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === '`') {
+      quote = ch;
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (ch === '/' && s[i + 1] === '*') {
+      const end = s.indexOf('*/', i + 2);
+      out += ' ';
+      if (end === -1) break;
+      i = end + 2;
+      continue;
+    }
+    if (ch === '-' && s[i + 1] === '-') {
+      const nl = s.indexOf('\n', i + 2);
+      out += ' ';
+      if (nl === -1) break;
+      i = nl + 1;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
 function detectTableOrderSpec(createSql) {
   if (typeof createSql !== 'string' || !createSql.trim()) {
     return { orderColumn: null, withoutRowid: false };
   }
-  const openIdx = createSql.indexOf('(');
-  const closeIdx = createSql.lastIndexOf(')');
+  const boundedSql = createSql.length > 65536 ? createSql.slice(0, 65536) : createSql;
+  const openIdx = boundedSql.indexOf('(');
+  const closeIdx = boundedSql.lastIndexOf(')');
   if (openIdx === -1 || closeIdx <= openIdx) {
-    return { orderColumn: null, withoutRowid: /\bWITHOUT\s+ROWID\b/i.test(createSql) };
+    return { orderColumn: null, withoutRowid: /\bWITHOUT\s+ROWID\b/i.test(boundedSql) };
   }
-  const body = createSql
-    .slice(openIdx + 1, closeIdx)
-    .replace(/\/\*[\s\S]*?\*\//g, ' ')
-    .replace(/--[^\n]*/g, ' ');
-  const suffix = createSql.slice(closeIdx + 1);
+  const body = stripSqlCommentsLinear(boundedSql.slice(openIdx + 1, closeIdx));
+  const suffix = boundedSql.slice(closeIdx + 1);
   const withoutRowid = /\bWITHOUT\s+ROWID\b/i.test(suffix);
 
   // Split top-level comma-separated column/constraint clauses respecting parens & quotes
@@ -1078,7 +1141,19 @@ function loadLitellmPricingDataset(env = process.env, options = {}) {
     ? path.resolve(options.pricingDatasetDir)
     : path.join(resolveCrewConfigDir(env), 'datasets', 'litellm-model-pricing');
 
-  const dirStat = assertNotSymlinkIfExists(datasetDir, 'litellm-model-pricing dataset dir');
+  // Check ancestor symlinks FIRST so a symlinked datasets/ parent fails closed even if datasetDir is absent.
+  try {
+    assertNoAncestorSymlinks(datasetDir, 'litellm-model-pricing dataset dir');
+  } catch (err) {
+    throw makeIntegrityError(err.message);
+  }
+
+  let dirStat;
+  try {
+    dirStat = assertNotSymlinkIfExists(datasetDir, 'litellm-model-pricing dataset dir');
+  } catch (err) {
+    throw makeIntegrityError(err.message);
+  }
   if (!dirStat) {
     return {
       available: false,
@@ -1093,8 +1168,11 @@ function loadLitellmPricingDataset(env = process.env, options = {}) {
     throw makeIntegrityError('litellm-model-pricing dataset path is not a directory');
   }
 
-  assertNoAncestorSymlinks(datasetDir, 'litellm-model-pricing dataset dir');
-  assertNoSymlinksInTree(datasetDir, 'litellm-model-pricing dataset dir');
+  try {
+    assertNoSymlinksInTree(datasetDir, 'litellm-model-pricing dataset dir');
+  } catch (err) {
+    throw makeIntegrityError(err.message);
+  }
 
   const currentPath = path.join(datasetDir, 'current.json');
   const currentStat = assertNotSymlinkIfExists(currentPath, 'litellm-model-pricing/current.json');
@@ -1145,19 +1223,26 @@ function loadLitellmPricingDataset(env = process.env, options = {}) {
     path.join(datasetDir, trimmedRelPath),
     'litellm-model-pricing bundle'
   );
-  const rawBundle = readRegularFileBounded(
+  const rawBundleBuf = readRegularBufferBounded(
     resolvedBundlePath,
     MAX_PRICING_BUNDLE_BYTES,
     'litellm-model-pricing bundle'
   );
 
-  const actualSha256 = crypto.createHash('sha256').update(rawBundle, 'utf8').digest('hex');
+  const actualSha256 = crypto.createHash('sha256').update(rawBundleBuf).digest('hex');
   const expectedBuf = Buffer.from(expectedSha256, 'hex');
   const actualBuf = Buffer.from(actualSha256, 'hex');
   if (expectedBuf.length !== actualBuf.length || !crypto.timingSafeEqual(expectedBuf, actualBuf)) {
     throw makeIntegrityError(
       'Integrity check failed for litellm-model-pricing bundle: SHA-256 mismatch'
     );
+  }
+
+  let rawBundle;
+  try {
+    rawBundle = UTF8_FATAL_DECODER.decode(rawBundleBuf);
+  } catch {
+    throw makeIntegrityError('Verified litellm-model-pricing bundle is not valid UTF-8');
   }
 
   let bundleObj;
@@ -1622,7 +1707,11 @@ function evaluateEnclaveViolations({
   return violations;
 }
 
-function sanitizeValueDeep(value, maxStrLen = 200, depth = 0) {
+const SANITIZE_DEEP_MAX_NODES = 50000;
+
+function sanitizeValueDeep(value, maxStrLen = 200, depth = 0, ancestors = new WeakSet(), state = { nodes: 0 }) {
+  state.nodes += 1;
+  if (state.nodes > SANITIZE_DEEP_MAX_NODES) return '[truncated]';
   if (depth > 8 || value === null || value === undefined) return value;
   if (typeof value === 'boolean' || typeof value === 'number') return value;
   if (typeof value === 'string') {
@@ -1632,16 +1721,22 @@ function sanitizeValueDeep(value, maxStrLen = 200, depth = 0) {
     }
     return sanitizeText(value, maxStrLen);
   }
-  if (Array.isArray(value)) {
-    return value.map((item) => sanitizeValueDeep(item, maxStrLen, depth + 1));
-  }
   if (typeof value === 'object') {
-    const out = {};
-    for (const [k, v] of Object.entries(value)) {
-      if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
-      out[k] = sanitizeValueDeep(v, maxStrLen, depth + 1);
+    if (ancestors.has(value)) return '[circular]';
+    ancestors.add(value);
+    try {
+      if (Array.isArray(value)) {
+        return value.map((item) => sanitizeValueDeep(item, maxStrLen, depth + 1, ancestors, state));
+      }
+      const out = {};
+      for (const [k, v] of Object.entries(value)) {
+        if (k === '__proto__' || k === 'constructor' || k === 'prototype') continue;
+        out[k] = sanitizeValueDeep(v, maxStrLen, depth + 1, ancestors, state);
+      }
+      return out;
+    } finally {
+      ancestors.delete(value);
     }
-    return out;
   }
   return sanitizeText(String(value), maxStrLen);
 }
@@ -1651,7 +1746,11 @@ function serializedBytes(obj) {
 }
 
 function cloneJson(obj) {
-  return JSON.parse(JSON.stringify(obj));
+  try {
+    return JSON.parse(JSON.stringify(obj));
+  } catch {
+    return JSON.parse(stableStringify(obj));
+  }
 }
 
 function truncateStringField(str, maxUtf8Bytes) {
