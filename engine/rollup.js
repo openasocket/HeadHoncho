@@ -24,6 +24,7 @@ const {
   assertNoAncestorSymlinks,
   assertNoSymlinksInTree,
   readRegularFileBounded,
+  readRegularHeadBounded,
   writeAtomicNoFollow,
   resolveCrewConfigDir,
 } = require('../lib/fs-safe');
@@ -118,25 +119,66 @@ const CREW_SQLITE_CANDIDATES = Object.freeze([
   path.join('db', 'ledger.db'),
 ]);
 
+const SQLITE_ROW_LIMIT = 500;
+
 // Strictly static read-only SELECT statements — ZERO SQL interpolation.
 const SQL_LIST_TABLES =
-  "SELECT name FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name LIMIT 64;";
+  "SELECT name, sql FROM sqlite_master WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name LIMIT 64;";
 
 const STATIC_TABLE_QUERIES = Object.freeze({
-  runs: 'SELECT * FROM runs LIMIT 500;',
-  sessions: 'SELECT * FROM sessions LIMIT 500;',
-  ledger: 'SELECT * FROM ledger LIMIT 500;',
-  ledger_entries: 'SELECT * FROM ledger_entries LIMIT 500;',
-  events: 'SELECT * FROM events LIMIT 500;',
-  telemetry: 'SELECT * FROM telemetry LIMIT 500;',
-  usage: 'SELECT * FROM usage LIMIT 500;',
-  model_usage: 'SELECT * FROM model_usage LIMIT 500;',
-  spend: 'SELECT * FROM spend LIMIT 500;',
-  tasks: 'SELECT * FROM tasks LIMIT 500;',
-  decisions: 'SELECT * FROM decisions LIMIT 500;',
-  vv_ledger: 'SELECT * FROM vv_ledger LIMIT 500;',
-  audit_events: 'SELECT * FROM audit_events LIMIT 500;',
+  runs: 'SELECT * FROM runs ORDER BY rowid DESC LIMIT 500;',
+  sessions: 'SELECT * FROM sessions ORDER BY rowid DESC LIMIT 500;',
+  ledger: 'SELECT * FROM ledger ORDER BY rowid DESC LIMIT 500;',
+  ledger_entries: 'SELECT * FROM ledger_entries ORDER BY rowid DESC LIMIT 500;',
+  events: 'SELECT * FROM events ORDER BY rowid DESC LIMIT 500;',
+  telemetry: 'SELECT * FROM telemetry ORDER BY rowid DESC LIMIT 500;',
+  usage: 'SELECT * FROM usage ORDER BY rowid DESC LIMIT 500;',
+  model_usage: 'SELECT * FROM model_usage ORDER BY rowid DESC LIMIT 500;',
+  spend: 'SELECT * FROM spend ORDER BY rowid DESC LIMIT 500;',
+  tasks: 'SELECT * FROM tasks ORDER BY rowid DESC LIMIT 500;',
+  decisions: 'SELECT * FROM decisions ORDER BY rowid DESC LIMIT 500;',
+  vv_ledger: 'SELECT * FROM vv_ledger ORDER BY rowid DESC LIMIT 500;',
+  audit_events: 'SELECT * FROM audit_events ORDER BY rowid DESC LIMIT 500;',
 });
+
+const SQLITE_ORDER_COLUMNS = Object.freeze([
+  'timestamp',
+  'created_at',
+  'recorded_at',
+  'updated_at',
+  'timestamp_iso',
+  'ts',
+  'id',
+]);
+
+// Pre-frozen static query matrix for allowlisted tables x timestamp/id columns (zero runtime interpolation).
+const STATIC_ORDERED_TABLE_QUERIES = Object.freeze(
+  Object.fromEntries(
+    Object.keys(STATIC_TABLE_QUERIES).map((tableName) => [
+      tableName,
+      Object.freeze(
+        Object.fromEntries(
+          SQLITE_ORDER_COLUMNS.map((col) => [
+            col,
+            Object.freeze({
+              withRowid: `SELECT * FROM ${tableName} ORDER BY ${col} DESC, rowid DESC LIMIT ${SQLITE_ROW_LIMIT};`,
+              withoutRowid: `SELECT * FROM ${tableName} ORDER BY ${col} DESC LIMIT ${SQLITE_ROW_LIMIT};`,
+            }),
+          ])
+        )
+      ),
+    ])
+  )
+);
+
+const STATIC_WITHOUT_ROWID_FALLBACK_QUERIES = Object.freeze(
+  Object.fromEntries(
+    Object.keys(STATIC_TABLE_QUERIES).map((tableName) => [
+      tableName,
+      `SELECT * FROM ${tableName} LIMIT ${SQLITE_ROW_LIMIT};`,
+    ])
+  )
+);
 
 const EXTERNAL_NETWORK_ENV_FLAGS = Object.freeze([
   'CREW_ALLOW_NETWORK',
@@ -542,9 +584,203 @@ function readVibesModelUsage(root) {
   return { unpricedUsage, extraTokens };
 }
 
+function makeSqliteError(code, message, detail = {}) {
+  const err = new Error(message);
+  err.code = code || 'SQLITE_QUERY_ERROR';
+  err.sqliteError = {
+    code: err.code,
+    message: sanitizeText(safeStr(message), 200),
+    dbLabel: detail.dbLabel ? sanitizeText(safeStr(detail.dbLabel), 64) : null,
+    table: detail.table ? sanitizeText(safeStr(detail.table), 48) : null,
+    retryable: Boolean(detail.retryable),
+  };
+  return err;
+}
+
+/**
+ * Inspect a `sqlite_master.sql` CREATE TABLE statement to identify the highest-priority
+ * allowlisted timestamp/id column and whether the table is `WITHOUT ROWID`.
+ * Used strictly to select from pre-frozen static query tables (zero runtime SQL interpolation).
+ */
+function detectTableOrderSpec(createSql) {
+  if (typeof createSql !== 'string' || !createSql.trim()) {
+    return { orderColumn: null, withoutRowid: false };
+  }
+  const openIdx = createSql.indexOf('(');
+  const closeIdx = createSql.lastIndexOf(')');
+  if (openIdx === -1 || closeIdx <= openIdx) {
+    return { orderColumn: null, withoutRowid: /\bWITHOUT\s+ROWID\b/i.test(createSql) };
+  }
+  const body = createSql
+    .slice(openIdx + 1, closeIdx)
+    .replace(/\/\*[\s\S]*?\*\//g, ' ')
+    .replace(/--[^\n]*/g, ' ');
+  const suffix = createSql.slice(closeIdx + 1);
+  const withoutRowid = /\bWITHOUT\s+ROWID\b/i.test(suffix);
+
+  // Split top-level comma-separated column/constraint clauses respecting parens & quotes
+  const clauses = [];
+  let depth = 0;
+  let quote = null;
+  let start = 0;
+  for (let i = 0; i < body.length; i += 1) {
+    const ch = body[i];
+    if (quote) {
+      if (ch === quote) quote = null;
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === '`') {
+      quote = ch;
+    } else if (ch === '(') {
+      depth += 1;
+    } else if (ch === ')' && depth > 0) {
+      depth -= 1;
+    } else if (ch === ',' && depth === 0) {
+      clauses.push(body.slice(start, i));
+      start = i + 1;
+    }
+  }
+  clauses.push(body.slice(start));
+
+  const tableConstraints = new Set(['primary', 'unique', 'check', 'foreign', 'constraint']);
+  const columns = new Set();
+  for (const rawClause of clauses) {
+    const clause = rawClause.trim();
+    if (!clause) continue;
+    const match = clause.match(/^(?:"([^"]+)"|`([^`]+)`|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_]*))/);
+    if (!match) continue;
+    const colName = (match[1] || match[2] || match[3] || match[4] || '').trim().toLowerCase();
+    if (!colName || tableConstraints.has(colName)) continue;
+    columns.add(colName);
+  }
+
+  for (const candidate of SQLITE_ORDER_COLUMNS) {
+    if (columns.has(candidate)) {
+      return { orderColumn: candidate, withoutRowid };
+    }
+  }
+  return { orderColumn: null, withoutRowid };
+}
+
+function selectStaticTableQuery(tableName, createSql) {
+  if (!Object.prototype.hasOwnProperty.call(STATIC_TABLE_QUERIES, tableName)) {
+    return null;
+  }
+  const spec = detectTableOrderSpec(createSql);
+  if (spec.orderColumn && STATIC_ORDERED_TABLE_QUERIES[tableName] && STATIC_ORDERED_TABLE_QUERIES[tableName][spec.orderColumn]) {
+    const variants = STATIC_ORDERED_TABLE_QUERIES[tableName][spec.orderColumn];
+    return {
+      sql: spec.withoutRowid ? variants.withoutRowid : variants.withRowid,
+      fallbackSql: spec.withoutRowid ? STATIC_WITHOUT_ROWID_FALLBACK_QUERIES[tableName] : STATIC_TABLE_QUERIES[tableName],
+      orderColumn: spec.orderColumn,
+      withoutRowid: spec.withoutRowid,
+    };
+  }
+  if (spec.withoutRowid) {
+    return {
+      sql: STATIC_WITHOUT_ROWID_FALLBACK_QUERIES[tableName],
+      fallbackSql: null,
+      orderColumn: null,
+      withoutRowid: true,
+    };
+  }
+  return {
+    sql: STATIC_TABLE_QUERIES[tableName],
+    fallbackSql: null,
+    orderColumn: 'rowid',
+    withoutRowid: false,
+  };
+}
+
+/**
+ * Verify a 32-byte SQLite WAL header (SQLite File Format §4.1):
+ * magic (`0x377f0682` LE or `0x377f0683` BE), format version `3007000`,
+ * power-of-2 page size in `[512, 65536]`, and cumulative 32-bit header checksum.
+ */
+function verifySqliteWalHeader(headerBuf, fileSize) {
+  if (!Buffer.isBuffer(headerBuf) || headerBuf.length < 32) {
+    return { ok: false, reason: 'SQLite WAL header is truncated (< 32 bytes)' };
+  }
+  const magic = headerBuf.readUInt32BE(0);
+  if (magic !== 0x377f0682 && magic !== 0x377f0683) {
+    return { ok: false, reason: `SQLite WAL header has invalid magic (0x${magic.toString(16)})` };
+  }
+  const bigEndian = magic === 0x377f0683;
+  const formatVersion = headerBuf.readUInt32BE(4);
+  if (formatVersion !== 3007000) {
+    return { ok: false, reason: `SQLite WAL header has unsupported format version (${formatVersion})` };
+  }
+  const pageSize = headerBuf.readUInt32BE(8);
+  if (pageSize < 512 || pageSize > 65536 || (pageSize & (pageSize - 1)) !== 0) {
+    return { ok: false, reason: `SQLite WAL header has invalid page size (${pageSize})` };
+  }
+  let s0 = 0;
+  let s1 = 0;
+  for (let i = 0; i < 24; i += 8) {
+    const x0 = bigEndian ? headerBuf.readUInt32BE(i) : headerBuf.readUInt32LE(i);
+    const x1 = bigEndian ? headerBuf.readUInt32BE(i + 4) : headerBuf.readUInt32LE(i + 4);
+    s0 = (s0 + x0 + s1) >>> 0;
+    s1 = (s1 + x1 + s0) >>> 0;
+  }
+  const storedS0 = headerBuf.readUInt32BE(24);
+  const storedS1 = headerBuf.readUInt32BE(28);
+  if (s0 !== storedS0 || s1 !== storedS1) {
+    return { ok: false, reason: 'SQLite WAL header checksum mismatch (corrupt WAL sidecar)' };
+  }
+  if (typeof fileSize === 'number' && Number.isFinite(fileSize) && fileSize > 32) {
+    const frameBytes = 24 + pageSize;
+    if ((fileSize - 32) % frameBytes !== 0) {
+      return { ok: false, reason: 'SQLite WAL sidecar has truncated or unaligned frame boundary' };
+    }
+  }
+  return { ok: true, pageSize };
+}
+
+/**
+ * Fail-closed validation of optional SQLite `-wal` and `-shm` sidecar files.
+ * Rejects symlinked sidecars and corrupt/truncated non-empty `-wal` files so
+ * `-readonly` sqlite3 cannot silently ignore a corrupted WAL and serve stale rows.
+ */
+function validateSqliteWalSidecar(dbPath, dbLabel = null) {
+  const resolved = path.resolve(dbPath);
+  const label = dbLabel || sanitizeText(path.basename(resolved), 64);
+
+  for (const suffix of ['-wal', '-shm']) {
+    const sidecarPath = `${resolved}${suffix}`;
+    const st = assertNotSymlinkIfExists(sidecarPath, `SQLite ${suffix} sidecar`);
+    if (st && !st.isFile()) {
+      throw makeSqliteError(
+        'SQLITE_WAL_CORRUPT',
+        `Invalid SQLite ${suffix} sidecar: must be a regular file`,
+        { dbLabel: label }
+      );
+    }
+  }
+
+  const walPath = `${resolved}-wal`;
+  const walStat = assertNotSymlinkIfExists(walPath, 'SQLite -wal sidecar');
+  if (!walStat || walStat.size === 0) {
+    return { present: Boolean(walStat), valid: true };
+  }
+  if (walStat.size < 32) {
+    throw makeSqliteError(
+      'SQLITE_WAL_CORRUPT',
+      'SQLite WAL sidecar header is truncated (< 32 bytes)',
+      { dbLabel: label }
+    );
+  }
+  const { buffer, fileSize } = readRegularHeadBounded(walPath, 32, 'SQLite -wal sidecar', null, false);
+  const verified = verifySqliteWalHeader(buffer, fileSize);
+  if (!verified.ok) {
+    throw makeSqliteError('SQLITE_WAL_CORRUPT', verified.reason, { dbLabel: label });
+  }
+  return { present: true, valid: true, pageSize: verified.pageSize };
+}
+
 /**
  * Validate a candidate SQLite DB path fail-closed (no ancestor or leaf symlinks,
- * must be a regular file when present). Throws on symlink or non-regular file.
+ * must be a regular file when present, and any `-wal`/`-shm` sidecars must not be symlinks).
+ * Throws on symlink or non-regular file.
  */
 function validateSqliteDbPath(dbPath) {
   const resolved = path.resolve(dbPath);
@@ -553,6 +789,16 @@ function validateSqliteDbPath(dbPath) {
   if (!st) return null;
   if (!st.isFile()) {
     throw new Error(`Invalid SQLite ledger DB: must be a regular file (${path.basename(resolved)})`);
+  }
+  for (const suffix of ['-wal', '-shm']) {
+    const sidecarStat = assertNotSymlinkIfExists(`${resolved}${suffix}`, `SQLite ${suffix} sidecar`);
+    if (sidecarStat && !sidecarStat.isFile()) {
+      throw makeSqliteError(
+        'SQLITE_WAL_CORRUPT',
+        `Invalid SQLite ${suffix} sidecar: must be a regular file`,
+        { dbLabel: sanitizeText(path.basename(resolved), 64) }
+      );
+    }
   }
   return resolved;
 }
@@ -583,6 +829,65 @@ function locateCrewSqliteDb(options = {}, env = process.env) {
   return { found: false, reason: 'Crew SQLite ledger DB not found' };
 }
 
+function classifySqliteFailure(res) {
+  const stderr = safeStr(res && res.stderr).trim();
+  const status = res && typeof res.status === 'number' ? res.status : null;
+  if (res && res.error) {
+    if (res.error.code === 'ENOENT') {
+      return { errorCode: 'SQLITE_NOT_FOUND', reason: 'sqlite3 binary not found', retryable: false };
+    }
+    if (res.error.code === 'ETIMEDOUT') {
+      return { errorCode: 'SQLITE_LOCKED', reason: 'sqlite3 query timed out waiting for database lock', retryable: true };
+    }
+    return {
+      errorCode: 'SQLITE_IO_ERROR',
+      reason: `sqlite3 execution failed (${safeStr(res.error.code || 'unknown')})`,
+      retryable: false,
+    };
+  }
+  if (/no such column/i.test(stderr)) {
+    return { errorCode: 'SQLITE_NO_SUCH_COLUMN', reason: 'sqlite3 column unavailable for static order query', retryable: false };
+  }
+  if (
+    status === 5 ||
+    status === 6 ||
+    /database is locked|database table is locked|SQLITE_BUSY|SQLITE_LOCKED|\(5\)|\(6\)/i.test(stderr)
+  ) {
+    return {
+      errorCode: 'SQLITE_LOCKED',
+      reason: 'SQLite ledger database is locked (busy/exclusive lock held)',
+      retryable: true,
+    };
+  }
+  if (
+    status === 11 ||
+    status === 26 ||
+    /file is not a database|database disk image is malformed|malformed|corrupt|not a database|SQLITE_CORRUPT|SQLITE_NOTADB|\(11\)|\(26\)/i.test(stderr)
+  ) {
+    return {
+      errorCode: 'SQLITE_CORRUPT',
+      reason: 'SQLite ledger database image is corrupt or not a valid SQLite database',
+      retryable: false,
+    };
+  }
+  if (
+    status === 10 ||
+    status === 14 ||
+    /disk i\/o error|unable to open|cannot open|SQLITE_IOERR|SQLITE_CANTOPEN|\(10\)|\(14\)/i.test(stderr)
+  ) {
+    return {
+      errorCode: 'SQLITE_IO_ERROR',
+      reason: 'SQLite ledger database I/O or open error',
+      retryable: false,
+    };
+  }
+  return {
+    errorCode: 'SQLITE_QUERY_ERROR',
+    reason: `sqlite3 exited with code ${status}`,
+    retryable: false,
+  };
+}
+
 function runStaticSqliteJsonQuery(dbPath, sql, env, spawnFn, sqliteBin = 'sqlite3') {
   const execSpawn = typeof spawnFn === 'function' ? spawnFn : spawnSync;
   const cmd = typeof spawnFn === 'function' ? 'sqlite3' : sqliteBin || 'sqlite3';
@@ -594,19 +899,29 @@ function runStaticSqliteJsonQuery(dbPath, sql, env, spawnFn, sqliteBin = 'sqlite
     maxBuffer: SQLITE_MAX_BUFFER_BYTES,
     encoding: 'utf8',
   });
-  if (res.error) {
-    return { ok: false, reason: res.error.code === 'ENOENT' ? 'sqlite3 binary not found' : 'sqlite3 execution failed', rows: [] };
-  }
-  if (res.status !== 0) {
-    return { ok: false, reason: `sqlite3 exited with code ${res.status}`, rows: [] };
+  if (res.error || res.status !== 0) {
+    const classified = classifySqliteFailure(res);
+    return {
+      ok: false,
+      errorCode: classified.errorCode,
+      reason: classified.reason,
+      retryable: classified.retryable,
+      rows: [],
+    };
   }
   const text = safeStr(res.stdout).trim();
-  if (!text) return { ok: true, rows: [] };
+  if (!text) return { ok: true, errorCode: null, reason: null, retryable: false, rows: [] };
   try {
     const parsed = JSON.parse(text);
-    return { ok: true, rows: Array.isArray(parsed) ? parsed : [] };
+    return { ok: true, errorCode: null, reason: null, retryable: false, rows: Array.isArray(parsed) ? parsed : [] };
   } catch {
-    return { ok: false, reason: 'sqlite3 returned invalid JSON', rows: [] };
+    return {
+      ok: false,
+      errorCode: 'SQLITE_CORRUPT',
+      reason: 'sqlite3 returned invalid JSON',
+      retryable: false,
+      rows: [],
+    };
   }
 }
 
@@ -617,6 +932,8 @@ function readCrewSqliteLedger(options = {}, env = process.env) {
     label: null,
     tables: [],
     rowCount: 0,
+    rowLimit: SQLITE_ROW_LIMIT,
+    truncated: false,
     costUsd: 0,
     inputTokens: 0,
     outputTokens: 0,
@@ -626,11 +943,14 @@ function readCrewSqliteLedger(options = {}, env = process.env) {
     unpricedUsage: [],
   };
 
-  // Validate DB path first so symlinked DBs ALWAYS fail closed even if sqlite3 is absent.
+  // Validate DB path first so symlinked DBs/sidecars ALWAYS fail closed even if sqlite3 is absent.
   const located = locateCrewSqliteDb(options, env);
   if (!located.found) {
     return { ...empty, reason: located.reason };
   }
+
+  // Fail closed on corrupt/truncated WAL sidecar before opening DB in -readonly mode.
+  validateSqliteWalSidecar(located.dbPath, located.label);
 
   let sqliteBin = 'sqlite3';
   if (typeof options.spawnFn !== 'function') {
@@ -642,14 +962,28 @@ function readCrewSqliteLedger(options = {}, env = process.env) {
 
   const listRes = runStaticSqliteJsonQuery(located.dbPath, SQL_LIST_TABLES, env, options.spawnFn, sqliteBin);
   if (!listRes.ok) {
-    return { ...empty, label: located.label, reason: listRes.reason };
+    if (listRes.errorCode === 'SQLITE_NOT_FOUND') {
+      return { ...empty, label: located.label, reason: listRes.reason };
+    }
+    throw makeSqliteError(listRes.errorCode, listRes.reason, {
+      dbLabel: located.label,
+      retryable: listRes.retryable,
+    });
   }
 
-  const discoveredTables = listRes.rows
-    .map((r) => (isPlainObject(r) && typeof r.name === 'string' ? r.name.trim() : ''))
-    .filter((name) => Boolean(name) && Object.prototype.hasOwnProperty.call(STATIC_TABLE_QUERIES, name));
+  const discoveredEntries = [];
+  for (const r of listRes.rows) {
+    if (!isPlainObject(r) || typeof r.name !== 'string') continue;
+    const name = r.name.trim();
+    if (!name || !Object.prototype.hasOwnProperty.call(STATIC_TABLE_QUERIES, name)) continue;
+    discoveredEntries.push({
+      name,
+      createSql: typeof r.sql === 'string' ? r.sql : null,
+    });
+  }
 
   let rowCount = 0;
+  let truncated = false;
   let costUsd = 0;
   let inputTokens = 0;
   let outputTokens = 0;
@@ -659,11 +993,25 @@ function readCrewSqliteLedger(options = {}, env = process.env) {
   const unpricedUsage = [];
   const queriedTables = [];
 
-  for (const tableName of discoveredTables) {
-    const staticSql = STATIC_TABLE_QUERIES[tableName];
-    const queryRes = runStaticSqliteJsonQuery(located.dbPath, staticSql, env, options.spawnFn, sqliteBin);
-    if (!queryRes.ok) continue;
+  for (const entry of discoveredEntries) {
+    const tableName = entry.name;
+    const plan = selectStaticTableQuery(tableName, entry.createSql);
+    if (!plan) continue;
+    let queryRes = runStaticSqliteJsonQuery(located.dbPath, plan.sql, env, options.spawnFn, sqliteBin);
+    if (!queryRes.ok && queryRes.errorCode === 'SQLITE_NO_SUCH_COLUMN' && plan.fallbackSql && plan.fallbackSql !== plan.sql) {
+      queryRes = runStaticSqliteJsonQuery(located.dbPath, plan.fallbackSql, env, options.spawnFn, sqliteBin);
+    }
+    if (!queryRes.ok) {
+      throw makeSqliteError(queryRes.errorCode, queryRes.reason, {
+        dbLabel: located.label,
+        table: tableName,
+        retryable: queryRes.retryable,
+      });
+    }
     queriedTables.push(sanitizeText(tableName, 48));
+    if (queryRes.rows.length >= SQLITE_ROW_LIMIT) {
+      truncated = true;
+    }
     for (const row of queryRes.rows) {
       if (!isPlainObject(row)) continue;
       rowCount += 1;
@@ -691,6 +1039,8 @@ function readCrewSqliteLedger(options = {}, env = process.env) {
     dbPath: located.dbPath,
     tables: queriedTables,
     rowCount,
+    rowLimit: SQLITE_ROW_LIMIT,
+    truncated,
     costUsd: round4(costUsd),
     inputTokens: Math.floor(inputTokens),
     outputTokens: Math.floor(outputTokens),
@@ -1938,6 +2288,8 @@ function buildExecutiveRollup(root = process.cwd(), options = {}, env = process.
           label: sqlite.label,
           tables: sqlite.tables,
           rowCount: sqlite.rowCount,
+          rowLimit: sqlite.rowLimit,
+          truncated: Boolean(sqlite.truncated),
           costUsd: sqlite.costUsd,
           totalTokens: sqlite.totalTokens,
           vvPoints: sqlite.vvPoints,
@@ -2191,7 +2543,13 @@ function main(argv = process.argv.slice(2)) {
     const cleanMsg = sanitizeText(pathScrubbed, 220);
     const code = (err && err.code) || 'ROLLUP_ERROR';
     if (opts.asJson) {
-      process.stdout.write(JSON.stringify({ error: cleanMsg, code }) + '\n');
+      const errPayload = { error: cleanMsg, code };
+      if (err && err.sqliteError) {
+        errPayload.retryable = Boolean(err.sqliteError.retryable);
+        if (err.sqliteError.dbLabel) errPayload.dbLabel = err.sqliteError.dbLabel;
+        if (err.sqliteError.table) errPayload.table = err.sqliteError.table;
+      }
+      process.stdout.write(JSON.stringify(errPayload) + '\n');
     } else {
       process.stderr.write(`Error [${code}]: ${cleanMsg}\n`);
     }
@@ -2212,14 +2570,23 @@ module.exports = {
   ALLOWED_SQLITE_ENV_KEYS,
   SCRUBBED_ENV_KEYS,
   CREW_SQLITE_CANDIDATES,
+  SQLITE_ROW_LIMIT,
   SQL_LIST_TABLES,
   STATIC_TABLE_QUERIES,
+  SQLITE_ORDER_COLUMNS,
+  STATIC_ORDERED_TABLE_QUERIES,
   NON_OVERRIDABLE_VETO_RAILS,
   scrubChildEnv,
   computeEffectiveBudgetCap,
   readPacemakerStore,
   summarizeRainmakerStore,
+  makeSqliteError,
+  detectTableOrderSpec,
+  selectStaticTableQuery,
+  verifySqliteWalHeader,
+  validateSqliteWalSidecar,
   validateSqliteDbPath,
+  classifySqliteFailure,
   readCrewSqliteLedger,
   loadLitellmPricingDataset,
   estimateUnpricedModelBurnUsd,

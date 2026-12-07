@@ -6,7 +6,7 @@ const crypto = require('node:crypto');
 const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
-const { spawnSync } = require('node:child_process');
+const { spawn, spawnSync } = require('node:child_process');
 
 const REPO_ROOT = path.resolve(__dirname, '..');
 const ROLLUP_SCRIPT = path.join(REPO_ROOT, 'engine', 'rollup.js');
@@ -1250,6 +1250,351 @@ test('adversarial checker remediations: burn/overflow/coercion/DoS/enclave/byte-
     const cap8192 = rollup.boundPayloadToMaxBytes(giantFieldReport, 8192);
     assert.ok(Buffer.byteLength(JSON.stringify(cap8192) + '\n', 'utf8') <= 8192, 'cap=8192 with giant auxiliary fields must hold');
   } finally {
+    sb.cleanup();
+  }
+});
+
+// ============================================================================
+// 9. Tier 1 Regression: 1,200-Row SQLite Newest-First Capture (Zero Silent Drop)
+// ============================================================================
+
+test('SQLite STATIC_TABLE_QUERIES order newest rows first and capture newest activity across 1,200+ rows without silent truncation drop', () => {
+  // 1. Static contract: every allowlisted table query must explicitly order newest rows first
+  for (const [tableName, sql] of Object.entries(rollup.STATIC_TABLE_QUERIES)) {
+    assert.match(
+      sql,
+      new RegExp(`^SELECT \\* FROM ${tableName} ORDER BY rowid DESC LIMIT 500;$`),
+      `STATIC_TABLE_QUERIES.${tableName} must order newest rows first`
+    );
+  }
+
+  // 2. Column-aware static query selector (zero runtime interpolation)
+  const tsPlan = rollup.selectStaticTableQuery(
+    'runs',
+    'CREATE TABLE runs (id INTEGER PRIMARY KEY, created_at TEXT NOT NULL, cost_usd REAL)'
+  );
+  assert.equal(tsPlan.orderColumn, 'created_at');
+  assert.equal(tsPlan.sql, 'SELECT * FROM runs ORDER BY created_at DESC, rowid DESC LIMIT 500;');
+
+  const withoutRowidPlan = rollup.selectStaticTableQuery(
+    'events',
+    'CREATE TABLE events (id TEXT PRIMARY KEY, timestamp TEXT, status TEXT) WITHOUT ROWID'
+  );
+  assert.equal(withoutRowidPlan.orderColumn, 'timestamp');
+  assert.equal(withoutRowidPlan.withoutRowid, true);
+  assert.equal(withoutRowidPlan.sql, 'SELECT * FROM events ORDER BY timestamp DESC LIMIT 500;');
+
+  const idOnlyPlan = rollup.selectStaticTableQuery(
+    'telemetry',
+    'CREATE TABLE telemetry (id INTEGER PRIMARY KEY, tokens_total INTEGER, cost_usd REAL)'
+  );
+  assert.equal(idOnlyPlan.orderColumn, 'id');
+  assert.equal(idOnlyPlan.sql, 'SELECT * FROM telemetry ORDER BY id DESC, rowid DESC LIMIT 500;');
+
+  if (!HAS_SQLITE3) return;
+
+  // 3. Real 1,200-row SQLite DB with timestamps + out-of-order historical backfill
+  const sb = makeSandbox('hh-rollup-1200-');
+  try {
+    writeJson(path.join(sb.workspace, '.headhoncho.json'), {
+      shared: true,
+      compartment: 'commercial',
+      enclaveId: null,
+      charter: { hardBudgetCapUsd: 500 },
+    });
+
+    const dbPath = path.join(sb.crewDir, 'ledger.db');
+    const stmts = [
+      'BEGIN TRANSACTION;',
+      'CREATE TABLE runs (id INTEGER PRIMARY KEY, created_at TEXT NOT NULL, model TEXT, input_tokens INTEGER, output_tokens INTEGER, cost_usd REAL, vv_points REAL, status TEXT);',
+      'CREATE TABLE telemetry (id INTEGER PRIMARY KEY, input_tokens INTEGER, output_tokens INTEGER, cost_usd REAL, vv_points REAL, status TEXT);',
+    ];
+
+    const baseEpochMs = Date.parse('2026-11-01T00:00:00.000Z');
+    // Seed 1,200 rows in `runs`:
+    // - Rows 1..700 (old): cost=0.01, vv=0, status='completed'
+    // - Rows 701..1195 (newest 495 healthy): cost=0.25, vv=2, status='completed'
+    // - Rows 1196..1200 (newest 5 failed): cost=1.00, vv=0, status='failed'
+    for (let i = 1; i <= 1200; i += 1) {
+      const ts = new Date(baseEpochMs + i * 36 * 60 * 1000).toISOString();
+      let cost = 0.01;
+      let vv = 0;
+      let status = 'completed';
+      if (i > 700 && i <= 1195) {
+        cost = 0.25;
+        vv = 2;
+      } else if (i > 1195) {
+        cost = 1.0;
+        vv = 0;
+        status = 'failed';
+      }
+      stmts.push(
+        `INSERT INTO runs (id, created_at, model, input_tokens, output_tokens, cost_usd, vv_points, status) VALUES (${i}, '${ts}', 'claude-sonnet-4', 1000, 500, ${cost}, ${vv}, '${status}');`
+      );
+    }
+    // Insert an out-of-order historical backfill row (highest rowid=1201, oldest timestamp)
+    // to prove timestamp DESC keeps the genuinely newest 500 records instead of being displaced.
+    stmts.push(
+      "INSERT INTO runs (id, created_at, model, input_tokens, output_tokens, cost_usd, vv_points, status) VALUES (1201, '2026-01-01T00:00:00.000Z', 'claude-sonnet-4', 100, 100, 999.0, 999, 'completed');"
+    );
+
+    // Also seed 1,200 rows in `telemetry` (no timestamp column — relies on id/rowid DESC):
+    // - Rows 1..700 (old): cost=0.01, vv=0, status='ok'
+    // - Rows 701..1197 (newest 497): cost=0.10, vv=1, status='ok'
+    // - Rows 1198..1200 (newest 3): cost=0.50, vv=0, status='error'
+    for (let i = 1; i <= 1200; i += 1) {
+      let cost = 0.01;
+      let vv = 0;
+      let status = 'ok';
+      if (i > 700 && i <= 1197) {
+        cost = 0.1;
+        vv = 1;
+      } else if (i > 1197) {
+        cost = 0.5;
+        vv = 0;
+        status = 'error';
+      }
+      stmts.push(
+        `INSERT INTO telemetry (id, input_tokens, output_tokens, cost_usd, vv_points, status) VALUES (${i}, 600, 400, ${cost}, ${vv}, '${status}');`
+      );
+    }
+    stmts.push('COMMIT;');
+    createTempSqliteDb(dbPath, stmts.join('\n') + '\n');
+
+    const res = rollup.buildExecutiveRollup(sb.workspace, {}, sb.env).bounded;
+    assert.equal(res.sources.sqlite.available, true);
+    assert.deepEqual(res.sources.sqlite.tables, ['runs', 'telemetry']);
+    assert.equal(res.sources.sqlite.rowCount, 1000, '500 newest rows per table across 2 tables');
+    assert.equal(res.sources.sqlite.rowLimit, 500);
+    assert.equal(res.sources.sqlite.truncated, true, 'must flag truncated=true when row limit window is active');
+
+    // Exact totals prove ONLY newest 500 rows per table were captured (and rows 1196..1200 / 1198..1200 never dropped):
+    // runs:      495 * 0.25 + 5 * 1.00 = 128.75 USD, 495 * 2 = 990 VV, 5 failed, 500 * 1500 = 750,000 tok
+    // telemetry: 497 * 0.10 + 3 * 0.50 =  51.20 USD, 497 * 1 = 497 VV, 3 failed, 500 * 1000 = 500,000 tok
+    assert.equal(res.sources.sqlite.costUsd, 179.95);
+    assert.equal(res.sources.sqlite.vvPoints, 1487);
+    assert.equal(res.sources.sqlite.failedRuns, 8);
+    assert.equal(res.sources.sqlite.totalTokens, 1250000);
+    assert.match(res.brief.failed, /SQLite failed: 8/);
+  } finally {
+    sb.cleanup();
+  }
+});
+
+// ============================================================================
+// 10. Tier 1 Resilience: Locked & Corrupt SQLite WAL Fail-Closed Structured Errors
+// ============================================================================
+
+test('locked and corrupt SQLite DB / WAL sidecars fail closed with structured errors while healthy live WAL reads cleanly', async () => {
+  if (!HAS_SQLITE3) return;
+
+  const sb = makeSandbox('hh-rollup-sqlite-wal-');
+  let lockHolder = null;
+  let liveWalWriter = null;
+  try {
+    writeJson(path.join(sb.workspace, '.headhoncho.json'), {
+      shared: true,
+      compartment: 'commercial',
+      enclaveId: null,
+      charter: { hardBudgetCapUsd: 100 },
+    });
+
+    // A. Corrupt DB file (non-SQLite garbage bytes) -> SQLITE_CORRUPT fail-closed
+    const corruptDb = path.join(sb.root, 'corrupt.db');
+    fs.writeFileSync(corruptDb, 'CORRUPT-NON-SQLITE-HEADER-BYTES-000000000000', 'utf8');
+    assert.throws(
+      () => rollup.buildExecutiveRollup(sb.workspace, { dbPath: corruptDb }, sb.env),
+      (err) => err && err.code === 'SQLITE_CORRUPT' && err.sqliteError && err.sqliteError.retryable === false
+    );
+    const cliCorrupt = sb.runCli(['--cwd', sb.workspace, '--db', corruptDb, '--json']);
+    assert.equal(cliCorrupt.status, 1);
+    const corruptJson = JSON.parse(cliCorrupt.stdout);
+    assert.equal(corruptJson.code, 'SQLITE_CORRUPT');
+    assert.equal(corruptJson.retryable, false);
+    assert.equal(typeof corruptJson.error, 'string');
+
+    // B. Mid-query table page corruption (sqlite_master intact, runs data page corrupted) -> SQLITE_CORRUPT
+    const badPageDb = path.join(sb.root, 'bad-page.db');
+    createTempSqliteDb(
+      badPageDb,
+      [
+        'CREATE TABLE runs (id INTEGER PRIMARY KEY, cost_usd REAL, vv_points REAL, status TEXT);',
+        "INSERT INTO runs VALUES (1, 2.5, 4, 'completed');",
+      ].join('\n') + '\n'
+    );
+    const rawPageBuf = fs.readFileSync(badPageDb);
+    for (let i = 4096; i < Math.min(rawPageBuf.length, 4224); i += 1) {
+      rawPageBuf[i] = 0xff;
+    }
+    fs.writeFileSync(badPageDb, rawPageBuf);
+    assert.throws(
+      () => rollup.buildExecutiveRollup(sb.workspace, { dbPath: badPageDb }, sb.env),
+      (err) =>
+        err &&
+        err.code === 'SQLITE_CORRUPT' &&
+        err.sqliteError &&
+        err.sqliteError.table === 'runs' &&
+        err.sqliteError.retryable === false
+    );
+
+    // C. Corrupt SQLite WAL sidecar variants -> SQLITE_WAL_CORRUPT fail-closed
+    const walBaseDb = path.join(sb.root, 'wal-corrupt.db');
+    createTempSqliteDb(
+      walBaseDb,
+      [
+        'PRAGMA journal_mode=WAL;',
+        'CREATE TABLE runs (id INTEGER PRIMARY KEY, cost_usd REAL, vv_points REAL, status TEXT);',
+        "INSERT INTO runs VALUES (1, 1.5, 2, 'completed');",
+      ].join('\n') + '\n'
+    );
+
+    // C1: Invalid WAL magic bytes
+    fs.writeFileSync(`${walBaseDb}-wal`, Buffer.alloc(4096, 0xde));
+    assert.throws(
+      () => rollup.buildExecutiveRollup(sb.workspace, { dbPath: walBaseDb }, sb.env),
+      (err) => err && err.code === 'SQLITE_WAL_CORRUPT' && err.sqliteError && err.sqliteError.retryable === false
+    );
+    const cliCorruptWal = sb.runCli(['--cwd', sb.workspace, '--db', walBaseDb, '--json']);
+    assert.equal(cliCorruptWal.status, 1);
+    const corruptWalJson = JSON.parse(cliCorruptWal.stdout);
+    assert.equal(corruptWalJson.code, 'SQLITE_WAL_CORRUPT');
+    assert.equal(corruptWalJson.retryable, false);
+
+    // C2: Truncated WAL header (< 32 bytes)
+    fs.writeFileSync(`${walBaseDb}-wal`, Buffer.alloc(16, 0x37));
+    assert.throws(
+      () => rollup.buildExecutiveRollup(sb.workspace, { dbPath: walBaseDb }, sb.env),
+      (err) => err && err.code === 'SQLITE_WAL_CORRUPT'
+    );
+
+    // C3: Valid WAL magic/version/pageSize with corrupted header checksum
+    const badCksumWal = Buffer.alloc(32, 0);
+    badCksumWal.writeUInt32BE(0x377f0682, 0);
+    badCksumWal.writeUInt32BE(3007000, 4);
+    badCksumWal.writeUInt32BE(4096, 8);
+    badCksumWal.writeUInt32BE(0xdeadbeef, 24);
+    badCksumWal.writeUInt32BE(0xbadc0ffe, 28);
+    fs.writeFileSync(`${walBaseDb}-wal`, badCksumWal);
+    assert.throws(
+      () => rollup.buildExecutiveRollup(sb.workspace, { dbPath: walBaseDb }, sb.env),
+      (err) => err && err.code === 'SQLITE_WAL_CORRUPT' && /checksum/i.test(err.message)
+    );
+
+    // C4: Symlinked -wal sidecar refused fail-closed
+    const walLinkTarget = path.join(sb.root, 'wal-target.bin');
+    fs.writeFileSync(walLinkTarget, Buffer.alloc(0));
+    fs.unlinkSync(`${walBaseDb}-wal`);
+    fs.symlinkSync(walLinkTarget, `${walBaseDb}-wal`);
+    assert.throws(
+      () => rollup.buildExecutiveRollup(sb.workspace, { dbPath: walBaseDb }, sb.env),
+      /symlink/i
+    );
+    fs.unlinkSync(`${walBaseDb}-wal`);
+
+    // D. Locked SQLite WAL database (active exclusive lock held by another sqlite3 process) -> SQLITE_LOCKED
+    const lockedDb = path.join(sb.root, 'wal-locked.db');
+    createTempSqliteDb(
+      lockedDb,
+      [
+        'PRAGMA journal_mode=WAL;',
+        'CREATE TABLE runs (id INTEGER PRIMARY KEY, cost_usd REAL, vv_points REAL, status TEXT);',
+        "INSERT INTO runs VALUES (1, 1.0, 2, 'completed');",
+      ].join('\n') + '\n'
+    );
+    lockHolder = spawn('sqlite3', [lockedDb], { stdio: ['pipe', 'pipe', 'pipe'] });
+    await new Promise((resolve, reject) => {
+      let buf = '';
+      const timer = setTimeout(() => reject(new Error('Timed out acquiring SQLite EXCLUSIVE lock')), 5000);
+      lockHolder.stdout.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        if (buf.includes('LOCKED_READY')) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      lockHolder.on('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+      lockHolder.stdin.write(
+        "PRAGMA locking_mode=EXCLUSIVE;\nBEGIN EXCLUSIVE;\nINSERT INTO runs VALUES (2, 3.0, 5, 'completed');\nSELECT 'LOCKED_READY';\n"
+      );
+    });
+
+    assert.throws(
+      () => rollup.buildExecutiveRollup(sb.workspace, { dbPath: lockedDb }, sb.env),
+      (err) => err && err.code === 'SQLITE_LOCKED' && err.sqliteError && err.sqliteError.retryable === true
+    );
+    const cliLocked = sb.runCli(['--cwd', sb.workspace, '--db', lockedDb, '--json']);
+    assert.equal(cliLocked.status, 1);
+    const lockedJson = JSON.parse(cliLocked.stdout);
+    assert.equal(lockedJson.code, 'SQLITE_LOCKED');
+    assert.equal(lockedJson.retryable, true);
+
+    lockHolder.kill('SIGKILL');
+    lockHolder = null;
+
+    // E. Healthy live uncheckpointed WAL DB (valid header, checksum, aligned frames, shared read) -> succeeds cleanly
+    const healthyWalDb = path.join(sb.root, 'wal-healthy.db');
+    createTempSqliteDb(
+      healthyWalDb,
+      [
+        'PRAGMA journal_mode=WAL;',
+        'CREATE TABLE runs (id INTEGER PRIMARY KEY, cost_usd REAL, vv_points REAL, status TEXT);',
+        "INSERT INTO runs VALUES (1, 2.0, 3, 'completed');",
+      ].join('\n') + '\n'
+    );
+    liveWalWriter = spawn('sqlite3', [healthyWalDb], { stdio: ['pipe', 'pipe', 'pipe'] });
+    await new Promise((resolve, reject) => {
+      let buf = '';
+      const timer = setTimeout(() => reject(new Error('Timed out writing live WAL frame')), 5000);
+      liveWalWriter.stdout.on('data', (chunk) => {
+        buf += chunk.toString('utf8');
+        if (buf.includes('WAL_FRAME_COMMITTED')) {
+          clearTimeout(timer);
+          resolve();
+        }
+      });
+      liveWalWriter.on('error', (err) => {
+        clearTimeout(timer);
+        reject(err);
+      });
+      liveWalWriter.stdin.write(
+        "PRAGMA wal_autocheckpoint=0;\nINSERT INTO runs VALUES (2, 4.5, 7, 'completed');\nSELECT 'WAL_FRAME_COMMITTED';\n"
+      );
+    });
+
+    assert.ok(fs.existsSync(`${healthyWalDb}-wal`) && fs.statSync(`${healthyWalDb}-wal`).size >= 32);
+    const walRes = rollup.buildExecutiveRollup(sb.workspace, { dbPath: healthyWalDb }, sb.env).bounded;
+    assert.equal(walRes.sources.sqlite.available, true);
+    assert.equal(walRes.sources.sqlite.rowCount, 2);
+    assert.equal(walRes.sources.sqlite.costUsd, 6.5);
+    assert.equal(walRes.sources.sqlite.vvPoints, 10);
+
+    // E2: Truncated/unaligned trailing WAL frame (valid 32-byte header + 100 garbage bytes) -> SQLITE_WAL_CORRUPT
+    const validWalHeader = fs.readFileSync(`${healthyWalDb}-wal`).subarray(0, 32);
+    liveWalWriter.kill('SIGKILL');
+    liveWalWriter = null;
+    fs.writeFileSync(`${healthyWalDb}-wal`, Buffer.concat([validWalHeader, Buffer.alloc(100, 0xaa)]));
+    assert.throws(
+      () => rollup.buildExecutiveRollup(sb.workspace, { dbPath: healthyWalDb }, sb.env),
+      (err) => err && err.code === 'SQLITE_WAL_CORRUPT' && /unaligned|truncated/i.test(err.message)
+    );
+  } finally {
+    if (lockHolder) {
+      try {
+        lockHolder.kill('SIGKILL');
+      } catch {
+        /* ignore */
+      }
+    }
+    if (liveWalWriter) {
+      try {
+        liveWalWriter.kill('SIGKILL');
+      } catch {
+        /* ignore */
+      }
+    }
     sb.cleanup();
   }
 });
