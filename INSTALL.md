@@ -42,7 +42,7 @@ node scripts/install-all.js --harness codex --harness antigravity
 | `--antigravity-agents` | Shorthand for `--antigravity-mode=agents` (`4x` custom agents). |
 | `--sloptimize` / `--sloptimize=<auto\|enabled\|disabled>` | Configure SlopTimize (`st`) token-savings integration. Bare `--sloptimize` resolves to `enabled` (not `auto`). Explicit values require `=` syntax (default when omitted: `CREW_SLOPTIMIZE_MODE` or `auto`). |
 | `--no-sloptimize` | Disable SlopTimize integration (equivalent to `--sloptimize=disabled`). |
-| `--graph-nav` / `--graph-nav=<auto\|enabled\|disabled>` | Configure RustyGraphify graph-navigation integration. Bare `--graph-nav` resolves to `enabled` (not `auto`). Explicit values require `=` syntax (default when omitted: `CREW_GRAPH_NAVIGATION_MODE` or `auto`). |
+| `--graph-nav` / `--graph-nav=<auto\|enabled\|disabled>` | Configure CrewGraph (`crew-graph`) graph-navigation integration (`.crew/graph.json`, Option A solo-persona -> CrewFlashMob ownership handoff). Bare `--graph-nav` resolves to `enabled` (not `auto`). Explicit values require `=` syntax (default when omitted: `CREW_GRAPH_NAVIGATION_MODE` or `auto`). |
 | `--no-graph-nav` | Disable graph navigation integration (equivalent to `--graph-nav=disabled`). |
 | `-h`, `--help` | Print CLI usage and exit. |
 
@@ -77,7 +77,7 @@ node scripts/install-all.js --harness antigravity --antigravity-mode=agents
 | :--- | :--- | :--- |
 | **Paths & Overrides** | `CREW_CONFIG_DIR`, `XDG_CONFIG_HOME`, `CLAUDE_CONFIG_DIR`, `CODEX_HOME`, `COPILOT_HOME`, `CURSOR_CONFIG_DIR` | Override default config roots (`~/.config/crew`, `~/.config`, `~/.claude`, `~/.codex`, `~/.copilot`, `~/.cursor`). |
 | **Antigravity Quota Mode** | `CREW_ANTIGRAVITY_MODE` | Default Antigravity mode when no CLI flag is passed (`skills` / `1x` default, or `agents` / `4x`). |
-| **Tooling Integration** | `CREW_SLOPTIMIZE_MODE`, `CREW_GRAPH_NAVIGATION_MODE`, `ST_DISABLED`, `CREW_SLOPTIMIZE_ENABLED`, `CREW_GRAPH_NAVIGATION_ENABLED`, `CREW_SLOPTIMIZE_PROMPT`, `CREW_GRAPH_NAVIGATION_PROMPT` | Control SlopTimize (`st`) and RustyGraphify graph-navigation policy (`auto` \| `enabled` \| `disabled`), explicit opt-outs (`ST_DISABLED=1`, `=0`), and custom prompt paths. |
+| **Tooling Integration** | `CREW_SLOPTIMIZE_MODE`, `CREW_GRAPH_NAVIGATION_MODE`, `ST_DISABLED`, `CREW_SLOPTIMIZE_ENABLED`, `CREW_GRAPH_NAVIGATION_ENABLED`, `CREW_SLOPTIMIZE_PROMPT`, `CREW_GRAPH_NAVIGATION_PROMPT` | Control SlopTimize (`st`) and CrewGraph (`crew-graph`) graph-navigation policy (`auto` \| `enabled` \| `disabled`), explicit opt-outs (`ST_DISABLED=1`, `=0`), and custom prompt paths. |
 | **Activation & Runtime** | `HEADHONCHO_LEVEL`, `HEADHONCHO_PERSONA`, `HEADHONCHO_MODE`, `HEADHONCHO_AUTO_ACTIVATE`, `HEADHONCHO_STATE_DIR`, `CREW_ENABLED`, `CREW_EAGER_LOAD`, `CREW_ACTIVE_PERSONA`, `CREW_SOLO_PERSONA`, `CREW_SESSION_STATE_DIR`, `CREW_GIT_TRAILERS` | Configure standalone activation opt-ins, default level/persona/mode, session state directory, and git `Crew:` commit trailer opt-out (`CREW_GIT_TRAILERS=0`). |
 
 ## Safety Guarantees (Copy-Only, Symlink Refusal & Per-Harness Isolation)

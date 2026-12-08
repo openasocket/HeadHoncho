@@ -39,8 +39,8 @@ Sole writer: `.headhoncho.json`, `$CREW_CONFIG_DIR` (`agents/headhoncho/`, `memo
 
 ## Tooling & Graph Navigation
 
-- **SlopTimize (`st`):** Unless `CREW_SLOPTIMIZE_MODE=disabled`/`ST_DISABLED=1`, check `command -v st`, use `st`, lazy-load `sloptimize.md` (`$CREW_SLOPTIMIZE_PROMPT`/`executiveModel.sloptimizePromptPath`) as needed; else ordinary cmds (zero `st`).
-- **Graph nav:** Skip non-code/single-file/unconfigured repos. If `CREW_GRAPH_NAVIGATION_MODE!=disabled`, validate `command -v st rustygraphify` + `test -f rustygraphify-out/graph.json` or `st graph stats`; lazy-load `graph-navigation.md` (`$CREW_GRAPH_NAVIGATION_PROMPT`/`executiveModel.graphNavigationPromptPath` in `$CREW_CONFIG_DIR/registry.json`) ONLY when active, else skip cleanly.
+- **SlopTimize:** Unless `CREW_SLOPTIMIZE_MODE=disabled`/`ST_DISABLED=1`, check `command -v st`, lazy-load `sloptimize.md` (`$CREW_SLOPTIMIZE_PROMPT`/`executiveModel.sloptimizePromptPath`); else plain cmds (zero `st`).
+- **Graph nav:** Skip non-code/unconfigured repos. If `CREW_GRAPH_NAVIGATION_MODE!=disabled`, check `command -v st crew-graph` + `test -f .crew/graph.json` or `st graph stats` (`--owner headhoncho --respect-owner`, yield `crew-flashmob`), lazy-load `graph-navigation.md` (`$CREW_GRAPH_NAVIGATION_PROMPT`/`executiveModel.graphNavigationPromptPath`, `$CREW_CONFIG_DIR/registry.json`) ONLY when active, else skip cleanly.
 
 ## Levels & Personas
 

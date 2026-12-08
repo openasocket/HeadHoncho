@@ -172,7 +172,7 @@ node scripts/install-all.js --pull
 node scripts/install-all.js --harness antigravity --antigravity-mode=agents
 # or shorthand --antigravity-agents / env CREW_ANTIGRAVITY_MODE=agents
 
-# Tooling integration (SlopTimize & RustyGraphify Graph Nav; explicit values require `=`):
+# Tooling integration (SlopTimize & CrewGraph Graph Nav; explicit values require `=`):
 node scripts/install-all.js --sloptimize --graph-nav
 node scripts/install-all.js --no-sloptimize --no-graph-nav
 ```

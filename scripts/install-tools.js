@@ -4,12 +4,22 @@
  * HeadHoncho Cross-Platform Safe Local CLI Installer (`scripts/install-tools.js`).
  *
  * Explicit, user-invoked installer for HeadHoncho's optional local CLI tools
- * (`jq`, `sqlite3`, `gh`). Runs strictly ON DEMAND (0 standby hook bytes) and is
- * never invoked automatically by hooks or `engine/rollup.js`.
+ * (`crew-graph`, `jq`, `sqlite3`, `gh`). Runs strictly ON DEMAND (0 standby hook
+ * bytes) and is never invoked automatically by hooks or `engine/rollup.js`.
+ *
+ * Option A graph ownership:
+ * - Solo persona mode (no `crew-flashmob` in `$CREW_CONFIG_DIR/graph-owner.json`):
+ *   installs `crew-graph` from `openasocket/crew-graph` (preferring SHA-256-verified
+ *   GitHub Release binaries, with `cargo install --git https://github.com/openasocket/crew-graph.git --locked crew-graph` fallback).
+ * - CrewFlashMob ownership takeover (`owner === "crew-flashmob"`): cleanly reports
+ *   that `crew-flashmob` owns graph tooling without conflicting or overwriting.
  *
  * Security invariants:
  * - Unconditional `shell: false` on every `spawnSync` invocation (strict argv
  *   arrays, zero remote pipe-to-shell scripts).
+ * - HTTPS release downloads restricted to allowlisted GitHub hosts, verified via
+ *   `SHA256SUMS.txt` + `crypto.timingSafeEqual`, symlink/traversal-refusing archive
+ *   extraction, and atomic `O_NOFOLLOW` binary placement.
  * - Scrubbed child environment stripping `NODE_OPTIONS`, `LD_PRELOAD`,
  *   `LD_LIBRARY_PATH`, `DYLD_INSERT_LIBRARIES`, `DYLD_LIBRARY_PATH`, `BASH_ENV`,
  *   `ENV`, `PROMPT_COMMAND`, `GIT_SSH_COMMAND`, and `GIT_EXEC_PATH`.
@@ -21,12 +31,27 @@
  * - Compact JSON stdout strictly bounded to `<= 8192` UTF-8 bytes.
  */
 
+const crypto = require('crypto');
 const fs = require('fs');
+const https = require('https');
 const path = require('path');
+const zlib = require('zlib');
 const { spawnSync } = require('child_process');
 
-const { getHomeDir } = require('../lib/fs-safe');
-const { findExecutableOnPath, resolveSafeWinPathExts } = require('../hooks/tooling');
+const {
+  assertNoAncestorSymlinks,
+  assertNotSymlinkIfExists,
+  getHomeDir,
+  resolveCrewConfigDir,
+  writeAtomicNoFollow,
+} = require('../lib/fs-safe');
+const {
+  CREW_GRAPH_REPO_URL,
+  FLASHMOB_OWNER,
+  findExecutableOnPath,
+  readGraphOwner,
+  resolveSafeWinPathExts,
+} = require('../hooks/tooling');
 const { SENSITIVE_TEXT, sanitizeText, findSensitiveMatch } = require('../hooks/ledger');
 const { findSecret } = require('../hooks/guard');
 
@@ -34,8 +59,55 @@ const SCHEMA_VERSION = '1.0.0';
 const MAX_STDOUT_BYTES = 8192;
 const DEFAULT_INSTALL_TIMEOUT_MS = 300000;
 const DEFAULT_CHECK_TIMEOUT_MS = 10000;
+const DEFAULT_HTTPS_TIMEOUT_MS = 30000;
+const MAX_CHECKSUMS_BYTES = 64 * 1024;
+const MAX_RELEASE_ARCHIVE_BYTES = 16 * 1024 * 1024;
+const MAX_RELEASE_BINARY_BYTES = 16 * 1024 * 1024;
+const MAX_RELEASE_REDIRECTS = 5;
+const HEX_SHA256_RE = /^[a-f0-9]{64}$/i;
+const SAFE_ASSET_NAME_RE = /^[A-Za-z0-9][A-Za-z0-9._-]{1,127}$/;
 
-const VALID_CATEGORIES = Object.freeze(new Set(['json', 'ledger', 'vcs', 'all']));
+const CREW_GRAPH_RELEASE_BASE = `${CREW_GRAPH_REPO_URL}/releases/latest/download`;
+const ALLOWED_RELEASE_HOST_SET = Object.freeze(new Set([
+  'github.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+]));
+
+const CREW_GRAPH_RELEASE_TARGETS = Object.freeze({
+  'darwin:arm64': Object.freeze({
+    target: 'aarch64-apple-darwin',
+    archiveExt: '.tar.gz',
+    archiveFormat: 'tar.gz',
+    binaryName: 'crew-graph',
+  }),
+  'darwin:x64': Object.freeze({
+    target: 'x86_64-apple-darwin',
+    archiveExt: '.tar.gz',
+    archiveFormat: 'tar.gz',
+    binaryName: 'crew-graph',
+  }),
+  'linux:x64': Object.freeze({
+    target: 'x86_64-unknown-linux-gnu',
+    archiveExt: '.tar.gz',
+    archiveFormat: 'tar.gz',
+    binaryName: 'crew-graph',
+  }),
+  'linux:arm64': Object.freeze({
+    target: 'aarch64-unknown-linux-gnu',
+    archiveExt: '.tar.gz',
+    archiveFormat: 'tar.gz',
+    binaryName: 'crew-graph',
+  }),
+  'win32:x64': Object.freeze({
+    target: 'x86_64-pc-windows-msvc',
+    archiveExt: '.zip',
+    archiveFormat: 'zip',
+    binaryName: 'crew-graph.exe',
+  }),
+});
+
+const VALID_CATEGORIES = Object.freeze(new Set(['graph', 'json', 'ledger', 'vcs', 'all']));
 
 const SCRUBBED_ENV_KEYS = Object.freeze(new Set([
   'NODE_OPTIONS',
@@ -60,6 +132,70 @@ function deepFreeze(value) {
 }
 
 const HEADHONCHO_TOOLS = deepFreeze({
+  'crew-graph': {
+    id: 'crew-graph',
+    category: 'graph',
+    binaries: ['crew-graph'],
+    purpose: 'Standalone pure-Rust 25-language code-graph builder (AGPL-3.0-only) producing .crew/graph.json',
+    homepage: CREW_GRAPH_REPO_URL,
+    readinessCheck: false,
+    recipes: {
+      darwin: [
+        {
+          manager: 'github-release',
+          args: [],
+          note: 'Downloads SHA-256-verified prebuilt crew-graph binary from openasocket/crew-graph GitHub Releases into ~/.local/bin.',
+        },
+        {
+          manager: 'cargo',
+          args: [
+            'install',
+            '--git',
+            `${CREW_GRAPH_REPO_URL}.git`,
+            '--locked',
+            'crew-graph',
+          ],
+          note: 'Builds crew-graph (25 languages, zero C deps) into ~/.cargo/bin.',
+        },
+      ],
+      linux: [
+        {
+          manager: 'github-release',
+          args: [],
+          note: 'Downloads SHA-256-verified prebuilt crew-graph binary from openasocket/crew-graph GitHub Releases into ~/.local/bin.',
+        },
+        {
+          manager: 'cargo',
+          args: [
+            'install',
+            '--git',
+            `${CREW_GRAPH_REPO_URL}.git`,
+            '--locked',
+            'crew-graph',
+          ],
+          note: 'Builds crew-graph (25 languages, zero C deps) into ~/.cargo/bin.',
+        },
+      ],
+      win32: [
+        {
+          manager: 'github-release',
+          args: [],
+          note: 'Downloads SHA-256-verified prebuilt crew-graph.exe from openasocket/crew-graph GitHub Releases into %USERPROFILE%\\.local\\bin.',
+        },
+        {
+          manager: 'cargo',
+          args: [
+            'install',
+            '--git',
+            `${CREW_GRAPH_REPO_URL}.git`,
+            '--locked',
+            'crew-graph',
+          ],
+          note: 'Builds crew-graph (25 languages, zero C deps) into %USERPROFILE%\\.cargo\\bin.',
+        },
+      ],
+    },
+  },
   jq: {
     id: 'jq',
     category: 'json',
@@ -186,6 +322,7 @@ const PACKAGE_MANAGER_BINARIES = deepFreeze({
   winget: ['winget'],
   scoop: ['scoop'],
   choco: ['choco'],
+  cargo: ['cargo'],
   sudo: ['sudo'],
 });
 
@@ -240,7 +377,8 @@ function findExecutable(binName, env = process.env, options = {}) {
     if (isWin) {
       extraDirs.push(
         path.join(home, 'scoop', 'shims'),
-        path.join(home, '.local', 'bin')
+        path.join(home, '.local', 'bin'),
+        path.join(home, '.cargo', 'bin')
       );
     } else {
       if (typeof safeEnv.HOMEBREW_PREFIX === 'string' && safeEnv.HOMEBREW_PREFIX.trim()) {
@@ -250,8 +388,14 @@ function findExecutable(binName, env = process.env, options = {}) {
         '/opt/homebrew/bin',
         '/usr/local/bin',
         path.posix.join('/', 'home', 'linuxbrew', '.linuxbrew', 'bin'),
-        path.join(home, '.local', 'bin')
+        path.join(home, '.local', 'bin'),
+        path.join(home, '.cargo', 'bin')
       );
+    }
+    try {
+      extraDirs.push(path.join(resolveCrewConfigDir(safeEnv), 'bin'));
+    } catch {
+      /* ignore invalid config dir */
     }
   }
 
@@ -305,6 +449,395 @@ function normalizePlatform(rawPlatform) {
   );
 }
 
+function normalizeArch(rawArch) {
+  const a = String(rawArch || process.arch).trim().toLowerCase();
+  if (a === 'arm64' || a === 'aarch64') return 'arm64';
+  if (a === 'x64' || a === 'amd64' || a === 'x86_64') return 'x64';
+  return a;
+}
+
+function getCrewGraphReleaseAsset(rawPlatform = process.platform, rawArch = process.arch) {
+  const platform = normalizePlatform(rawPlatform);
+  const arch = normalizeArch(rawArch);
+  const key = `${platform}:${arch}`;
+  const spec = Object.prototype.hasOwnProperty.call(CREW_GRAPH_RELEASE_TARGETS, key)
+    ? CREW_GRAPH_RELEASE_TARGETS[key]
+    : null;
+  if (!spec) return null;
+
+  const assetName = `crew-graph-${spec.target}${spec.archiveExt}`;
+  const checksumsName = 'SHA256SUMS.txt';
+  return Object.freeze({
+    platform,
+    arch,
+    target: spec.target,
+    binaryName: spec.binaryName,
+    assetName,
+    archiveFormat: spec.archiveFormat,
+    checksumsName,
+    downloadUrl: `${CREW_GRAPH_RELEASE_BASE}/${assetName}`,
+    checksumsUrl: `${CREW_GRAPH_RELEASE_BASE}/${checksumsName}`,
+  });
+}
+
+function parseSha256Sums(checksumsText, assetName) {
+  if (typeof checksumsText !== 'string' || !checksumsText.trim()) {
+    throw new Error('Empty or invalid SHA256SUMS.txt content');
+  }
+  if (Buffer.byteLength(checksumsText, 'utf8') > MAX_CHECKSUMS_BYTES) {
+    throw new Error(`Oversized SHA256SUMS.txt content (> ${MAX_CHECKSUMS_BYTES} bytes)`);
+  }
+  const targetAsset = String(assetName || '').trim();
+  if (!targetAsset || !SAFE_ASSET_NAME_RE.test(targetAsset) || targetAsset.includes('..') || targetAsset === '.') {
+    throw new Error(`Invalid release asset name for SHA-256 lookup: "${String(assetName)}"`);
+  }
+
+  let matchedHash = null;
+  for (const rawLine of checksumsText.split(/\r?\n/)) {
+    const line = rawLine.trim();
+    if (!line || line.startsWith('#')) continue;
+    const parts = line.match(/^([a-fA-F0-9]{64})[ \t]+\*?([^\s]+)$/);
+    if (!parts) continue;
+    const hash = parts[1].toLowerCase();
+    const entryFile = parts[2].replace(/^\.\//, '');
+    if (entryFile.includes('/') || entryFile.includes('\\') || entryFile.includes('..')) {
+      continue;
+    }
+    if (entryFile === targetAsset) {
+      if (matchedHash && matchedHash !== hash) {
+        throw new Error(`Conflicting SHA-256 entries in SHA256SUMS.txt for ${targetAsset}`);
+      }
+      matchedHash = hash;
+    }
+  }
+  if (!matchedHash) {
+    throw new Error(`Missing SHA-256 entry in SHA256SUMS.txt for ${targetAsset}`);
+  }
+  return matchedHash;
+}
+
+function verifyBinarySha256(binaryData, expectedOrChecksums, assetName = null) {
+  let buf;
+  if (Buffer.isBuffer(binaryData)) {
+    buf = binaryData;
+  } else if (binaryData instanceof Uint8Array) {
+    buf = Buffer.from(binaryData);
+  } else {
+    throw new Error('Invalid binary payload for SHA-256 verification: expected Buffer or Uint8Array');
+  }
+  if (buf.length === 0) {
+    throw new Error('Refusing empty binary payload during SHA-256 verification');
+  }
+
+  let expectedHex = '';
+  const resolvedAsset = typeof assetName === 'string' && assetName.trim() ? assetName.trim() : null;
+  if (typeof expectedOrChecksums === 'string') {
+    const trimmed = expectedOrChecksums.trim();
+    if (HEX_SHA256_RE.test(trimmed)) {
+      expectedHex = trimmed.toLowerCase();
+    } else if (resolvedAsset) {
+      expectedHex = parseSha256Sums(expectedOrChecksums, resolvedAsset);
+    } else {
+      throw new Error('Invalid expected SHA-256 digest: expected 64 hex characters');
+    }
+  } else {
+    throw new Error('Missing expected SHA-256 digest or SHA256SUMS.txt content');
+  }
+
+  const actualHex = crypto.createHash('sha256').update(buf).digest('hex').toLowerCase();
+  const actualBuf = Buffer.from(actualHex, 'hex');
+  const expectedBuf = Buffer.from(expectedHex, 'hex');
+  if (actualBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(actualBuf, expectedBuf)) {
+    throw new Error(`SHA-256 verification failed${resolvedAsset ? ` for ${resolvedAsset}` : ''}: expected ${expectedHex}, got ${actualHex}`);
+  }
+
+  return {
+    ok: true,
+    sha256: actualHex,
+    bytes: buf.length,
+    ...(resolvedAsset ? { assetName: resolvedAsset } : {}),
+  };
+}
+
+function readTarString(block, start, length) {
+  const slice = block.subarray(start, start + length);
+  const nulIdx = slice.indexOf(0);
+  return (nulIdx === -1 ? slice : slice.subarray(0, nulIdx)).toString('utf8').trim();
+}
+
+function extractBinaryFromTarGz(archiveBuf, binaryName, maxBinaryBytes = MAX_RELEASE_BINARY_BYTES) {
+  const maxTarBytes = Math.max(maxBinaryBytes + 1024 * 1024, 4 * 1024 * 1024);
+  const tarBuf = zlib.gunzipSync(archiveBuf, { maxOutputLength: maxTarBytes });
+  let offset = 0;
+
+  while (offset + 512 <= tarBuf.length) {
+    const header = tarBuf.subarray(offset, offset + 512);
+    let allZero = true;
+    for (let i = 0; i < 512; i += 1) {
+      if (header[i] !== 0) {
+        allZero = false;
+        break;
+      }
+    }
+    if (allZero) break;
+
+    const name = readTarString(header, 0, 100);
+    const prefix = readTarString(header, 345, 155);
+    const fullName = (prefix ? `${prefix}/${name}` : name).replace(/\\/g, '/');
+    const sizeRaw = readTarString(header, 124, 12);
+    const size = sizeRaw ? parseInt(sizeRaw, 8) : 0;
+    if (!Number.isFinite(size) || size < 0 || offset + 512 + size > tarBuf.length) {
+      throw new Error('Malformed tar archive header in crew-graph release asset');
+    }
+
+    const typeByte = header[156];
+    const isRegular = typeByte === 0 || typeByte === 0x30;
+    const isSymlink = typeByte === 0x32 || typeByte === 0x31;
+    const segments = fullName.split('/').filter(Boolean);
+    if (segments.includes('..')) {
+      throw new Error(`Refusing path-traversal tar entry: ${fullName}`);
+    }
+    const base = segments.length > 0 ? segments[segments.length - 1] : '';
+    if (base === binaryName) {
+      if (isSymlink || !isRegular) {
+        throw new Error(`Refusing non-regular tar entry for ${binaryName}`);
+      }
+      if (size === 0 || size > maxBinaryBytes) {
+        throw new Error(`Refusing invalid ${binaryName} binary size (${size} bytes)`);
+      }
+      return Buffer.from(tarBuf.subarray(offset + 512, offset + 512 + size));
+    }
+
+    const padded = Math.ceil(size / 512) * 512;
+    offset += 512 + padded;
+  }
+
+  throw new Error(`Binary "${binaryName}" not found inside .tar.gz release archive`);
+}
+
+function extractBinaryFromZip(archiveBuf, binaryName, maxBinaryBytes = MAX_RELEASE_BINARY_BYTES) {
+  if (archiveBuf.length < 22) {
+    throw new Error('Malformed zip archive: too small');
+  }
+  const minEocdOffset = Math.max(0, archiveBuf.length - 65557);
+  let eocdOffset = -1;
+  for (let pos = archiveBuf.length - 22; pos >= minEocdOffset; pos -= 1) {
+    if (archiveBuf.readUInt32LE(pos) === 0x06054b50) {
+      eocdOffset = pos;
+      break;
+    }
+  }
+  if (eocdOffset === -1) {
+    throw new Error('Malformed zip archive: End of Central Directory not found');
+  }
+
+  const totalEntries = archiveBuf.readUInt16LE(eocdOffset + 10);
+  const cdSize = archiveBuf.readUInt32LE(eocdOffset + 12);
+  const cdOffset = archiveBuf.readUInt32LE(eocdOffset + 16);
+  if (cdOffset + cdSize > archiveBuf.length) {
+    throw new Error('Malformed zip archive: Central Directory out of bounds');
+  }
+
+  let ptr = cdOffset;
+  for (let i = 0; i < totalEntries; i += 1) {
+    if (ptr + 46 > archiveBuf.length || archiveBuf.readUInt32LE(ptr) !== 0x02014b4d) {
+      throw new Error('Malformed zip archive: invalid Central Directory entry');
+    }
+    const method = archiveBuf.readUInt16LE(ptr + 10);
+    const compSize = archiveBuf.readUInt32LE(ptr + 20);
+    const uncompSize = archiveBuf.readUInt32LE(ptr + 24);
+    const nameLen = archiveBuf.readUInt16LE(ptr + 28);
+    const extraLen = archiveBuf.readUInt16LE(ptr + 30);
+    const commentLen = archiveBuf.readUInt16LE(ptr + 32);
+    const externalAttrs = archiveBuf.readUInt32LE(ptr + 38);
+    const localHeaderOffset = archiveBuf.readUInt32LE(ptr + 42);
+    if (ptr + 46 + nameLen + extraLen + commentLen > archiveBuf.length) {
+      throw new Error('Malformed zip archive: truncated entry metadata');
+    }
+    const entryName = archiveBuf.subarray(ptr + 46, ptr + 46 + nameLen).toString('utf8').replace(/\\/g, '/');
+    ptr += 46 + nameLen + extraLen + commentLen;
+
+    const segments = entryName.split('/').filter(Boolean);
+    if (segments.includes('..')) {
+      throw new Error(`Refusing path-traversal zip entry: ${entryName}`);
+    }
+    const base = segments.length > 0 ? segments[segments.length - 1] : '';
+    if (base !== binaryName || entryName.endsWith('/')) continue;
+
+    const unixFileType = (externalAttrs >>> 16) & 0o170000;
+    if (unixFileType === 0o120000) {
+      throw new Error(`Refusing symlink zip entry for ${binaryName}`);
+    }
+    if (uncompSize === 0 || uncompSize > maxBinaryBytes) {
+      throw new Error(`Refusing invalid ${binaryName} binary size (${uncompSize} bytes)`);
+    }
+    if (localHeaderOffset + 30 > archiveBuf.length || archiveBuf.readUInt32LE(localHeaderOffset) !== 0x04034b50) {
+      throw new Error('Malformed zip archive: invalid Local File Header');
+    }
+    const localNameLen = archiveBuf.readUInt16LE(localHeaderOffset + 26);
+    const localExtraLen = archiveBuf.readUInt16LE(localHeaderOffset + 28);
+    const dataStart = localHeaderOffset + 30 + localNameLen + localExtraLen;
+    const dataEnd = dataStart + compSize;
+    if (dataEnd > archiveBuf.length) {
+      throw new Error('Malformed zip archive: compressed data out of bounds');
+    }
+    const rawData = archiveBuf.subarray(dataStart, dataEnd);
+    let extracted;
+    if (method === 0) {
+      extracted = Buffer.from(rawData);
+    } else if (method === 8) {
+      extracted = zlib.inflateRawSync(rawData, { maxOutputLength: maxBinaryBytes });
+    } else {
+      throw new Error(`Unsupported zip compression method ${method} for ${binaryName}`);
+    }
+    if (extracted.length !== uncompSize) {
+      throw new Error(`Zip size mismatch for ${binaryName}: expected ${uncompSize}, got ${extracted.length}`);
+    }
+    return extracted;
+  }
+
+  throw new Error(`Binary "${binaryName}" not found inside .zip release archive`);
+}
+
+function validateReleaseHttpsUrl(rawUrl, allowedHosts = ALLOWED_RELEASE_HOST_SET) {
+  let parsed;
+  try {
+    parsed = new URL(String(rawUrl || ''));
+  } catch {
+    throw new Error(`Invalid release download URL: ${String(rawUrl)}`);
+  }
+  if (parsed.protocol !== 'https:') {
+    throw new Error(`Refusing non-HTTPS release URL: ${parsed.protocol}`);
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Refusing release URL containing embedded credentials');
+  }
+  const host = parsed.hostname.toLowerCase();
+  if (!allowedHosts.has(host)) {
+    throw new Error(`Refusing untrusted release host "${host}"`);
+  }
+  return parsed;
+}
+
+function fetchHttpsBufferAsync(rawUrl, options = {}) {
+  const maxBytes = Number(options.maxBytes) > 0 ? Number(options.maxBytes) : MAX_RELEASE_ARCHIVE_BYTES;
+  const timeoutMs = Number(options.timeoutMs) > 0 ? Number(options.timeoutMs) : DEFAULT_HTTPS_TIMEOUT_MS;
+  const maxRedirects = Number.isInteger(options.maxRedirects) ? options.maxRedirects : MAX_RELEASE_REDIRECTS;
+  const allowedHosts = options.allowedHosts instanceof Set ? options.allowedHosts : ALLOWED_RELEASE_HOST_SET;
+  const httpsGet = options.httpsGetFn || https.get;
+
+  return new Promise((resolve, reject) => {
+    const step = (targetUrl, redirectsRemaining) => {
+      let parsedUrl;
+      try {
+        parsedUrl = validateReleaseHttpsUrl(targetUrl, allowedHosts);
+      } catch (err) {
+        reject(err);
+        return;
+      }
+
+      let settled = false;
+      const fail = (err) => {
+        if (settled) return;
+        settled = true;
+        reject(err);
+      };
+      const succeed = (buf) => {
+        if (settled) return;
+        settled = true;
+        resolve(buf);
+      };
+
+      const req = httpsGet(
+        parsedUrl.toString(),
+        { headers: { 'User-Agent': 'headhoncho-install-tools/1.0' } },
+        (res) => {
+          const status = res.statusCode || 0;
+          if (status >= 300 && status < 400 && res.headers && res.headers.location) {
+            res.resume();
+            if (redirectsRemaining <= 0) {
+              fail(new Error('Too many HTTPS redirects while fetching crew-graph release'));
+              return;
+            }
+            const nextUrl = new URL(res.headers.location, parsedUrl).toString();
+            step(nextUrl, redirectsRemaining - 1);
+            return;
+          }
+          if (status !== 200) {
+            res.resume();
+            fail(new Error(`HTTPS download failed (${status}) for ${parsedUrl.pathname}`));
+            return;
+          }
+          const chunks = [];
+          let total = 0;
+          res.on('data', (chunk) => {
+            total += chunk.length;
+            if (total > maxBytes) {
+              req.destroy();
+              fail(new Error(`Release download exceeded ${maxBytes} bytes limit`));
+              return;
+            }
+            chunks.push(chunk);
+          });
+          res.on('end', () => succeed(Buffer.concat(chunks, total)));
+          res.on('error', fail);
+        }
+      );
+      req.setTimeout(timeoutMs, () => {
+        req.destroy(new Error(`HTTPS download timed out after ${timeoutMs}ms`));
+      });
+      req.on('error', fail);
+    };
+
+    step(rawUrl, maxRedirects);
+  });
+}
+
+async function installCrewGraphReleaseBinary(options = {}) {
+  const env = options.env || process.env;
+  const platform = normalizePlatform(options.platform || process.platform);
+  const arch = normalizeArch(options.arch || process.arch);
+  const asset = getCrewGraphReleaseAsset(platform, arch);
+  if (!asset) {
+    throw new Error(`No prebuilt crew-graph release asset for ${platform}/${arch}`);
+  }
+
+  const fetchFn =
+    typeof options.fetchFn === 'function'
+      ? options.fetchFn
+      : (url, fetchOpts) => fetchHttpsBufferAsync(url, { ...fetchOpts, httpsGetFn: options.httpsGetFn });
+
+  const checksumsBuf = await fetchFn(asset.checksumsUrl, { maxBytes: MAX_CHECKSUMS_BYTES });
+  const checksumsText = Buffer.isBuffer(checksumsBuf) ? checksumsBuf.toString('utf8') : String(checksumsBuf || '');
+  const archiveBuf = await fetchFn(asset.downloadUrl, { maxBytes: MAX_RELEASE_ARCHIVE_BYTES });
+  const verified = verifyBinarySha256(archiveBuf, checksumsText, asset.assetName);
+
+  const binaryBuf =
+    asset.archiveFormat === 'zip'
+      ? extractBinaryFromZip(archiveBuf, asset.binaryName, MAX_RELEASE_BINARY_BYTES)
+      : extractBinaryFromTarGz(archiveBuf, asset.binaryName, MAX_RELEASE_BINARY_BYTES);
+
+  const installDir = options.installDir
+    ? path.resolve(options.installDir)
+    : path.join(getHomeDir(env), '.local', 'bin');
+  const destPath = path.join(installDir, asset.binaryName);
+
+  assertNoAncestorSymlinks(destPath, 'crew-graph install path');
+  assertNotSymlinkIfExists(installDir, 'crew-graph install dir');
+  assertNotSymlinkIfExists(destPath, 'crew-graph binary');
+  fs.mkdirSync(installDir, { recursive: true, mode: 0o755 });
+  assertNoAncestorSymlinks(destPath, 'crew-graph install path');
+  writeAtomicNoFollow(destPath, binaryBuf, 'crew-graph binary', 0o755);
+
+  return {
+    ok: true,
+    installedPath: destPath,
+    assetName: asset.assetName,
+    sha256: verified.sha256,
+    bytes: binaryBuf.length,
+  };
+}
+
 function selectTargetTools({ tools = [], categories = [] } = {}) {
   const allIds = Object.keys(HEADHONCHO_TOOLS);
 
@@ -313,7 +846,7 @@ function selectTargetTools({ tools = [], categories = [] } = {}) {
   for (const cat of categories) {
     if (!VALID_CATEGORIES.has(cat)) {
       throw invalidArgsError(
-        `Unknown category "${sanitizeText(cat, 32)}". Valid categories: json, ledger, vcs, all`
+        `Unknown category "${sanitizeText(cat, 32)}". Valid categories: graph, json, ledger, vcs, all`
       );
     }
     wantedCats.add(cat);
@@ -336,8 +869,10 @@ function selectTargetTools({ tools = [], categories = [] } = {}) {
 
 function resolveInstallCommand(toolId, {
   platform = process.platform,
+  arch = process.arch,
   managers = {},
   noSudo = false,
+  preferCargo = false,
   isRoot = (typeof process.getuid === 'function' ? process.getuid() === 0 : false),
 } = {}) {
   const plat = normalizePlatform(platform);
@@ -348,6 +883,30 @@ function resolveInstallCommand(toolId, {
   const strategies = recipe[plat] || [];
 
   for (const strat of strategies) {
+    if (strat.manager === 'github-release') {
+      if (preferCargo) continue;
+      const asset = getCrewGraphReleaseAsset(plat, arch);
+      if (!asset) continue;
+      const cargoFallback = managers.cargo
+        ? {
+            manager: 'cargo',
+            binary: managers.cargo,
+            args: ['install', '--git', `${CREW_GRAPH_REPO_URL}.git`, '--locked', 'crew-graph'],
+            display: `${path.basename(managers.cargo)} install --git ${CREW_GRAPH_REPO_URL}.git --locked crew-graph`,
+          }
+        : null;
+      return {
+        manager: 'github-release',
+        binary: 'github-release',
+        args: [asset.downloadUrl],
+        display: `download+sha256 ${asset.downloadUrl}`,
+        note: strat.note || null,
+        homepage: recipe.homepage,
+        releaseAsset: asset,
+        fallback: cargoFallback,
+      };
+    }
+
     const mgrBin = managers[strat.manager];
     if (!mgrBin) continue;
 
@@ -554,6 +1113,7 @@ function checkGhReadiness(options = {}) {
 function buildInstallPlan(options = {}) {
   const env = options.env || process.env;
   const platform = normalizePlatform(options.platform || process.platform);
+  const arch = normalizeArch(options.arch || process.arch);
   const managers =
     options.managers ||
     detectPackageManagers(env, {
@@ -572,6 +1132,13 @@ function buildInstallPlan(options = {}) {
         ? process.getuid() === 0
         : false;
 
+  let graphOwnerInfo = { exists: false, owner: null, ownedByFlashmob: false };
+  try {
+    graphOwnerInfo = readGraphOwner({ env });
+  } catch {
+    graphOwnerInfo = { exists: false, owner: null, ownedByFlashmob: false, symlinkError: true };
+  }
+
   const items = selectedIds.map((id) => {
     const spec = HEADHONCHO_TOOLS[id];
     const installedPath = options.skipDetectInstalled
@@ -580,7 +1147,40 @@ function buildInstallPlan(options = {}) {
           platform,
           includeDefaultDirs: options.includeDefaultDirs,
         });
-    const plan = resolveInstallCommand(id, { platform, managers, noSudo, isRoot });
+
+    // Option A ownership deferral: when CrewFlashMob owns graph tooling in
+    // `$CREW_CONFIG_DIR/graph-owner.json`, HeadHoncho reports cleanly instead of
+    // fighting over installing or managing `crew-graph`.
+    if (id === 'crew-graph' && graphOwnerInfo.ownedByFlashmob) {
+      return {
+        id,
+        category: spec.category,
+        binaries: [...spec.binaries],
+        purpose: spec.purpose,
+        installed: Boolean(installedPath),
+        installedPath: installedPath || null,
+        action: installedPath ? 'already-installed' : 'managed-by-owner',
+        managedBy: FLASHMOB_OWNER,
+        manager: null,
+        binary: null,
+        args: [],
+        command: null,
+        note: installedPath
+          ? 'Graph tooling is owned by crew-flashmob ($CREW_CONFIG_DIR/graph-owner.json); HeadHoncho reads .crew/graph.json read-only (refresh via `crew-flashmob graph refresh`).'
+          : 'Graph tooling is owned by crew-flashmob ($CREW_CONFIG_DIR/graph-owner.json); deferring crew-graph management to CrewFlashMob (`crew-flashmob graph status` / `crew-flashmob graph build`).',
+        homepage: spec.homepage,
+        suggestedManagers: [],
+      };
+    }
+
+    const plan = resolveInstallCommand(id, {
+      platform,
+      arch,
+      managers,
+      noSudo,
+      isRoot,
+      preferCargo: Boolean(options.preferCargo),
+    });
     return {
       id,
       category: spec.category,
@@ -600,15 +1200,23 @@ function buildInstallPlan(options = {}) {
       note: plan ? plan.note : null,
       homepage: plan ? plan.homepage : spec.homepage,
       suggestedManagers: (plan && plan.suggestedManagers) || [],
+      ...(plan && plan.releaseAsset ? { releaseAsset: plan.releaseAsset } : {}),
+      ...(plan && plan.fallback ? { fallback: plan.fallback } : {}),
     };
   });
 
   return {
     schemaVersion: SCHEMA_VERSION,
     platform,
+    arch,
     managers: Object.keys(managers).sort(),
+    graphOwner: {
+      owner: graphOwnerInfo.owner || null,
+      ownedByFlashmob: Boolean(graphOwnerInfo.ownedByFlashmob),
+    },
     totalSelected: items.length,
     alreadyInstalled: items.filter((i) => i.installed).length,
+    managedByOwner: items.filter((i) => i.action === 'managed-by-owner').length,
     toInstall: items.filter((i) => i.action === 'install').length,
     manualRequired: items.filter((i) => i.action === 'manual-required').length,
     items,
@@ -675,6 +1283,18 @@ function executeInstallPlan(plan, options = {}) {
       continue;
     }
 
+    if (item.action === 'managed-by-owner') {
+      const rec = {
+        ...item,
+        status: 'managed-by-owner',
+        ok: true,
+        ...(readiness ? { readiness } : {}),
+      };
+      results.push(rec);
+      if (onProgress) onProgress(rec);
+      continue;
+    }
+
     if (item.action === 'manual-required' || !item.binary) {
       const rec = {
         ...item,
@@ -700,6 +1320,77 @@ function executeInstallPlan(plan, options = {}) {
     }
 
     let rec;
+    if (item.manager === 'github-release') {
+      try {
+        if (typeof options.releaseInstallerFn === 'function') {
+          const relRes = options.releaseInstallerFn(item, {
+            env,
+            platform: plan.platform,
+            arch: plan.arch || process.arch,
+          });
+          const ok = Boolean(relRes && relRes.ok);
+          rec = {
+            ...item,
+            status: ok ? 'installed' : 'failed',
+            ok,
+            installedPath: ok && relRes.installedPath ? relRes.installedPath : item.installedPath,
+            exitCode: ok ? 0 : 1,
+            error: ok ? null : sanitizeOutputSnippet((relRes && relRes.error) || 'Release install failed'),
+            ...(readiness ? { readiness } : {}),
+          };
+        } else if (item.fallback && item.fallback.binary) {
+          const inv = resolveWindowsSafeInvocation(item.fallback.binary, item.fallback.args, env, {
+            platform: plan.platform,
+            includeDefaultDirs: options.includeDefaultDirs,
+          });
+          assertSafeArgv(inv.binary, inv.args);
+          const res = spawnFn(inv.binary, inv.args, {
+            env,
+            encoding: 'utf8',
+            timeout: timeoutMs,
+            shell: false,
+            stdio: options.inheritStdio ? 'inherit' : ['ignore', 'pipe', 'pipe'],
+          });
+          const ok = Boolean(res && !res.error && res.status === 0);
+          rec = {
+            ...item,
+            manager: item.fallback.manager,
+            command: item.fallback.display,
+            status: ok ? 'installed' : 'failed',
+            ok,
+            exitCode: res && typeof res.status === 'number' ? res.status : -1,
+            error: res && res.error
+              ? sanitizeOutputSnippet(res.error.message)
+              : !ok
+                ? sanitizeOutputSnippet((res && (res.stderr || res.stdout)) || '') || null
+                : null,
+            ...(readiness ? { readiness } : {}),
+          };
+        } else {
+          rec = {
+            ...item,
+            status: 'manual-required',
+            ok: false,
+            error: `Use async CLI installer or cargo install --git ${CREW_GRAPH_REPO_URL}.git --locked crew-graph`,
+            ...(readiness ? { readiness } : {}),
+          };
+        }
+      } catch (err) {
+        rec = {
+          ...item,
+          status: 'failed',
+          ok: false,
+          exitCode: -1,
+          error: sanitizeOutputSnippet(err && err.message ? err.message : 'Release install failed'),
+          ...(readiness ? { readiness } : {}),
+        };
+      }
+      results.push(rec);
+      if (onProgress) onProgress(rec);
+      if (!rec.ok && failFast) break;
+      continue;
+    }
+
     try {
       const inv = resolveWindowsSafeInvocation(item.binary, item.args, env, {
         platform: plan.platform,
@@ -743,6 +1434,7 @@ function executeInstallPlan(plan, options = {}) {
   }
 
   const installedCount = results.filter((r) => r.status === 'installed').length;
+  const managedCount = results.filter((r) => r.status === 'managed-by-owner').length;
   const wouldInstallCount = results.filter((r) => r.status === 'would-install').length;
   const failedCount = results.filter((r) => r.status === 'failed').length;
   const manualCount = results.filter((r) => r.status === 'manual-required').length;
@@ -753,9 +1445,11 @@ function executeInstallPlan(plan, options = {}) {
     mode,
     dryRun,
     managers: plan.managers,
+    ...(plan.graphOwner ? { graphOwner: plan.graphOwner } : {}),
     summary: {
       total: plan.totalSelected,
       alreadyInstalled: plan.alreadyInstalled,
+      managedByOwner: managedCount,
       installed: installedCount,
       wouldInstall: wouldInstallCount,
       failed: failedCount,
@@ -764,6 +1458,74 @@ function executeInstallPlan(plan, options = {}) {
     ...(ghReadiness ? { ghReadiness } : {}),
     results,
   };
+}
+
+/**
+ * Async wrapper around `executeInstallPlan` that supports SHA-256-verified HTTPS
+ * prebuilt GitHub Release binary installation for `crew-graph` (falling back to
+ * `cargo install --git https://github.com/openasocket/crew-graph.git --locked crew-graph`
+ * if download fails and `cargo` is available).
+ */
+async function executeInstallPlanAsync(plan, options = {}) {
+  const dryRun = Boolean(options.dryRun);
+  if (dryRun || typeof options.releaseInstallerFn === 'function') {
+    return executeInstallPlan(plan, options);
+  }
+  const hasReleaseItem = plan.items.some(
+    (i) => i.action === 'install' && i.manager === 'github-release'
+  );
+  if (!hasReleaseItem) {
+    return executeInstallPlan(plan, options);
+  }
+
+  const preInstalled = new Map();
+  const env = options.env || process.env;
+  for (const item of plan.items) {
+    if (item.action === 'install' && item.manager === 'github-release' && item.id === 'crew-graph') {
+      try {
+        const rel = await installCrewGraphReleaseBinary({
+          env,
+          platform: plan.platform,
+          arch: plan.arch || process.arch,
+          installDir: options.installDir,
+          fetchFn: options.fetchFn,
+          httpsGetFn: options.httpsGetFn,
+        });
+        preInstalled.set(item.id, rel);
+      } catch (err) {
+        if (item.fallback && item.fallback.binary) {
+          preInstalled.set(item.id, { fallbackToCargo: true, releaseError: err && err.message });
+        } else {
+          preInstalled.set(item.id, {
+            ok: false,
+            error: sanitizeOutputSnippet(err && err.message ? err.message : 'GitHub Release download failed'),
+          });
+        }
+      }
+    }
+  }
+
+  const adjustedPlan = {
+    ...plan,
+    items: plan.items.map((item) => {
+      const outcome = preInstalled.get(item.id);
+      if (outcome && outcome.fallbackToCargo && item.fallback) {
+        return {
+          ...item,
+          manager: item.fallback.manager,
+          binary: item.fallback.binary,
+          args: item.fallback.args,
+          command: item.fallback.display,
+        };
+      }
+      return item;
+    }),
+  };
+
+  return executeInstallPlan(adjustedPlan, {
+    ...options,
+    releaseInstallerFn: (item) => preInstalled.get(item.id) || { ok: false, error: 'Release download skipped' },
+  });
 }
 
 function utf8Bytes(str) {
@@ -911,8 +1673,8 @@ function printUsage() {
     '  --check                         Check installed status + read-only gh auth readiness',
     '  --list                          List supported local CLI tools and detected install paths',
     '  --dry-run                       Preview exact install plan without installing anything',
-    '  --category <list>               Filter by category: json, ledger, vcs, all',
-    '  --tools <csv>                   Target specific tool IDs (comma-separated: jq,sqlite3,gh)',
+    '  --category <list>               Filter by category: graph, json, ledger, vcs, all',
+    '  --tools <csv>                   Target specific tool IDs (comma-separated: crew-graph,jq,sqlite3,gh)',
     '  --platform <darwin|linux|win32> Override OS target for inspection or --dry-run',
     '  --no-sudo                       Skip Linux root package managers (use user-space managers only)',
     '  --fail-fast                     Stop on first install failure (default: continue remaining tools)',
@@ -928,13 +1690,18 @@ function printUsage() {
 }
 
 function formatProgressLine(rec) {
-  const idPad = String(rec.id).padEnd(9);
+  const idPad = String(rec.id).padEnd(10);
   const catPad = String(rec.category).padEnd(6);
   if (rec.status === 'skipped-installed') {
     const extra = rec.readiness
       ? ` [gh=${rec.readiness.status}${rec.readiness.version ? ` v${rec.readiness.version}` : ''}]`
-      : '';
+      : rec.managedBy
+        ? ` [owner=${rec.managedBy}]`
+        : '';
     return `  [ok]      ${idPad} (${catPad}) installed at ${rec.installedPath}${extra}`;
+  }
+  if (rec.status === 'managed-by-owner') {
+    return `  [owner]   ${idPad} (${catPad}) owned by ${rec.managedBy || FLASHMOB_OWNER} (${rec.note || 'managed by CrewFlashMob'})`;
   }
   if (rec.status === 'would-install') {
     return `  [plan]    ${idPad} (${catPad}) -> ${rec.command}`;
@@ -948,7 +1715,7 @@ function formatProgressLine(rec) {
   return `  [failed]  ${idPad} (${catPad}) ${rec.command || rec.id} -> ${rec.error || `exit ${rec.exitCode}`}`;
 }
 
-function main(argv = process.argv.slice(2)) {
+async function main(argv = process.argv.slice(2)) {
   let opts;
   try {
     opts = parseCliArgs(argv);
@@ -1002,7 +1769,7 @@ function main(argv = process.argv.slice(2)) {
     );
   }
 
-  const report = executeInstallPlan(plan, {
+  const report = await executeInstallPlanAsync(plan, {
     mode,
     dryRun: opts.dryRun,
     checkGh: opts.checkOnly,
@@ -1024,6 +1791,7 @@ function main(argv = process.argv.slice(2)) {
     process.stdout.write('\n');
     process.stdout.write(
       `Summary: total=${s.total} installed=${s.alreadyInstalled + s.installed} ` +
+        (s.managedByOwner ? `managedByOwner=${s.managedByOwner} ` : '') +
         (opts.dryRun
           ? `wouldInstall=${s.wouldInstall} `
           : `newlyInstalled=${s.installed} failed=${s.failed} `) +
@@ -1037,12 +1805,17 @@ function main(argv = process.argv.slice(2)) {
 }
 
 if (require.main === module) {
-  main();
+  main().catch((err) => {
+    process.stderr.write(`[headhoncho-install-tools] ${sanitizeText(err && err.message ? err.message : 'Unexpected error', 200)}\n`);
+    process.exitCode = 1;
+  });
 }
 
 module.exports = {
   SCHEMA_VERSION,
   MAX_STDOUT_BYTES,
+  CREW_GRAPH_RELEASE_BASE,
+  CREW_GRAPH_RELEASE_TARGETS,
   HEADHONCHO_TOOLS,
   TOOL_INSTALL_RECIPES,
   PACKAGE_MANAGER_BINARIES,
@@ -1053,12 +1826,21 @@ module.exports = {
   detectPackageManagers,
   detectToolBinary,
   normalizePlatform,
+  normalizeArch,
+  getCrewGraphReleaseAsset,
+  parseSha256Sums,
+  verifyBinarySha256,
+  extractBinaryFromTarGz,
+  extractBinaryFromZip,
+  validateReleaseHttpsUrl,
+  installCrewGraphReleaseBinary,
   selectTargetTools,
   resolveInstallCommand,
   resolveWindowsSafeInvocation,
   checkGhReadiness,
   buildInstallPlan,
   executeInstallPlan,
+  executeInstallPlanAsync,
   serializeBoundedJson,
   parseCliArgs,
   formatProgressLine,

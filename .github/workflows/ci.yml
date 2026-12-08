@@ -66,6 +66,8 @@ jobs:
             p === "CLAUDE.md" ||
             p.startsWith(".maestro/") ||
             p.startsWith(".crew/flashmob/") ||
+            p === ".crew/graph.json" ||
+            p.startsWith(".propellerhead-graph/") ||
             p.startsWith("rustygraphify-out/")
           );
           if (forbidden.length > 0) {

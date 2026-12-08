@@ -310,8 +310,10 @@ test('Graph navigation & SlopTimize standalone lazy-load contract: validate-env-
 
     // Validate-environment-first before lazy-loading graph-navigation.md
     assert.ok(body.includes('CREW_GRAPH_NAVIGATION_MODE!=disabled'), `${rel} must honor CREW_GRAPH_NAVIGATION_MODE`);
-    assert.ok(body.includes('command -v st rustygraphify'), `${rel} must validate binaries via command -v st rustygraphify`);
-    assert.ok(body.includes('test -f rustygraphify-out/graph.json'), `${rel} must validate local graph via test -f rustygraphify-out/graph.json`);
+    assert.ok(body.includes('command -v st crew-graph'), `${rel} must validate binaries via command -v st crew-graph`);
+    assert.ok(body.includes('test -f .crew/graph.json'), `${rel} must validate canonical graph via test -f .crew/graph.json`);
+    assert.ok(body.includes('--owner headhoncho --respect-owner'), `${rel} must tag solo builds with --owner headhoncho --respect-owner`);
+    assert.ok(body.includes('crew-flashmob'), `${rel} must yield graph writes to crew-flashmob when owned`);
     assert.ok(body.includes('st graph stats'), `${rel} must validate server graph via st graph stats`);
     assert.ok(body.includes('graph-navigation.md'), `${rel} must reference graph-navigation.md`);
     assert.ok(body.includes('$CREW_GRAPH_NAVIGATION_PROMPT'), `${rel} must support $CREW_GRAPH_NAVIGATION_PROMPT`);
@@ -324,7 +326,7 @@ test('Graph navigation & SlopTimize standalone lazy-load contract: validate-env-
 
     // Ordering: environment validation MUST precede lazy-load pointer
     assert.ok(
-      body.indexOf('command -v st rustygraphify') < body.indexOf('graph-navigation.md'),
+      body.indexOf('command -v st crew-graph') < body.indexOf('graph-navigation.md'),
       `${rel} must validate environment BEFORE referencing lazy-load of graph-navigation.md`
     );
   }
@@ -372,22 +374,26 @@ test('Graph navigation & SlopTimize standalone lazy-load contract: validate-env-
   const localHomePathRe = new RegExp(
     '(?:/' + 'Users/[A-Za-z0-9._-]+|/' + 'home/[A-Za-z0-9._-]+|[A-Za-z]:\\\\' + 'Users\\\\[A-Za-z0-9._-]+)'
   );
+  const privateGraphRepoRe = /github\.com\/openasocket\/rustygraphify|openasocket\/rustygraphify/i;
   for (const rel of allCommittedTextFiles) {
     const content = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
     assert.equal(localHomePathRe.test(content), false, `Hardcoded local home path leaked into ${rel}`);
+    assert.equal(privateGraphRepoRe.test(content), false, `Private rustygraphify repo URL leaked into ${rel}`);
   }
 
-  // (c) .gitignore protects /rustygraphify-out/ (and .sloptimize/) with no negation override
+  // (c) .gitignore protects /.crew/graph.json, /.propellerhead-graph/, /rustygraphify-out/, and .sloptimize/ with no negation override
   const gitignoreLines = fs
     .readFileSync(path.join(REPO_ROOT, '.gitignore'), 'utf8')
     .split(/\r?\n/)
     .map((l) => l.trim());
+  assert.ok(gitignoreLines.includes('/.crew/graph.json'), '.gitignore must include /.crew/graph.json');
+  assert.ok(gitignoreLines.includes('/.propellerhead-graph/'), '.gitignore must include /.propellerhead-graph/');
   assert.ok(gitignoreLines.includes('/rustygraphify-out/'), '.gitignore must include /rustygraphify-out/');
   assert.ok(gitignoreLines.includes('.sloptimize/'), '.gitignore must include .sloptimize/');
   assert.equal(
-    gitignoreLines.some((l) => l.startsWith('!') && l.includes('rustygraphify-out')),
+    gitignoreLines.some((l) => l.startsWith('!') && (l.includes('rustygraphify-out') || l.includes('.crew/graph.json'))),
     false,
-    '.gitignore must not negate /rustygraphify-out/'
+    '.gitignore must not negate graph output paths'
   );
 });
 

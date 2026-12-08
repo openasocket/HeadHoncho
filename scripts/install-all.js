@@ -2198,7 +2198,7 @@ function formatCliHelp() {
     '  --antigravity-agents                  Use Antigravity 4x custom agents mode (same as --antigravity-mode=agents)',
     '  --sloptimize[=auto|enabled|disabled]  Configure SlopTimize (st) token-savings mode (default: CREW_SLOPTIMIZE_MODE or auto)',
     '  --no-sloptimize                       Disable SlopTimize (equivalent to --sloptimize=disabled)',
-    '  --graph-nav[=auto|enabled|disabled]   Configure RustyGraphify graph-navigation mode (default: CREW_GRAPH_NAVIGATION_MODE or auto)',
+    '  --graph-nav[=auto|enabled|disabled]   Configure CrewGraph (crew-graph) graph-navigation mode (default: CREW_GRAPH_NAVIGATION_MODE or auto)',
     '  --no-graph-nav                        Disable graph navigation (equivalent to --graph-nav=disabled)',
     '  -h, --help                            Show this help message',
   ].join('\n');

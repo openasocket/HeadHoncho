@@ -6,6 +6,8 @@ node_modules/
 .worktrees/
 worktrees/
 .sloptimize/
+/.crew/graph.json
+/.propellerhead-graph/
 /rustygraphify-out/
 coverage/
 tmp/
