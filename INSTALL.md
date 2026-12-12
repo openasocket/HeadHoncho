@@ -99,7 +99,7 @@ HeadHoncho installs in **silent standby** by default (`disable-model-invocation:
 ## Verification
 
 ```bash
-# Run the full zero-dependency test suite (137 tests across 17 test files)
+# Run the full zero-dependency test suite (138 tests across 17 test files)
 npm test
 
 # Inspect exact files included in a package tarball

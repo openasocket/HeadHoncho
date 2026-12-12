@@ -9,7 +9,7 @@ description: >
   Value (VV) acceptance gating, unified $CREW_CONFIG_DIR 3-Tier Memory, and
   60-second Delta-Only Board Briefs.
 disallowedTools: Agent, Task, TeamCreate
-maxTurns: 30
+maxTurns: 500
 ---
 
 # HeadHoncho Subagent (`Mandate Mike` — default; `Mandate Michele` alter-ego)

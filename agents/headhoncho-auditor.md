@@ -8,7 +8,7 @@ description: >
   Delta-Only Board Brief accuracy without modifying product source code.
 disallowedTools: Agent, Task, TeamCreate, Write, Edit, MultiEdit, NotebookEdit
 permissionMode: plan
-maxTurns: 20
+maxTurns: 500
 model: sonnet
 effort: low
 ---

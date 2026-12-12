@@ -684,20 +684,20 @@ test('syncAllHarnesses prunes superseded Claude/Codex/Grok caches in isolated te
     // 2. Real sync against isolated temp HOME prunes superseded caches & keeps only current version
     const liveReport = installer.syncAllHarnesses({ env: tempEnv, dryRun: false, autoPull: false, skipCli: true });
     assert.equal(liveReport.dryRun, false);
-    assert.equal(liveReport.version, '0.2.2');
+    assert.equal(liveReport.version, '0.2.3');
     assert.equal(liveReport.results.filter((r) => r.detected).length, 8);
 
-    // Claude Code: ONLY 0.2.2 remains under cache/headhoncho/headhoncho/
+    // Claude Code: ONLY 0.2.3 remains under cache/headhoncho/headhoncho/
     const claudeVersions = fs.readdirSync(path.join(tmpHome, '.claude', 'plugins', 'cache', 'headhoncho', 'headhoncho'));
-    assert.deepEqual(claudeVersions, ['0.2.2']);
+    assert.deepEqual(claudeVersions, ['0.2.3']);
     assert.equal(
-      fs.existsSync(path.join(tmpHome, '.claude', 'plugins', 'cache', 'headhoncho', 'headhoncho', '0.2.2', 'assets', 'logo.svg')),
+      fs.existsSync(path.join(tmpHome, '.claude', 'plugins', 'cache', 'headhoncho', 'headhoncho', '0.2.3', 'assets', 'logo.svg')),
       true
     );
 
-    // OpenAI Codex: ONLY 0.2.2 remains AND plugin-install-stale is pruned
+    // OpenAI Codex: ONLY 0.2.3 remains AND plugin-install-stale is pruned
     const codexVersions = fs.readdirSync(path.join(tmpHome, '.codex', 'plugins', 'cache', 'headhoncho', 'headhoncho'));
-    assert.deepEqual(codexVersions, ['0.2.2']);
+    assert.deepEqual(codexVersions, ['0.2.3']);
     assert.equal(fs.existsSync(codexTemp), false, 'Leftover plugin-install-stale must be pruned');
 
     // Grok CLI: headhoncho-old pruned, ONLY canonical headhoncho-local remains, neckbeard preserved in config.toml & registry.json
@@ -846,7 +846,7 @@ test('scripts/install-all.js atomically writes $CREW_CONFIG_DIR/registry/persona
     assert.equal(ev.event, 'installed');
     assert.equal(ev.id, 'headhoncho');
     assert.equal(ev.handle, 'HeadHoncho');
-    assert.equal(ev.version, '0.2.2');
+    assert.equal(ev.version, '0.2.3');
     assert.equal(ev.pipelinePriority, 10);
     assert.equal(ev.storeFile, '.headhoncho.json');
     assert.ok(!Number.isNaN(Date.parse(ev.tsIso)), 'presence event tsIso must be valid ISO timestamp');
@@ -969,7 +969,7 @@ test('scripts/install-all.js --harness / --harnesses selectively targets only se
 
     // Claude was synced
     assert.equal(
-      fs.existsSync(path.join(claudeDir, 'plugins', 'cache', 'headhoncho', 'headhoncho', '0.2.2', 'crew-persona.json')),
+      fs.existsSync(path.join(claudeDir, 'plugins', 'cache', 'headhoncho', 'headhoncho', '0.2.3', 'crew-persona.json')),
       true,
       'Selected claude harness must be synced'
     );
@@ -1220,5 +1220,95 @@ test('Mandate Mike (mike) is the default persona, logo, badge, seal, and icon wh
     'assets/icons/icon-michele-512.png',
   ]) {
     assert.equal(fs.existsSync(path.join(REPO_ROOT, micheleRel)), true, `Missing switchable Michele asset: ${micheleRel}`);
+  }
+});
+
+// ============================================================================
+// 7. Fleet Turn-Cap Alignment (CrewFlashMob v0.8.8 Turn-Budget Floors)
+// ============================================================================
+
+test('Fleet Turn-Cap Alignment (CrewFlashMob v0.8.8): agents/*.md maxTurns >= CrewFlashMob ceiling, README parity, and zero soft tool-call caps', () => {
+  const CREW_FLASHMOB_HARD_MAX = 500;
+  const CREW_FLASHMOB_READONLY_FLOOR = 350;
+
+  const agentsDir = path.join(REPO_ROOT, 'agents');
+  const agentFiles = fs
+    .readdirSync(agentsDir)
+    .filter((f) => f.endsWith('.md'))
+    .sort();
+  assert.ok(agentFiles.includes('headhoncho.md'), 'Missing agents/headhoncho.md');
+  assert.ok(agentFiles.includes('headhoncho-auditor.md'), 'Missing agents/headhoncho-auditor.md');
+
+  const observedCaps = new Map();
+  for (const file of agentFiles) {
+    const relPosix = `agents/${file}`;
+    const raw = fs.readFileSync(path.join(REPO_ROOT, 'agents', file), 'utf8');
+    const fm = raw.match(/^---\r?\n([\s\S]*?)\r?\n---/);
+    assert.ok(fm, `${relPosix} missing YAML frontmatter`);
+
+    const turnMatch = fm[1].match(/^(?:maxTurns|max_turns):\s*(\d+)\s*$/m);
+    assert.ok(turnMatch, `${relPosix} must declare numeric maxTurns in frontmatter`);
+    const cap = Number.parseInt(turnMatch[1], 10);
+
+    const isReadOnly = /^permissionMode:\s*plan\s*$/m.test(fm[1]);
+    const minRequired = isReadOnly ? CREW_FLASHMOB_READONLY_FLOOR : CREW_FLASHMOB_HARD_MAX;
+
+    assert.ok(
+      cap >= minRequired,
+      `${relPosix} maxTurns=${cap} is below CrewFlashMob v0.8.8 floor (${minRequired})`
+    );
+    observedCaps.set(relPosix, cap);
+  }
+
+  // Explicitly verify primary and auditor agents stay >= CrewFlashMob v0.8.8 hardMax (500)
+  assert.ok(observedCaps.get('agents/headhoncho.md') >= CREW_FLASHMOB_HARD_MAX);
+  assert.ok(observedCaps.get('agents/headhoncho-auditor.md') >= CREW_FLASHMOB_HARD_MAX);
+
+  // README.md agent table stays aligned with frontmatter maxTurns
+  const readme = fs.readFileSync(path.join(REPO_ROOT, 'README.md'), 'utf8');
+  for (const [relPosix, cap] of observedCaps.entries()) {
+    const escaped = relPosix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const rowRe = new RegExp(`\\[\`?${escaped}\`?\\][^\\n]*maxTurns:\\s*${cap}\\b`);
+    assert.match(readme, rowRe, `README.md must document ${relPosix} with maxTurns: ${cap}`);
+  }
+
+  // Zero low maxTurns/max_turns (< 350) and zero soft tool-call caps across agents, skills, rules, docs, hooks, and engine
+  const skillDirs = fs
+    .readdirSync(path.join(REPO_ROOT, 'skills'), { withFileTypes: true })
+    .filter((d) => d.isDirectory())
+    .map((d) => d.name);
+  const scanFiles = [
+    'AGENTS.md',
+    'README.md',
+    'SPEC.md',
+    'CREW_PROTOCOL.md',
+    '.github/copilot-instructions.md',
+    ...agentFiles.map((f) => path.join('agents', f)),
+    ...skillDirs.map((d) => path.join('skills', d, 'SKILL.md')),
+    ...fs.readdirSync(path.join(REPO_ROOT, 'rules')).filter((f) => f.endsWith('.mdc')).map((f) => path.join('rules', f)),
+    ...fs.readdirSync(path.join(REPO_ROOT, 'hooks')).filter((f) => f.endsWith('.js')).map((f) => path.join('hooks', f)),
+    ...fs.readdirSync(path.join(REPO_ROOT, 'engine')).filter((f) => f.endsWith('.js')).map((f) => path.join('engine', f)),
+  ];
+
+  const lowTurnCapRe = /\b(?:maxTurns|max_turns)\s*[:=]\s*(\d+)\b/g;
+  const softToolCallCapPatterns = [
+    /\bat\s+most\s+\d+\s+tool\s+calls?\b/i,
+    /\bmax(?:imum)?\s+(?:of\s+)?\d+\s+tool\s+calls?\b/i,
+    /\btool\s+calls?\s*(?:<=|cap|limit)\s*\d+\b/i,
+  ];
+
+  for (const rel of scanFiles) {
+    const content = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8');
+    let m;
+    while ((m = lowTurnCapRe.exec(content)) !== null) {
+      const value = Number.parseInt(m[1], 10);
+      assert.ok(
+        value >= CREW_FLASHMOB_READONLY_FLOOR,
+        `${rel} contains low turn cap "${m[0]}" (< ${CREW_FLASHMOB_READONLY_FLOOR})`
+      );
+    }
+    for (const pat of softToolCallCapPatterns) {
+      assert.equal(pat.test(content), false, `${rel} contains forbidden soft tool-call cap matching ${pat}`);
+    }
   }
 });
