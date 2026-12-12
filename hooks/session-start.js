@@ -31,6 +31,24 @@ const {
   DIGEST_TOKEN_BUDGET,
   formatCompactMemoryDigest,
 } = require('./memory');
+const { maybeSpawnBackgroundUpdateCheck } = require('../lib/auto-update');
+
+function triggerSoloAutoUpdate(input = {}, env = process.env, opts = {}) {
+  try {
+    const safeInput = input && typeof input === 'object' ? input : {};
+    const harness =
+      typeof safeInput.harness === 'string' && safeInput.harness.trim()
+        ? safeInput.harness.trim()
+        : null;
+    return maybeSpawnBackgroundUpdateCheck({
+      env: env || process.env,
+      harness,
+      ...opts,
+    });
+  } catch {
+    return { spawned: false, reason: 'error' };
+  }
+}
 
 function buildSessionStartContext(input = {}, env = process.env) {
   const safeInput = input && typeof input === 'object' ? input : {};
@@ -89,15 +107,17 @@ function buildSessionStartContext(input = {}, env = process.env) {
 
 async function main() {
   const input = await readInput();
+  triggerSoloAutoUpdate(input, process.env);
   const text = buildSessionStartContext(input, process.env);
   if (text) emitContext('SessionStart', text);
 }
 
-module.exports = { buildSessionStartContext, main };
+module.exports = { buildSessionStartContext, triggerSoloAutoUpdate, main };
 
 
 async function _runActivatedSessionStart() {
   const input = await readInput();
+  triggerSoloAutoUpdate(input, process.env);
   const sessionId = input.session_id || input.sessionId || '';
   const cwd = input.cwd || process.cwd();
   const sDir = typeof stateDir === 'function' ? stateDir(process.env) : null;

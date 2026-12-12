@@ -18,9 +18,9 @@
   </p>
 
   <p>
-    <a href="./LICENSE"><img src="https://img.shields.io/badge/version-v0.2.3%20%C2%B7%20AGPL--3.0-44403c?style=flat-square&labelColor=1c1917" alt="v0.2.3 AGPL-3.0-only"></a>
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/version-v0.2.4%20%C2%B7%20AGPL--3.0-44403c?style=flat-square&labelColor=1c1917" alt="v0.2.4 AGPL-3.0-only"></a>
     <img src="https://img.shields.io/badge/harnesses-9%20Harnesses-b45309?style=flat-square&labelColor=1c1917" alt="9 Harnesses">
-    <img src="https://img.shields.io/badge/tests-138%20Tests%20Passing-78350f?style=flat-square&labelColor=1c1917" alt="138 Tests Passing">
+    <img src="https://img.shields.io/badge/tests-144%20Tests%20Passing-78350f?style=flat-square&labelColor=1c1917" alt="144 Tests Passing">
     <img src="https://img.shields.io/badge/runtime-Zero%20Deps%20%C2%B7%20Node%20%3E%3D%2018-a16207?style=flat-square&labelColor=1c1917" alt="Zero Deps · Node >= 18">
     <img src="https://img.shields.io/badge/rails-SafeGateNonOverridable%20%C2%B7%20INV--LLM--06-92400e?style=flat-square&labelColor=1c1917" alt="SafeGateNonOverridable · INV-LLM-06">
   </p>
@@ -271,14 +271,14 @@ Tier-3 GRPO: 4 signal(s), net delta +0.45.
 ## Verification, Testing & Safety Guarantees
 
 ```bash
-# Run the full zero-dependency test suite (138 tests across 17 test files)
+# Run the full zero-dependency test suite (144 tests across 18 test files)
 npm test
 
 # Audit exact package tarball contents (zero PNG/ICO/test/build-assets leakage)
 npm pack --dry-run
 ```
 
-- **Test & CI Matrix:** `npm test` runs `node --test test/*.test.js` (**138 tests across 17 test files**, zero runtime dependencies, Node `>= 18`). [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) runs on `Node 18 / 20 / 22` with read-only `permissions: contents: read`, executing `npm test`, SVG XML well-formedness validation, and `npm pack --dry-run` allowlist verification.
+- **Test & CI Matrix:** `npm test` runs `node --test test/*.test.js` (**144 tests across 18 test files**, zero runtime dependencies, Node `>= 18`). [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) runs on `Node 18 / 20 / 22` with read-only `permissions: contents: read`, executing `npm test`, SVG XML well-formedness validation, and `npm pack --dry-run` allowlist verification.
 - **Filesystem Safety ([`lib/fs-safe.js`](./lib/fs-safe.js)):** Enforces `O_NOFOLLOW` where supported, refuses leaf/ancestor/nested symlinks fail-closed, reads regular files with strict byte caps, and performs atomic `wx` sibling-temp writes with guaranteed `.tmp` cleanup.
 - **Shell-Free Subprocess Execution:** `scripts/install-all.js` and `scripts/codex-config.js` execute with `shell: false` unconditionally, scrub dangerous loader/git env vars, and resolve Windows npm `.cmd` shims to verified directory-contained Node entrypoints (`resolveCmdShim` / `buildSafeSpawnSpec`).
 - **Fail-Closed Parsers & Runtime Guard:** Malformed JSON or TOML (`mergeGrokEnabledPluginsToml`, `mergeCodexConfigToml`, `mergeCursorHooksJson`) fails closed without clobbering user configs. [`hooks/guard.js`](./hooks/guard.js) enforces `PreToolUse` protection over `.ai-audit/`, `.crew.json`, sibling `.<peer>.json` stores, `.headhoncho.json` Veto rails, `INV-LLM-06` worktree-only Autopilot, compartment wall markings, anti-memory-poisoning, hardcoded secrets, and unsafe ops.
