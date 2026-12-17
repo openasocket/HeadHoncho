@@ -18,9 +18,9 @@
   </p>
 
   <p>
-    <a href="./LICENSE"><img src="https://img.shields.io/badge/version-v0.2.4%20%C2%B7%20AGPL--3.0-44403c?style=flat-square&labelColor=1c1917" alt="v0.2.4 AGPL-3.0-only"></a>
+    <a href="./LICENSE"><img src="https://img.shields.io/badge/version-v0.2.5%20%C2%B7%20AGPL--3.0-44403c?style=flat-square&labelColor=1c1917" alt="v0.2.5 AGPL-3.0-only"></a>
     <img src="https://img.shields.io/badge/harnesses-9%20Harnesses-b45309?style=flat-square&labelColor=1c1917" alt="9 Harnesses">
-    <img src="https://img.shields.io/badge/tests-144%20Tests%20Passing-78350f?style=flat-square&labelColor=1c1917" alt="144 Tests Passing">
+    <img src="https://img.shields.io/badge/tests-149%20Tests%20Passing-78350f?style=flat-square&labelColor=1c1917" alt="149 Tests Passing">
     <img src="https://img.shields.io/badge/runtime-Zero%20Deps%20%C2%B7%20Node%20%3E%3D%2018-a16207?style=flat-square&labelColor=1c1917" alt="Zero Deps · Node >= 18">
     <img src="https://img.shields.io/badge/rails-SafeGateNonOverridable%20%C2%B7%20INV--LLM--06-92400e?style=flat-square&labelColor=1c1917" alt="SafeGateNonOverridable · INV-LLM-06">
   </p>
@@ -47,7 +47,7 @@
 
 When 13 specialist personas (`HeadHoncho`, `RainMaker`, `PropellerHead`, `NeckBeard`, `Hipster`, `EdgeLord`, `InfraSmith`, `StoryTeller`, `CloutChaser`, `UserChamp`, `RedLine`, `MeasureUp`, `DealMaker`) optimize for their own gates, cross-VP collisions are inevitable—and overnight **Crew Spark (`✦`)** runs shouldn't bury you in 12 pages of status theater.
 
-HeadHoncho is the **Governance Layer** (`pipelinePriority: 10`, sole owner of `.headhoncho.json`). Its compact ruleset in [`AGENTS.md`](./AGENTS.md) (`45` lines, strictly `<= 110` line cap) mirrors [`skills/headhoncho/SKILL.md`](./skills/headhoncho/SKILL.md) (body after YAML frontmatter) byte-for-byte.
+HeadHoncho is the **Governance Layer** (`pipelinePriority: 10`, sole owner of `.headhoncho.json`). Its compact ruleset in [`AGENTS.md`](./AGENTS.md) (`46` lines, strictly `<= 110` line cap) mirrors [`skills/headhoncho/SKILL.md`](./skills/headhoncho/SKILL.md) (body after YAML frontmatter) byte-for-byte.
 
 ```mermaid
 flowchart TB
@@ -113,7 +113,7 @@ Even under `Autopilot` (`acting-ceo`), HeadHoncho fails closed and stops when an
 
 | Skill | Mode / Role | Subcommands & Arguments |
 | :--- | :--- | :--- |
-| [`headhoncho`](./skills/headhoncho/SKILL.md) | Core Dual-Mode Executive ruleset (`AGENTS.md` parity, 45 lines), Governance Ladder, `INV-LLM-06`, 3 Gates | `[on\|lite\|full\|paranoid\|off\|status\|persona mike\|michele\|mode autopilot\|hands-on\|brief\|arbitrate\|charter\|decide\|budget\|enclave\|vv\|memory\|crew\|spark\|share on\|off]` |
+| [`headhoncho`](./skills/headhoncho/SKILL.md) | Core Dual-Mode Executive ruleset (`AGENTS.md` parity, 46 lines), Governance Ladder, `INV-LLM-06`, 3 Gates | `[on\|lite\|full\|paranoid\|off\|status\|persona mike\|michele\|mode autopilot\|hands-on\|brief\|arbitrate\|charter\|decide\|budget\|enclave\|vv\|memory\|crew\|spark\|share on\|off]` |
 | [`headhoncho-brief`](./skills/headhoncho-brief/SKILL.md) | 4-Part 60-second **Delta-Only Board Briefs** (`Done · Waiting on You · Failed · Cost`, `<= 800` tokens; `"No change"` when quiet) & `VV` readiness | `[--no-save\|preview]` (default persists snapshot to `.headhoncho.json`) |
 | [`headhoncho-arbitrate`](./skills/headhoncho-arbitrate/SKILL.md) | Cross-VP `[CREW-PUSHBACK]` deadlock arbitration across all 12 peer personas; emits `[HEADHONCHO-DECISION]` | `[<CREW-PUSHBACK block> \| <peerA> vs <peerB>: <conflict>]` |
 | [`headhoncho-charter`](./skills/headhoncho-charter/SKILL.md) | Founder Charter & Chairman's Veto management in `.headhoncho.json` (read-only `.crew.json`) | `[show\|mission <text>\|budget <usd>\|enclave <commercial\|cmmc\|finsec\|hipaa>\|mode autopilot\|hands-on\|delegate <action>]` |
@@ -271,14 +271,14 @@ Tier-3 GRPO: 4 signal(s), net delta +0.45.
 ## Verification, Testing & Safety Guarantees
 
 ```bash
-# Run the full zero-dependency test suite (144 tests across 18 test files)
+# Run the full zero-dependency test suite (149 tests across 19 test files)
 npm test
 
 # Audit exact package tarball contents (zero PNG/ICO/test/build-assets leakage)
 npm pack --dry-run
 ```
 
-- **Test & CI Matrix:** `npm test` runs `node --test test/*.test.js` (**144 tests across 18 test files**, zero runtime dependencies, Node `>= 18`). [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) runs on `Node 18 / 20 / 22` with read-only `permissions: contents: read`, executing `npm test`, SVG XML well-formedness validation, and `npm pack --dry-run` allowlist verification.
+- **Test & CI Matrix:** `npm test` runs `node --test test/*.test.js` (**149 tests across 19 test files**, zero runtime dependencies, Node `>= 18`). [`.github/workflows/ci.yml`](./.github/workflows/ci.yml) runs on `Node 18 / 20 / 22` with read-only `permissions: contents: read`, executing `npm test`, SVG XML well-formedness validation, and `npm pack --dry-run` allowlist verification.
 - **Filesystem Safety ([`lib/fs-safe.js`](./lib/fs-safe.js)):** Enforces `O_NOFOLLOW` where supported, refuses leaf/ancestor/nested symlinks fail-closed, reads regular files with strict byte caps, and performs atomic `wx` sibling-temp writes with guaranteed `.tmp` cleanup.
 - **Shell-Free Subprocess Execution:** `scripts/install-all.js` and `scripts/codex-config.js` execute with `shell: false` unconditionally, scrub dangerous loader/git env vars, and resolve Windows npm `.cmd` shims to verified directory-contained Node entrypoints (`resolveCmdShim` / `buildSafeSpawnSpec`).
 - **Fail-Closed Parsers & Runtime Guard:** Malformed JSON or TOML (`mergeGrokEnabledPluginsToml`, `mergeCodexConfigToml`, `mergeCursorHooksJson`) fails closed without clobbering user configs. [`hooks/guard.js`](./hooks/guard.js) enforces `PreToolUse` protection over `.ai-audit/`, `.crew.json`, sibling `.<peer>.json` stores, `.headhoncho.json` Veto rails, `INV-LLM-06` worktree-only Autopilot, compartment wall markings, anti-memory-poisoning, hardcoded secrets, and unsafe ops.
