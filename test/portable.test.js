@@ -285,7 +285,65 @@ test('Graph navigation & SlopTimize standalone lazy-load contract: validate-env-
     );
 
     const body = secMatch[1].trim();
-    assert.ok(body.length <= 650, `${rel} ## Tooling & Graph Navigation body too verbose (${body.length} chars)`);
+    const bulletLines = body.split(/\r?\n/);
+    const toolingBullets = bulletLines.filter((l) => !/^- \*\*Micro-Spark:\*\*/.test(l)).join('\n');
+    assert.ok(
+      toolingBullets.length <= 650,
+      `${rel} SlopTimize + Graph Nav bullets too verbose (${toolingBullets.length} chars)`
+    );
+    assert.ok(
+      body.length <= 1130,
+      `${rel} ## Tooling & Graph Navigation body too verbose (${body.length} chars)`
+    );
+
+    // Micro-Spark standalone zero-bloat hook (<= 480 UTF-8 bytes including newline)
+    const microSparkLine = bulletLines.find((l) => /^- \*\*Micro-Spark:\*\*/.test(l));
+    assert.ok(microSparkLine, `${rel} missing standalone Micro-Spark bullet in ## Tooling & Graph Navigation`);
+    const microSparkBytes = Buffer.byteLength(`${microSparkLine}\n`, 'utf8');
+    assert.ok(
+      microSparkBytes <= 480,
+      `${rel} Micro-Spark bullet exceeds 480 UTF-8 byte budget (${microSparkBytes} B)`
+    );
+    assert.ok(microSparkLine.includes('CREW_MICROSPARK=off/0'), `${rel} Micro-Spark must gate on CREW_MICROSPARK`);
+    assert.ok(
+      microSparkLine.includes('CREW_MICROSPARK_STANDALONE=0'),
+      `${rel} Micro-Spark must gate on CREW_MICROSPARK_STANDALONE`
+    );
+    assert.ok(
+      microSparkLine.includes('$CREW_CONFIG_DIR/microspark.json'),
+      `${rel} Micro-Spark must gate on $CREW_CONFIG_DIR/microspark.json`
+    );
+    assert.ok(
+      microSparkLine.includes('command -v crew-flashmob'),
+      `${rel} Micro-Spark must verify crew-flashmob via command -v crew-flashmob`
+    );
+    assert.ok(
+      microSparkLine.includes('persona-contract') && microSparkLine.includes('toggle') && microSparkLine.includes('--persona headhoncho'),
+      `${rel} Micro-Spark must document persona-contract and toggle for --persona headhoncho`
+    );
+    assert.ok(
+      microSparkLine.indexOf('command -v crew-flashmob') < microSparkLine.indexOf('persona-contract'),
+      `${rel} Micro-Spark must verify crew-flashmob BEFORE referencing persona-contract`
+    );
+    assert.match(microSparkLine, /0t skip/i, `${rel} Micro-Spark must state 0-token skip`);
+    assert.match(microSparkLine, /trivial/i, `${rel} Micro-Spark must skip trivial edits`);
+    assert.match(microSparkLine, /When:/, `${rel} Micro-Spark must specify WHEN to use`);
+    assert.match(microSparkLine, /ambiguous multi-goal/i, `${rel} Micro-Spark must list ambiguous multi-goal trigger`);
+    assert.match(microSparkLine, /trade-offs/i, `${rel} Micro-Spark must list conflicting trade-offs trigger`);
+    assert.match(microSparkLine, /stalled plan/i, `${rel} Micro-Spark must list stalled plan trigger`);
+    assert.match(microSparkLine, /Wave 2\/standalone; no Wave 1/i, `${rel} Micro-Spark must forbid Wave 1 divergence`);
+    assert.match(microSparkLine, /How:/, `${rel} Micro-Spark must specify HOW to use`);
+    assert.match(microSparkLine, /0-tool/i, `${rel} Micro-Spark must require a zero-tool check`);
+    assert.match(microSparkLine, /irreducible outcome/i, `${rel} Micro-Spark must include HeadHoncho first-principles lens`);
+    assert.ok(
+      microSparkLine.includes('SPARK_HYPOTHESIS | id=SPK-## | breaks=A#|none | target= | hypothesis= | check='),
+      `${rel} Micro-Spark must include canonical SPARK_HYPOTHESIS pipe template`
+    );
+    assert.equal(
+      microSparkLine.includes('sparks.yaml'),
+      false,
+      `${rel} Micro-Spark bullet must not collide with .crew/sparks.yaml automation engine`
+    );
 
     // SlopTimize opt-out + validate-env-first + lazy-load contract
     assert.ok(body.includes('CREW_SLOPTIMIZE_MODE=disabled'), `${rel} must honor CREW_SLOPTIMIZE_MODE=disabled`);

@@ -41,6 +41,7 @@ Sole writer: `.headhoncho.json`, `$CREW_CONFIG_DIR` (`agents/headhoncho/`, `memo
 
 - **SlopTimize:** Unless `CREW_SLOPTIMIZE_MODE=disabled`/`ST_DISABLED=1`, check `command -v st`, lazy-load `sloptimize.md` (`$CREW_SLOPTIMIZE_PROMPT`/`executiveModel.sloptimizePromptPath`); else plain cmds (zero `st`).
 - **Graph nav:** Skip non-code/unconfigured repos. If `CREW_GRAPH_NAVIGATION_MODE!=disabled`, check `command -v st crew-graph` + `test -f .crew/graph.json` or `st graph stats` (`--owner headhoncho --respect-owner`, yield `crew-flashmob`), lazy-load `graph-navigation.md` (`$CREW_GRAPH_NAVIGATION_PROMPT`/`executiveModel.graphNavigationPromptPath`, `$CREW_CONFIG_DIR/registry.json`) ONLY when active, else skip cleanly.
+- **Micro-Spark:** 0t skip if `CREW_MICROSPARK=off/0|CREW_MICROSPARK_STANDALONE=0|$CREW_CONFIG_DIR/microspark.json` off, trivial, or no `command -v crew-flashmob` (`microspark persona-contract|toggle --persona headhoncho`). When: ambiguous multi-goal/trade-offs/stalled plan (Wave 2/standalone; no Wave 1). How: pre-final 0-tool check (irreducible outcome sans process?) -> 1-3 `SPARK_HYPOTHESIS | id=SPK-## | breaks=A#|none | target= | hypothesis= | check=` if gap/test/cut.
 
 ## Levels & Personas
 

@@ -1416,7 +1416,7 @@ test('CREW-SYNC P0 hostile guard regressions: fail-closed .ai-audit/, hard-block
   }
 });
 
-test('CREW-SYNC P1 token budget: empty-workspace hooks/session-start.js stays <= 1,100 estimated tokens while keeping core rules and memory hooks', () => {
+test('CREW-SYNC P1 token budget: empty-workspace hooks/session-start.js stays <= 1,220 estimated tokens (1,100 baseline + 120 for <=480B Micro-Spark hook) while keeping core rules and memory hooks', () => {
   const sb = makeSandbox('hh-tokbudget-');
   try {
     const res = runHookProcess(
@@ -1431,12 +1431,12 @@ test('CREW-SYNC P1 token budget: empty-workspace hooks/session-start.js stays <=
     const stdoutBytes = Buffer.byteLength(res.stdout, 'utf8');
     const ctxBytes = Buffer.byteLength(ctx, 'utf8');
     assert.ok(
-      ctxBytes / 4 <= 1100,
-      `Empty-workspace session-start additionalContext exceeded 1,100 tokens: ${(ctxBytes / 4).toFixed(1)} (${ctxBytes} bytes)`
+      ctxBytes / 4 <= 1220,
+      `Empty-workspace session-start additionalContext exceeded 1,220 tokens: ${(ctxBytes / 4).toFixed(1)} (${ctxBytes} bytes)`
     );
     assert.ok(
-      stdoutBytes / 4 <= 1100,
-      `Empty-workspace session-start stdout exceeded 1,100 tokens: ${(stdoutBytes / 4).toFixed(1)} (${stdoutBytes} bytes)`
+      stdoutBytes / 4 <= 1220,
+      `Empty-workspace session-start stdout exceeded 1,220 tokens: ${(stdoutBytes / 4).toFixed(1)} (${stdoutBytes} bytes)`
     );
     // Core rules, veto rails, ledger status, and memory digest hook remain intact
     assert.match(ctx, /HEADHONCHO MODE ACTIVE/);
